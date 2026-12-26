@@ -36,6 +36,18 @@ if (args.Length > 0 && args[0] == "emit-growing-array-host-backed-v1")
     }
 }
 
+// Host-side tool-hook capability manifest; compiles nothing.
+if (args.Length > 0 && args[0] == "--instrument-capabilities")
+{
+    if (args.Length != 1)
+    {
+        Console.Error.WriteLine("usage: oresnet --instrument-capabilities");
+        return 2;
+    }
+    Console.Write(ToolHooksCapabilitiesV1.Manifest());
+    return 0;
+}
+
 // Canonical compiler-checked declaration projection; no guest execution.
 if (args.Length > 0 && args[0] == "--index-cfg-v1")
 {
