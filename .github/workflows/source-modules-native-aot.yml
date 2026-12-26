@@ -23,9 +23,9 @@ permissions:
   contents: read
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@21e0227d6eba91692dd317fe63d91a277fb691d2
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@bd699a79bd4361c116df955ae46be293a7c0c407
     with:
-      tool_revision: '21e0227d6eba91692dd317fe63d91a277fb691d2'
+      tool_revision: 'bd699a79bd4361c116df955ae46be293a7c0c407'
       require_lock: true
   native-source-modules:
     timeout-minutes: 90
