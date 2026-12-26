@@ -1791,6 +1791,7 @@ SuiteLedger.Run("NominalEnumV1GuestTests.Run", () => NominalEnumV1GuestTests.Run
 SuiteLedger.Run("NominalEnumFunctionV2GuestTests.Run", () => NominalEnumFunctionV2GuestTests.Run()); // source-nominal arg/result -> actual private MethodDef call
 SuiteLedger.Run("ExplicitReturnFlowTests.Run", () => ExplicitReturnFlowTests.Run()); // nonvoid explicit + void fallthrough CIL proof
 SuiteLedger.Run("StaticFactsV0Tests.Run", () => StaticFactsV0Tests.Run());
+SuiteLedger.Run("ToolHooksCapabilitiesV1Tests.Run", () => ToolHooksCapabilitiesV1Tests.Run());
 SuiteLedger.Run("ValueBoundaryTests.Run", () => ValueBoundaryTests.Run());
 SuiteLedger.Run("CpuGpuExecutionGraphTests.Run", () => CpuGpuExecutionGraphTests.Run());
 SuiteLedger.Run("AttoHotDeployContractV1Tests.Run", () => AttoHotDeployContractV1Tests.Run()); // shared contracts/v1/hot-deploy vectors
