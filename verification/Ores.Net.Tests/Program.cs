@@ -1795,6 +1795,7 @@ SuiteLedger.Run("StaticFactsV0Tests.Run", () => StaticFactsV0Tests.Run());
 SuiteLedger.Run("ToolHooksCapabilitiesV1Tests.Run", () => ToolHooksCapabilitiesV1Tests.Run());
 SuiteLedger.Run("ValueBoundaryTests.Run", () => ValueBoundaryTests.Run());
 SuiteLedger.Run("CpuGpuExecutionGraphTests.Run", () => CpuGpuExecutionGraphTests.Run());
+SuiteLedger.Run("AttoStdlibShardRouteGuestTests.Run", () => AttoStdlibShardRouteGuestTests.Run()); // shared stdlib/core/shard_route.atto compiled to CIL
 SuiteLedger.Run("AttoHotDeployContractV1Tests.Run", () => AttoHotDeployContractV1Tests.Run()); // shared contracts/v1/hot-deploy vectors
 SuiteLedger.Finish();
 Console.WriteLine("Oreslang .NET bootstrap, CFG verifier, CIL stress and structured source tests passed");
