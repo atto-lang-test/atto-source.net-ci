@@ -1,5 +1,3 @@
-using System.Buffers.Binary;
-
 namespace Ores.Net.Runtime;
 
 /// <summary>
@@ -8,11 +6,11 @@ namespace Ores.Net.Runtime;
 /// Every cell access validates and uses the state loan under one host lock.
 ///
 /// atto-spec chapter 27 section 1: the state words live in the actor's own
-/// heap (<see cref="ActorTicket.Heap"/>), one 8-byte little-endian word per
-/// field at actor-relative offset <c>index * 8</c>, in unmanaged arena bytes
-/// outside the CLR GC. Only the field kinds (bookkeeping) are managed. Each
-/// access runs inside one owner-validated arena turn, and retirement scrubs,
-/// frees and refunds the bytes.
+/// heap (<see cref="ActorTicket.Heap"/>), a 32-bit-addressed slab heap, one
+/// 8-byte little-endian word per field, in unmanaged bytes outside the CLR GC.
+/// Only the field kinds (bookkeeping) are managed. Every access is made under
+/// the host gate through the issued block, and retirement scrubs, frees and
+/// refunds the bytes.
 /// </summary>
 public sealed partial class OresVmHost
 {
@@ -21,23 +19,16 @@ public sealed partial class OresVmHost
     public readonly record struct ActorStateField(
         ActorStateScalarKind Kind, long Int64Default = 0, bool BooleanDefault = false);
 
-    private const int ActorStateWordBytes = sizeof(long);
-
     private static long LoadActorStateWord(ActorTicket actor, int index)
-    {
-        Span<byte> word = stackalloc byte[ActorStateWordBytes];
-        using (var heapTurn = actor.Heap.EnterTurn(actor.Id, actor.Epoch))
-            actor.Heap.Read(heapTurn, actor.StateBlock!, index * ActorStateWordBytes, word);
-        return BinaryPrimitives.ReadInt64LittleEndian(word);
-    }
+        => actor.Heap.Load(actor.StateBlock!, index);
 
     private static void StoreActorStateWord(ActorTicket actor, int index, long value)
-    {
-        Span<byte> word = stackalloc byte[ActorStateWordBytes];
-        BinaryPrimitives.WriteInt64LittleEndian(word, value);
-        using var heapTurn = actor.Heap.EnterTurn(actor.Id, actor.Epoch);
-        actor.Heap.Write(heapTurn, actor.StateBlock!, index * ActorStateWordBytes, word);
-    }
+        => actor.Heap.Store(actor.StateBlock!, index, value);
+
+    private static long ActorStateDefaultWord(ActorStateField field)
+        => field.Kind == ActorStateScalarKind.Int64
+            ? field.Int64Default
+            : field.BooleanDefault ? 1L : 0L;
 
     /// <summary>
     /// Install one bounded, immutable typed layout before the actor runs.
@@ -117,19 +108,10 @@ public sealed partial class OresVmHost
 
             // Allocate and initialize the state words in the actor heap before
             // publishing the layout: a failed charge leaves the actor unconfigured.
-            Span<byte> word = stackalloc byte[ActorStateWordBytes];
-            using (var heapTurn = actor.Heap.EnterTurn(actor.Id, actor.Epoch)) {
-                var block = actor.Heap.AllocatePersistent(
-                    heapTurn, fields.Length * ActorStateWordBytes, ActorStateWordBytes);
-                for (var i = 0; i < fields.Length; ++i) {
-                    BinaryPrimitives.WriteInt64LittleEndian(word,
-                        fields[i].Kind == ActorStateScalarKind.Int64
-                            ? fields[i].Int64Default
-                            : fields[i].BooleanDefault ? 1L : 0L);
-                    actor.Heap.Write(heapTurn, block, i * ActorStateWordBytes, word);
-                }
-                actor.StateBlock = block;
-            }
+            var block = actor.Heap.Allocate(fields.Length);
+            for (var i = 0; i < fields.Length; ++i)
+                actor.Heap.Store(block, i, ActorStateDefaultWord(fields[i]));
+            actor.StateBlock = block;
             actor.StateKinds = kinds;
             actor.StateLayoutIdentity = layoutIdentity;
         }
