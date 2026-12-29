@@ -28,16 +28,16 @@ public sealed partial class OresVmHost
     public sealed class ActorTicket
     {
         internal ActorTicket(IsolateHandle isolate, ulong id, ulong epoch,
-            ActorMailbox mailbox, ActorArena heap, int maxLiveReceives) {
+            ActorMailbox mailbox, AttoActorStateHeap heap, int maxLiveReceives) {
             Isolate = isolate; Id = id; Epoch = epoch; Mailbox = mailbox; Heap = heap;
             MaxLiveReceives = maxLiveReceives;
         }
         /// <summary>
         /// The one actor heap of this incarnation (atto-spec ch. 27 section 1):
-        /// unmanaged arena bytes, actor-relative offsets, owner-turn access only,
+        /// unmanaged slab bytes, 32-bit offsets, access under the host gate only,
         /// charged to the host's actor-heap budget, scrubbed at retirement.
         /// </summary>
-        internal ActorArena Heap { get; }
+        internal AttoActorStateHeap Heap { get; }
         internal IsolateHandle Isolate { get; }
         public ulong Id { get; }
         internal ulong Epoch { get; }
@@ -63,7 +63,7 @@ public sealed partial class OresVmHost
         // Compiler-owned typed state layout, installed once before any turn.
         // The values live in Heap (StateBlock); only the kinds are managed.
         internal ActorStateScalarKind[]? StateKinds { get; set; }
-        internal ActorArenaHandle? StateBlock { get; set; }
+        internal AttoActorStateHeap.Block? StateBlock { get; set; }
         internal string? StateLayoutIdentity { get; set; }
     }
 
@@ -162,13 +162,8 @@ public sealed partial class OresVmHost
     private static readonly TimeSpan QueuedTurnRecheck = TimeSpan.FromMilliseconds(5);
     [ThreadStatic] private static bool _inGuestTurn;
 
-    // Per-actor heap quota (logical; demand-backed, so native bytes and the
-    // budget charge follow actual allocation) and the host's aggregate budget.
-    // The arena also charges the process-wide ActorArenaBudget.Process cap.
-    internal const int ActorHeapPersistentBytes = 64 * 1024;
-    internal const int ActorHeapScratchBytes = 4 * 1024;
-    private const int ActorHeapMaxAllocations = 64;
-    private const int ActorHeapMaxLoans = 16;
+    // Aggregate budget for this host's actor heaps. Each heap charges its one
+    // slab page on first allocation, here and to ActorArenaBudget.Process.
     private readonly ActorArenaBudget _actorHeapBudget;
 
     public OresVmHost(int maxTenants = 32, long maxQueuedMailBytes = 256L * 1024 * 1024,
@@ -288,15 +283,13 @@ public sealed partial class OresVmHost
             // Every actor incarnation owns exactly one heap, opened here, bound
             // to (id, epoch) and retired with the actor (atto-spec ch. 27 s. 1).
             ulong epoch = s.NextActorEpoch;
-            var heap = new ActorArena(id, epoch, ActorHeapPersistentBytes,
-                ActorHeapScratchBytes, ActorHeapMaxAllocations, ActorHeapMaxLoans,
-                ActorHeapMaxLoans, _actorHeapBudget, demandBacked: true);
+            var heap = new AttoActorStateHeap(_actorHeapBudget);
             ActorTicket actor;
             try {
                 // Existing byte-copy mailbox enforces ActorRef capability and queue caps.
                 actor = new ActorTicket(handle, id, epoch, new ActorMailbox(id), heap, serial ? 1 : maxLiveReceives);
             } catch {
-                heap.Dispose();
+                heap.Retire();
                 throw;
             }
             s.NextActorEpoch++;
@@ -725,10 +718,9 @@ public sealed partial class OresVmHost
             s.QueuedMailBytes -= actor.QueuedBytes;
             _queuedMailBytes -= actor.QueuedBytes;
             actor.QueuedBytes = 0;
-            // Physical retirement of the actor heap: the arena scrubs and frees
-            // its bytes and refunds the budget. An outstanding read loan or
-            // lifetime pin keeps it retired-but-unreclaimed (quarantined) until
-            // released; pinned memory is never freed.
+            // Physical retirement of the actor heap: scrub and free its bytes,
+            // then refund the budget. No loan or span into it outlives the
+            // host gate, so nothing can still be reading it.
             actor.StateKinds = null;
             actor.StateBlock = null;
             actor.StateLayoutIdentity = null;
