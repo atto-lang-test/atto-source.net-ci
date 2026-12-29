@@ -31,7 +31,7 @@ jobs:
           git hash-object runtime/Ores.Net.Runtime/UniversalHotLoadV1.cs
           git hash-object verification/Ores.Net.Tests/UniversalHotLoadV1SelfTest.cs
       - name: Install .NET 10 SDK
-        uses: actions/setup-dotnet@d4bdcbe04912f505eaa29b3c62b4c24b99ea5ab5
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           dotnet-version: '10.0.x'
       - name: Execute .NET self-tests including UHL-1 admission
