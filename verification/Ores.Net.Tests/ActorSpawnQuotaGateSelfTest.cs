@@ -12,6 +12,16 @@ internal static class ActorSpawnQuotaGateSelfTest
     public static void Run()
     {
         var unit=new ActorSpawnQuotaGate.Charge(1,1,1,1);
+        foreach (var invalid in new[] { unit with { Heap=0 }, unit with { Stacks=0 },
+                                        unit with { MailboxBytes=0 }, unit with { Messages=0 } })
+        {
+            Deny(()=>new ActorSpawnQuotaGate(invalid,1,1),"E_SPAWN_POLICY");
+            var valid=new ActorSpawnQuotaGate(unit,1,1);
+            Deny(()=>valid.Reserve(invalid),"E_SPAWN_QUOTA");
+            Require(valid.Usage==default);
+        }
+        Deny(()=>new ActorSpawnQuotaGate(unit,0,1),"E_SPAWN_POLICY");
+        Deny(()=>new ActorSpawnQuotaGate(unit,1,0),"E_SPAWN_POLICY");
         var g=new ActorSpawnQuotaGate(unit,1,2);
         var other=new ActorSpawnQuotaGate(unit,1,2);
         var p=g.Reserve(unit);

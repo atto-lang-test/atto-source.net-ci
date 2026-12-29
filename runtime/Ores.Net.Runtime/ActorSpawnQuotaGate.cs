@@ -52,7 +52,7 @@ public sealed class ActorSpawnQuotaGate
     {
         if (!limit.Positive || slots <= 0 || receivesPerActor <= 0 ||
             (long)slots * receivesPerActor > 1_048_576)
-            throw new ArgumentOutOfRangeException(nameof(slots));
+            throw Denied("E_SPAWN_POLICY");
         _limit=limit; _entries=new Entry[slots]; _receives=new ulong[slots, receivesPerActor];
     }
     public Charge Usage { get { lock (_lock) return _used; } }
@@ -63,7 +63,7 @@ public sealed class ActorSpawnQuotaGate
             if (!charge.Positive || !charge.Fits(_limit,_used)) throw Denied("E_SPAWN_QUOTA");
             int slot=Array.FindIndex(_entries, static e => e.Phase==Phase.Free);
             if (slot<0) throw Denied("E_SPAWN_FULL");
-            if (_generation==ulong.MaxValue) throw Denied("E_SPAWN_GENERATION_EXHAUSTED");
+            if (_generation==ulong.MaxValue) throw Denied("E_SPAWN_GENERATION");
             ulong generation=++_generation;
             _entries[slot]=new Entry { Phase=Phase.Initializing, Charge=charge, Generation=generation };
             _used=_used.Add(charge);
