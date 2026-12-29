@@ -16,8 +16,8 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 
 $cases = @(
     @{ Name='overflow'; Expected='overflow'; Source='examples/overflow.ores' },
-    @{ Name='division-by-zero'; Expected='float result lowering'; Source='examples/division-by-zero.ores' },
-    @{ Name='division-overflow'; Expected='float result lowering'; Source='examples/division-overflow.ores' }
+    @{ Name='division-by-zero'; Expected='Checked integer division requires typed guest error lowering'; Source='examples/division-by-zero.ores' },
+    @{ Name='division-overflow'; Expected='Checked integer division requires typed guest error lowering'; Source='examples/division-overflow.ores' }
 )
 
 foreach ($case in $cases) {

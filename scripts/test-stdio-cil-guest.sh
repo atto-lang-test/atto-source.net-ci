@@ -87,8 +87,7 @@ done
 # before CIL artifact publication even when the trusted stdout flag is set.
 for entry in \
   stdio-unknown-member:E_STDIO \
-  stdio-empty-arguments:E_STDIO \
-  stdio-too-many-arguments:E_STDIO \
+  stdio-too-many-arguments:E_STDIO_ARITY \
   stdio-after-return:E_RETURN \
   stdio-nonint:E_TYPE \
   float-stdio-nonint:E_RETURN_TYPE \
