@@ -196,9 +196,9 @@ internal static class FrozenDependencyGraphSelfTest
         var session=new FrozenCilSession();
         var cold=session.Compile(main,new[]{c,d},true);
         var clean=CilEmitter.BuildLibrary(OresStructuredParser.CompileFrozenScalar(main,new[]{c,d}));
-        if(cold.Reused||!cold.Cil.AsSpan().SequenceEqual(clean))throw new InvalidOperationException("cold CIL differs");
+        if(cold.Reused||cold.ReparsedProviders!=2||cold.ReusedProviders!=0||!cold.Cil.AsSpan().SequenceEqual(clean))throw new InvalidOperationException("cold CIL differs");
         var warm=session.Compile(main,new[]{d,c});
-        if(!warm.Reused||!warm.Cil.AsSpan().SequenceEqual(clean))throw new InvalidOperationException("warm CIL differs");
+        if(!warm.Reused||warm.ReparsedProviders!=0||warm.ReusedProviders!=0||!warm.Cil.AsSpan().SequenceEqual(clean))throw new InvalidOperationException("warm CIL differs");
         System.IO.Directory.CreateDirectory(output);
         System.IO.File.WriteAllBytes(System.IO.Path.Combine(output,"cold.dll"),cold.Cil);
         System.IO.File.WriteAllBytes(System.IO.Path.Combine(output,"warm.dll"),warm.Cil);
@@ -208,12 +208,50 @@ internal static class FrozenDependencyGraphSelfTest
         Deny("E_AMBIGUOUS",()=>session.Compile(main,new[]{c,c}));
         Deny("E_UNBOUND",()=>session.Compile(main.Replace("answer(21)","missing(21)"),new[]{c,d}));
         if(!session.Compile(main,new[]{d,c}).Reused)throw new InvalidOperationException("failed build invalidated memo");
+        var changedConsumer=main.Replace("answer(21)","answer(20)");
+        var consumerEdit=session.Compile(changedConsumer,new[]{d,c});
+        if(consumerEdit.Reused||consumerEdit.ReparsedProviders!=0||consumerEdit.ReusedProviders!=2||
+           !consumerEdit.Cil.AsSpan().SequenceEqual(CilEmitter.BuildLibrary(OresStructuredParser.CompileFrozenScalar(changedConsumer,new[]{c,d}))))
+            throw new InvalidOperationException("consumer edit must retain provider parses");
+        var restored=session.Compile(main,new[]{c,d});
+        if(restored.Reused||restored.ReparsedProviders!=0||restored.ReusedProviders!=2||!restored.Cil.AsSpan().SequenceEqual(clean))
+            throw new InvalidOperationException("consumer restore must retain provider parses");
         var c2=Snapshot(C,"1.0.0",new(),new(),"use namespace network; pub fnc answer(int x):int{return x*2+1;}");
         var edit=session.Compile(main,new[]{c2,d});
-        if(edit.Reused||!edit.Cil.AsSpan().SequenceEqual(CilEmitter.BuildLibrary(OresStructuredParser.CompileFrozenScalar(main,new[]{c2,d})))||
+        if(edit.Reused||edit.ReparsedProviders!=1||edit.ReusedProviders!=1||!edit.Cil.AsSpan().SequenceEqual(CilEmitter.BuildLibrary(OresStructuredParser.CompileFrozenScalar(main,new[]{c2,d})))||
             edit.Cil.AsSpan().SequenceEqual(clean))throw new InvalidOperationException("edited CIL differs");
         System.IO.File.WriteAllBytes(System.IO.Path.Combine(output,"edit.dll"),edit.Cil);
-        Console.WriteLine("INCREMENTAL_NET_CIL|cold-warm-byte-identical|repinned-edit|defensive-copy|rollback");
+        var forced=session.Compile(main,new[]{c2,d},true);
+        if(forced.Reused||forced.ReparsedProviders!=2||forced.ReusedProviders!=0||!forced.Cil.AsSpan().SequenceEqual(edit.Cil))
+            throw new InvalidOperationException("forced cold must reparse providers");
+        long cost=(long)System.Text.Encoding.UTF8.GetByteCount(main)+clean.LongLength;
+        foreach(var p in new[]{c,d})cost+=(long)System.Text.Encoding.UTF8.GetByteCount(p.Name)+
+            System.Text.Encoding.UTF8.GetByteCount(p.Version)+System.Text.Encoding.UTF8.GetByteCount(p.LockDigest);
+        if(cost<=0||cost>=4*1024*1024)throw new InvalidOperationException("invalid fixture budget");
+        foreach(int budget in new[]{0,(int)cost-1,(int)cost,4*1024*1024}){
+            var bounded=new FrozenCilSession(budget);
+            var first=bounded.Compile(main,new[]{c,d});
+            bool retains=budget>=cost;
+            if(first.Reused||!first.Cil.AsSpan().SequenceEqual(clean)||
+                bounded.RetainedBytes!=(retains?(int)cost:0))throw new InvalidOperationException("CIL budget admission");
+            Deny("E_UNBOUND",()=>bounded.Compile(main.Replace("answer(21)","missing(21)"),new[]{c,d}));
+            if(bounded.RetainedBytes!=(retains?(int)cost:0))throw new InvalidOperationException("CIL budget rollback");
+            var hit=bounded.Compile(main,new[]{d,c});
+            if(hit.Reused!=retains||!hit.Cil.AsSpan().SequenceEqual(clean))throw new InvalidOperationException("CIL budget hit");
+            hit.Cil[0]^=1;
+            var fresh=bounded.Compile(main,new[]{c,d},true);
+            if(fresh.Reused||!fresh.Cil.AsSpan().SequenceEqual(clean))throw new InvalidOperationException("CIL budget cold");
+            var changed=bounded.Compile(main,new[]{c2,d});
+            if(changed.Reused||!changed.Cil.AsSpan().SequenceEqual(edit.Cil)||bounded.RetainedBytes>budget)
+                throw new InvalidOperationException("CIL budget edit");
+        }
+        foreach(int badBudget in new[]{-1,4*1024*1024+1}){
+            bool denied=false;
+            try{_=new FrozenCilSession(badBudget);}catch(ArgumentOutOfRangeException){denied=true;}
+            if(!denied)throw new InvalidOperationException("invalid retention budget accepted");
+        }
+        Console.WriteLine("NET_CIL_BUDGET_PASS|lanes=4");
+        Console.WriteLine("INCREMENTAL_NET_CIL|cold-warm-byte-identical|repinned-edit|defensive-copy|rollback|provider-parses=2/0/1/2");
     }
 
     internal static void EmitSessionGuests(string output)

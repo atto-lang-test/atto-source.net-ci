@@ -55,6 +55,11 @@ public static class GuestResults
 
     public static GuestResultI64 Ok(long value) => new(value, false, null);
     public static GuestResultI64 OkOption(bool hasValue, long value) => new(value, hasValue, null);
+    // Direct outer Option trap success only. Absence is data, never a throw.
+    // No numeric public Error ABI is assigned; each escaping None gets its
+    // own nominal Error object. Some carries the original scalar bits.
+    public static GuestResultI64 NormalizeTrapOption(bool hasValue, long value) =>
+        hasValue ? Ok(value) : Err(new GuestError("OptionAbsentError", "optional success is absent"));
     public static GuestResultI64 Err(GuestError error) => new(0, false, error);
     public static GuestResultI64 ErrText(string error) => new(0, false, null, error);
     public static GuestResultI64 FromThrow(GuestThrowSignal signal) => Err(signal.Error);
@@ -75,6 +80,9 @@ public static class GuestResults
     public static string UnwrapTextErr(GuestResultI64 value) => value.TextError
         ?? throw new GuestPanicSignal(CreateError("called Result::unwrap_err() on Ok"));
     public static bool TextEquals(string left, string right) => string.Equals(left, right, StringComparison.Ordinal);
+    public static string ConcatText(string left, string right) => string.Concat(left, right);
+    public static string ReplaceLiteralText(string text, string needle, string replacement) =>
+        text.Replace(needle, replacement, StringComparison.Ordinal);
     public static long UnwrapOption(bool present, long value) => present ? value
         : throw new GuestThrowSignal(new GuestError("OptionUnwrapError", "called Option::unwrap() on None"));
     private static GuestThrowSignal ResultUnwrapFailure(GuestResultI64 value) =>

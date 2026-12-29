@@ -16,7 +16,35 @@ public sealed class FrozenCilSession
     private sealed record Pin(string Name,string Version,string Digest);
     private sealed record Entry(string Consumer,Pin[] Pins,byte[] Cil);
     private Entry? previous;
-    public sealed record Build(byte[] Cil,bool Reused);
+    private const int MaxBudget=4*1024*1024;
+    private readonly int byteBudget;
+    private int retainedBytes;
+    public FrozenCilSession() : this(MaxBudget) {}
+    public FrozenCilSession(int byteBudget)
+    {
+        if(byteBudget<0||byteBudget>MaxBudget)
+            throw new ArgumentOutOfRangeException(nameof(byteBudget));
+        this.byteBudget=byteBudget;
+    }
+    // Account UTF-8 consumer and pin fields plus CIL payload. Frontend
+    // provider parse reuse and managed allocation overhead are separate.
+    public int RetainedBytes { get { lock(gate) return retainedBytes; } }
+    private static long Cost(string consumer,Pin[] pins,byte[] cil)
+    {
+        long bytes=System.Text.Encoding.UTF8.GetByteCount(consumer);
+        foreach(var p in pins)
+            bytes+=(long)System.Text.Encoding.UTF8.GetByteCount(p.Name)+
+                System.Text.Encoding.UTF8.GetByteCount(p.Version)+
+                System.Text.Encoding.UTF8.GetByteCount(p.Digest);
+        return bytes+cil.LongLength;
+    }
+    private readonly OresStructuredParser.FrozenScalarSession frontend=new();
+    public sealed record Build(byte[] Cil,bool Reused) {
+        // Zero on an exact CIL hit; otherwise counts of provider parse work.
+        // Consumer parsing and full current CFG verification still run on misses.
+        public int ReparsedProviders {get;init;}
+        public int ReusedProviders {get;init;}
+    }
     public Build Compile(string consumer,IReadOnlyList<FrozenImportSnapshot> packages,bool cold=false)
     {
         lock(gate) {
@@ -28,14 +56,16 @@ public sealed class FrozenCilSession
                 .Select(x=>new Pin(x.Name,x.Version,x.LockDigest)).ToArray();
             if(!cold&&previous is {} entry&&entry.Consumer==consumer&&entry.Pins.SequenceEqual(pins))
                 return new((byte[])entry.Cil.Clone(),true);
-            // Fresh ordinary compiler, full CFG and linkage verification, no
-            // implicit fallback or acceptance of caller-supplied artifact.
-            var module=OresStructuredParser.CompileFrozenScalar(consumer,current);
-            var bytes=CilEmitter.BuildLibrary(module);
-            if(bytes.Length>4*1024*1024)
-                throw new FormatException("E_CACHE_OUTPUT: CIL artifact exceeds budget");
-            previous=new(consumer,pins,bytes);
-            return new((byte[])bytes.Clone(),false);
+            // Reuse only private compiler-produced provider parse results.
+            // Full current CFG/linkage verification and CIL emission still run.
+            var result=frontend.CompileCil(consumer,current,cold);
+            var output=(byte[])result.Cil.Clone();
+            long cost=Cost(consumer,pins,result.Cil);
+            previous=cost<=byteBudget?new(consumer,pins,result.Cil):null;
+            retainedBytes=cost<=byteBudget?(int)cost:0;
+            return new(output,false) {
+                ReparsedProviders=result.Reparsed,ReusedProviders=result.Reused
+            };
         }
     }
 }
