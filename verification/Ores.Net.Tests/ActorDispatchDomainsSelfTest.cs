@@ -384,7 +384,12 @@ internal static class ActorDispatchDomainsSelfTest
 
     private static void RealReadinessAndActorDataUseTheSameCarrier()
     {
-        using var reactor = new LoopbackReactor();
+        using var input = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        input.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        input.Blocking = false;
+        sender.Connect(input.LocalEndPoint!);
+        using var reactor = new SocketReadinessReactor(4);
         using var runtime = new ActorRuntime(new ActorRuntimeOptions
         {
             MaxActors = 4,
@@ -398,7 +403,7 @@ internal static class ActorDispatchDomainsSelfTest
             }
         });
         using var delivered = new ManualResetEventSlim();
-        int actorThread = 0;
+        int actorThread = 0, pollThread = 0;
         byte result = 0;
         var actor = runtime.Spawn(ActorKind.Shared, (_, mail) =>
         {
@@ -406,62 +411,56 @@ internal static class ActorDispatchDomainsSelfTest
             result = mail.Span[0];
             delivered.Set();
         });
-        reactor.Register(value => runtime.Send(actor, new[] { value }));
-        reactor.Emit(42);
+        var watch = reactor.TryWatch(input, SelectMode.SelectRead, TimeSpan.FromSeconds(2), outcome =>
+        {
+            Require(outcome == SocketReadiness.Ready, "actual UDP socket ready");
+            Span<byte> bytes = stackalloc byte[1];
+            Require(input.Receive(bytes) == 1, "actual UDP datagram read");
+            pollThread = Environment.CurrentManagedThreadId;
+            runtime.Send(actor, bytes);
+        });
+        Require(watch is not null, "readiness admission");
+        Require(reactor.TryWatch(input, SelectMode.SelectRead, TimeSpan.FromSeconds(2), _ => { }) is null,
+            "duplicate directional watch denied");
+        Require(sender.Send(new byte[] { 42 }) == 1, "UDP test packet published");
         Require(delivered.Wait(TimeSpan.FromSeconds(5)), "actual UDP readiness schedules actor DATA");
-        Require(result == 42 && actorThread == reactor.PollThread && actorThread != 0,
+        Require(result == 42 && actorThread == pollThread && actorThread != 0,
             "the same existing carrier observes readiness and runs the actor turn");
-        Require(runtime.StartedCarrierThreads == 1 && runtime.SharedReactorFailure is null,
+        Require(!reactor.Cancel(watch!), "completed watch cannot be cancelled or reused");
+
+        using var cancelled = new ManualResetEventSlim();
+        var cancelledWatch = reactor.TryWatch(input, SelectMode.SelectRead, Timeout.InfiniteTimeSpan, outcome =>
+        {
+            Require(outcome == SocketReadiness.Cancelled, "cancelled readiness disposition");
+            Require(Environment.CurrentManagedThreadId == pollThread, "cancel is published on the carrier");
+            cancelled.Set();
+        });
+        Require(cancelledWatch is not null && reactor.Cancel(cancelledWatch), "watch cancellation won");
+        Require(!reactor.Cancel(cancelledWatch!), "cancellation is one shot");
+        Require(cancelled.Wait(TimeSpan.FromSeconds(5)), "cancelled watch delivered");
+
+        using var timedOut = new ManualResetEventSlim();
+        Require(reactor.TryWatch(input, SelectMode.SelectRead, TimeSpan.FromMilliseconds(20), outcome =>
+        {
+            Require(outcome == SocketReadiness.TimedOut, "monotonic socket deadline won");
+            Require(Environment.CurrentManagedThreadId == pollThread, "deadline is published on the carrier");
+            timedOut.Set();
+        }) is not null, "new read admitted following cancellation");
+        Require(timedOut.Wait(TimeSpan.FromSeconds(5)), "deadline delivered");
+
+        using var closed = new ManualResetEventSlim();
+        Require(reactor.TryWatch(input, SelectMode.SelectRead, Timeout.InfiniteTimeSpan, outcome =>
+        {
+            Require(outcome == SocketReadiness.Closed, "shutdown watch disposition");
+            closed.Set();
+        }) is not null, "watch pending during shutdown");
+        reactor.Close();
+        Require(closed.Wait(TimeSpan.FromSeconds(5)), "closed readiness delivered before retirement");
+        Require(SpinWait.SpinUntil(() => reactor.PendingCount == 0, TimeSpan.FromSeconds(5)),
+            "reactor registrations and publications fully retired");
+        Require(runtime.StartedCarrierThreads == 1 && runtime.SharedReactorFailure is null && reactor.Failure is null,
             "one shared carrier without reactor or mailman thread");
         runtime.Stop(actor);
-    }
-
-    private sealed class LoopbackReactor : SharedReactorPool.IReactor, IDisposable
-    {
-        private readonly Socket _input = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        private readonly Socket _sender = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        private readonly AutoResetEvent _wake = new(false);
-        private Action<byte>? _receiver;
-        private int _polling;
-        internal int PollThread;
-
-        internal LoopbackReactor()
-        {
-            _input.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-            _input.Blocking = false;
-            _sender.Connect(_input.LocalEndPoint!);
-        }
-
-        internal void Register(Action<byte> receiver) => Volatile.Write(ref _receiver, receiver);
-        internal void Emit(byte value)
-        {
-            Require(_sender.Send(new[] { value }) == 1, "UDP test packet published");
-            Wake();
-        }
-
-        public void Poll(bool mayWait)
-        {
-            Require(Interlocked.Increment(ref _polling) == 1, "exclusive reactor poll lease");
-            try
-            {
-                if (mayWait) _wake.WaitOne(2);
-                var receiver = Volatile.Read(ref _receiver);
-                if (receiver is null || !_input.Poll(0, SelectMode.SelectRead)) return;
-                Span<byte> bytes = stackalloc byte[1];
-                Require(_input.Receive(bytes) == 1, "actual UDP datagram read");
-                PollThread = Environment.CurrentManagedThreadId;
-                receiver(bytes[0]);
-            }
-            finally { Interlocked.Decrement(ref _polling); }
-        }
-
-        public void Wake() => _wake.Set();
-        public void Dispose()
-        {
-            _sender.Dispose();
-            _input.Dispose();
-            _wake.Dispose();
-        }
     }
 
     private static void Require(bool condition, string scenario)

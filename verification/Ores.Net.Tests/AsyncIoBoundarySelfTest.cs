@@ -93,6 +93,36 @@ internal static class AsyncIoBoundarySelfTest
             if (!ForbiddenWait(code, file))
                 throw new Exception("FAILED: completed-task audit admitted " + name);
         }
+        // The readiness service has two private nonblocking UDP control
+        // endpoints solely for interrupting Select. The guest data-plane
+        // boundary continues to reject every other synchronous call.
+        const string wakeControl = """
+            private readonly Socket _wakeReader;
+            private readonly Socket _wakeWriter;
+            void Start() {
+                _wakeReader = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                _wakeReader.Blocking = false;
+                _wakeWriter = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                _wakeWriter.Blocking = false;
+                _wakeWriter.Connect(_wakeReader.LocalEndPoint!);
+            }
+            void Signal() { _wakeWriter.Send(signal); }
+            void Drain() { _wakeReader.Receive(buffer); }
+            """;
+        const string reactorPath = "runtime/Ores.Net.Runtime/SocketReadinessReactor.cs";
+        if (Forbidden.Any(r => r.Pattern.IsMatch(ReviewedWakeSocketCode(wakeControl, reactorPath))))
+            throw new Exception("FAILED: nonblocking reactor wake channel mistaken for guest data-plane");
+        foreach (string invalid in new[] {
+            wakeControl + socket,
+            wakeControl.Replace("_wakeWriter.Blocking = false", "_wakeWriter.Blocking = true"),
+            wakeControl.Replace("SocketType.Dgram", "SocketType.Stream"),
+            wakeControl + "void Escape() { _wakeWriter.Send(other); }",
+            wakeControl.Replace("_wakeReader.Receive(buffer)", "guestSocket.Receive(buffer)")
+        })
+            if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedWakeSocketCode(invalid, reactorPath))))
+                throw new Exception("FAILED: reactor wake exception admitted unrelated socket I/O");
+        if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedWakeSocketCode(wakeControl, "runtime/Other.cs"))))
+            throw new Exception("FAILED: reactor wake exception escaped reviewed provider");
         string root = FindRepositoryRoot();
         string runtime = Path.Combine(root, "runtime");
         int scanned = 0;
@@ -107,6 +137,7 @@ internal static class AsyncIoBoundarySelfTest
             scanned++;
             string code = StripCommentsAndLiterals(File.ReadAllText(path, Encoding.UTF8));
             code = ReviewedMailboxCode(code, Path.GetFileName(path));
+            code = ReviewedWakeSocketCode(code, Path.GetRelativePath(root, path).Replace('\\', '/'));
             code = ReviewedCompletedTaskCode(code, Path.GetFileName(path));
             foreach (var rule in Forbidden)
             {
@@ -150,6 +181,31 @@ internal static class AsyncIoBoundarySelfTest
         // removed from this lexical socket audit. All other calls still scan.
         return Regex.Replace(code, site.Value.Call,
             "VerifiedActorMailboxAdmission(", RegexOptions.CultureInvariant);
+    }
+
+    private static string ReviewedWakeSocketCode(string code, string relativePath)
+    {
+        if (relativePath != "runtime/Ores.Net.Runtime/SocketReadinessReactor.cs") return code;
+        const string socketConstructor = @"new\s+Socket\s*\(\s*AddressFamily\.InterNetwork\s*,\s*SocketType\.Dgram\s*,\s*ProtocolType\.Udp\s*\)\s*;";
+        foreach (string name in new[] { "_wakeReader", "_wakeWriter" })
+        {
+            if (Regex.Matches(code, @"\bprivate\s+readonly\s+Socket\s+" + name + @"\s*;").Count != 1 ||
+                Regex.Matches(code, @"\b" + name + @"\s*=\s*" + socketConstructor).Count != 1 ||
+                Regex.Matches(code, @"\b" + name + @"\.Blocking\s*=\s*false\s*;").Count != 1 ||
+                Regex.Matches(code, @"\b" + name + @"\.Blocking\s*=").Count != 1)
+                return code;
+        }
+        string[] calls = {
+            @"(?<![\w.])_wakeWriter\.Connect\(\s*_wakeReader\.LocalEndPoint!\s*\)",
+            @"(?<![\w.])_wakeWriter\.Send\(\s*signal\s*\)",
+            @"(?<![\w.])_wakeReader\.Receive\(\s*buffer\s*\)"
+        };
+        foreach (string call in calls)
+        {
+            if (Regex.Matches(code, call).Count != 1) return code;
+            code = Regex.Replace(code, call, "VerifiedNonblockingWakeControl()");
+        }
+        return code;
     }
 
     internal static string AuditCompletedTaskObservations(string source) =>
