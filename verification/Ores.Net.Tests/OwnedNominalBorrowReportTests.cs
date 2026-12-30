@@ -58,6 +58,24 @@ internal static class OwnedNominalBorrowReportTests
                 .Any(block => block.GetProperty("successors").GetArrayLength() == 2))
                 throw new Exception("Named lifetime branch paths were flattened");
         }
+        JsonElement[] temporary = Report(Item + "fnc read(Item item): int { return item.value; } " +
+            "pub fnc main(): int { return read(new Item(42)); }");
+        RequireVerdict(temporary[^1], "accept");
+        RequireOps(temporary[^1], "Init", "Borrow", "EndBorrow", "DropIfOwned", "Return");
+        JsonElement[] temporaryOps = temporary[^1].GetProperty("mir").GetProperty("blocks").EnumerateArray()
+            .SelectMany(block => block.GetProperty("instructions").EnumerateArray())
+            .Select(instruction => instruction.GetProperty("op")).ToArray();
+        JsonElement initialized = temporaryOps.Single(op => op.GetProperty("op").GetString() == "Init");
+        JsonElement borrowed = temporaryOps.Single(op => op.GetProperty("op").GetString() == "Borrow");
+        JsonElement ended = temporaryOps.Single(op => op.GetProperty("op").GetString() == "EndBorrow");
+        JsonElement dropped = temporaryOps.Single(op => op.GetProperty("op").GetString() == "DropIfOwned");
+        if (initialized.GetProperty("owner").GetInt32() != borrowed.GetProperty("owner").GetInt32() ||
+            initialized.GetProperty("owner").GetInt32() != dropped.GetProperty("owner").GetInt32() ||
+            borrowed.GetProperty("loan").GetInt32() != ended.GetProperty("loan").GetInt32() ||
+            Array.IndexOf(temporaryOps, borrowed) >= Array.IndexOf(temporaryOps, ended) ||
+            Array.IndexOf(temporaryOps, ended) >= Array.IndexOf(temporaryOps, dropped))
+            throw new Exception("Temporary call loan must retain the checked owner until its loan expires");
+
         JsonElement moved = Report(Item + "pub fnc main() -> int { val p = new Item(21); loop { if p.value eq 21 do val q = take! p; break; fi } return p.value; }").Single();
         RequireVerdict(moved, "reject", "E_MOVED"); RequireOps(moved, "Move", "Read", "DropIfOwned");
         JsonElement unsupported = Report(Item + "pub fnc main() -> int { let p = new Item(21); set p <- new Item(42); return p.value; }").Single();

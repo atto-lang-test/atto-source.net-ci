@@ -6,10 +6,15 @@ internal static class OwnedNominalLocalAuthorityTests
         define class Boxed as
           pub let int value = 1;
           pub update(mut self)(): void { set self.value <- 42; }
+          pub inspect(): int { return self.value; }
         end
         fnc write(borrow! mut Boxed target): void { set target.value <- 42; }
         define class Holder as pub let mut Boxed item; end
         fnc forward(mut Boxed target): void { write(target); }
+        fnc make(): Boxed { return new Boxed(); }
+        fnc holder(): Holder { return new Holder(new Boxed()); }
+        fnc read(Boxed item): int { return item.value; }
+        fnc process(borrow! Boxed item): int { return read(item); }
         """;
 
     private static void Emit(string body) => OresStructuredParser.EmitOwnedNominalCSharp(
@@ -55,7 +60,24 @@ internal static class OwnedNominalLocalAuthorityTests
         Emit("val x = new Boxed(); forward(borrow! x); return x.value;");
         Emit("val x = new Boxed(); val writer = borrow! mut x; write(writer); return writer.value;");
         Reject("val x = new Boxed(); val reader = borrow! x; write(reader); return reader.value;", "BORROW");
+        // Complete managed storage and independently owned results give a
+        // synchronous temporary loan an actual checked call owner.
+        Emit("return read(make());");
+        Emit("return read(new Boxed());");
+        Emit("return make().inspect();");
+        Emit("val x = new Boxed(); return process(borrow! x);");
+        RejectAmbiguousTemporary("return read(holder().item);");
+        RejectAmbiguousTemporary("return holder().item.inspect();");
+        RejectAmbiguousTemporary("return read(borrow! holder().item);");
+        RejectAmbiguousTemporary("val x = new Boxed(); return read(take! x);");
         ExplicitWorkersSelection();
+    }
+
+    private static void RejectAmbiguousTemporary(string body)
+    {
+        try { Emit(body); }
+        catch (FormatException e) when (e.Message.Contains("E_BORROW_AMBIGUOUS", StringComparison.Ordinal)) { return; }
+        throw new Exception("Expected a proven temporary loan place for " + body);
     }
 
     private static void RejectMissingMutableArgument(string body)
