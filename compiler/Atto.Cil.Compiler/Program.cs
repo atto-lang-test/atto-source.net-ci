@@ -860,7 +860,12 @@ internal sealed class Parser
                         {
                             bool imperative = !prefix && Eat("do");
                             if (!imperative) Require("then");
-                            statements.Add(Keyword(condition, imperative, depth));
+                            var branch = Keyword(condition, imperative, depth);
+                            // Keep the historical single-return guard diagnostic and lowering.
+                            if (!prefix && !imperative && branch.No == null &&
+                                branch.Yes is [ReturnStmt terminal])
+                                statements.Add(new ConditionalReturnStmt(condition, terminal.Value));
+                            else statements.Add(branch);
                             Require("fi");
                         }
                     }
