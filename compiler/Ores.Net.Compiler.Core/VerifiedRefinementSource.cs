@@ -675,6 +675,10 @@ public static partial class OresParser
                 try { loopBody=ParseStrictReturns(declared,guaranteed,name,upperParameters,parameters,required,depth+1); }
                 finally { strictLoopExits.Pop(); }
                 Expect("}");
+                // Validate the body first so missing initializers and unsafe
+                // expressions are diagnosed even for a zero-trip loop.
+                if(writes.Count==0 && !loop.HasBreak && !StrictAlwaysReturns(loopBody))
+                    throw new FormatException("E_VERIFY_UNSUPPORTED: strict while requires an update or exit");
                 if(!StrictAlwaysStops(loopBody))foreach(var key in writes)
                     savedMutable[key].Require(verifiedLocals[key],"E_REFINEMENT_BINDING","loop backedge "+key);
                 RestoreStrict(loop.HasBreak?header:p.No);
