@@ -22,6 +22,12 @@ internal sealed record LinkedModuleContext(string UnitIdentity, bool Entry,
 
 public sealed record SourceUnitIdentity(string Path, string Sha256, int Utf8Bytes);
 
+internal sealed record ResolvedSourceImport(SourceImport Import, string TargetIdentity);
+internal sealed record ResolvedSourceUnit(string Identity, string Source, bool Entry,
+    string? ExpectedNamespace, IReadOnlyList<ResolvedSourceImport> Imports);
+internal sealed record ResolvedSourceGraph(IReadOnlyList<ResolvedSourceUnit> Units,
+    IReadOnlyList<SourceUnitIdentity> Witnesses, string GraphSha256);
+
 /// <summary>Verified static CIL module and identities of the exact admitted bytes.</summary>
 public sealed class SourceModuleCompilation
 {
@@ -123,6 +129,64 @@ public static class OresSourceModuleCompiler
 
     public static SourceModuleCompilation Compile(string entrypoint, IReadOnlyList<string> sourceRoots)
     {
+        ResolvedSourceGraph graph = LoadGraph(entrypoint, sourceRoots, ownedNominal: false);
+        var methods = new Dictionary<string, StructuredFunction>(StringComparer.Ordinal);
+        var order = new List<string>();
+        var parsed = new Dictionary<string, StructuredLinkedUnit>(StringComparer.Ordinal);
+        StructuredProgram? rootProgram = null;
+        foreach (var unit in graph.Units)
+        {
+            var bindings = new Dictionary<string, StructuredFunction>(StringComparer.Ordinal);
+            var importedNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var resolved in unit.Imports)
+            {
+                SourceImport import = resolved.Import;
+                if (!importedNames.Add(import.Name)) throw new FormatException($"Duplicate import binding '{import.Name}' in {unit.Identity}");
+                string targetPath = resolved.TargetIdentity;
+                var target = parsed[targetPath];
+                if (import.Kind == "fnc")
+                {
+                    if (!target.Exports.TryGetValue(import.ExportedName ?? import.Name, out var declaration))
+                        throw new FormatException($"Import '{import.Name}' does not name a public function in {targetPath}");
+                    if (!bindings.TryAdd(import.Name, declaration)) throw new FormatException("Duplicate imported callable");
+                }
+                else
+                {
+                    // Legacy 'import module' requires identical exported module
+                    // name. A canonical builtin 'import * as alias' may choose
+                    // a local alias but can only target the authenticated pinned
+                    // Core namespace identities resolved below.
+                    if (import.Kind != "builtin_namespace" && target.ModuleName != (import.ExportedName ?? import.Name))
+                        throw new FormatException($"Module import '{import.Name}' does not match declared module in {targetPath}");
+                    if (import.Kind == "builtin_namespace" &&
+                        targetPath is not (CoreMath or CoreHash or CoreCell))
+                        throw new FormatException("Core namespace wildcard importer lost canonical builtin identity");
+                    foreach (var exported in target.Exports)
+                        if (!bindings.TryAdd(import.Name + "." + exported.Key, exported.Value))
+                            throw new FormatException("Duplicate qualified imported callable");
+                }
+            }
+            StructuredLinkedUnit linked;
+            try
+            {
+                linked = OresStructuredParser.ParseLinked(unit.Source,
+                    new LinkedModuleContext(unit.Identity, unit.Entry,
+                        bindings, methods, order, unit.ExpectedNamespace));
+            }
+            catch (FormatException failure)
+            { throw new FormatException($"{unit.Identity}: {failure.Message}", failure); }
+            parsed.Add(unit.Identity, linked);
+            methods = new Dictionary<string, StructuredFunction>(linked.Program.Functions!, StringComparer.Ordinal);
+            order = new List<string>(linked.Program.FunctionOrder!);
+            if (unit.Entry) rootProgram = linked.Program;
+        }
+        return new SourceModuleCompilation(OresStructuredCfgLowering.LowerModule(rootProgram!),
+            graph.Witnesses, graph.GraphSha256);
+    }
+
+    internal static ResolvedSourceGraph LoadGraph(string entrypoint, IReadOnlyList<string> sourceRoots,
+        bool ownedNominal)
+    {
         ArgumentNullException.ThrowIfNull(entrypoint);
         ArgumentNullException.ThrowIfNull(sourceRoots);
         if (sourceRoots.Count is < 1 or > 16) throw new FormatException("Explicit source roots required (maximum 16)");
@@ -149,60 +213,16 @@ public static class OresSourceModuleCompiler
         string entry = AdmitPath(entryPath);
         Visit(entry, 0);
 
-        var methods = new Dictionary<string, StructuredFunction>(StringComparer.Ordinal);
-        var order = new List<string>();
-        var parsed = new Dictionary<string, StructuredLinkedUnit>(comparer);
-        StructuredProgram? rootProgram = null;
-        foreach (var unit in ordered)
-        {
-            var bindings = new Dictionary<string, StructuredFunction>(StringComparer.Ordinal);
-            var importedNames = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var import in unit.Imports)
-            {
-                if (!importedNames.Add(import.Name)) throw new FormatException($"Duplicate import binding '{import.Name}' in {unit.Identity}");
-                string targetPath = Resolve(unit.PhysicalPath, import);
-                var target = parsed[targetPath];
-                if (import.Kind == "fnc")
-                {
-                    if (!target.Exports.TryGetValue(import.ExportedName ?? import.Name, out var declaration))
-                        throw new FormatException($"Import '{import.Name}' does not name a public function in {units[targetPath].Identity}");
-                    if (!bindings.TryAdd(import.Name, declaration)) throw new FormatException("Duplicate imported callable");
-                }
-                else
-                {
-                    // Legacy 'import module' requires identical exported module
-                    // name. A canonical builtin 'import * as alias' may choose
-                    // a local alias but can only target the authenticated pinned
-                    // Core namespace identities resolved below.
-                    if (import.Kind != "builtin_namespace" && target.ModuleName != (import.ExportedName ?? import.Name))
-                        throw new FormatException($"Module import '{import.Name}' does not match declared module in {units[targetPath].Identity}");
-                    if (import.Kind == "builtin_namespace" &&
-                        targetPath is not (CoreMath or CoreHash or CoreCell))
-                        throw new FormatException("Core namespace wildcard importer lost canonical builtin identity");
-                    foreach (var exported in target.Exports)
-                        if (!bindings.TryAdd(import.Name + "." + exported.Key, exported.Value))
-                            throw new FormatException("Duplicate qualified imported callable");
-                }
-            }
-            StructuredLinkedUnit linked;
-            try
-            {
-                linked = OresStructuredParser.ParseLinked(unit.Source,
-                    new LinkedModuleContext(unit.Identity, comparer.Equals(unit.PhysicalPath, entry),
-                        bindings, methods, order, PackageNamespace(unit.PhysicalPath)));
-            }
-            catch (FormatException failure)
-            { throw new FormatException($"{unit.Identity}: {failure.Message}", failure); }
-            parsed.Add(unit.PhysicalPath, linked);
-            methods = new Dictionary<string, StructuredFunction>(linked.Program.Functions!, StringComparer.Ordinal);
-            order = new List<string>(linked.Program.FunctionOrder!);
-            if (comparer.Equals(unit.PhysicalPath, entry)) rootProgram = linked.Program;
-        }
-        var witnesses = ordered.Select(u => u.Witness)
+        var witnesses = ordered.Select(unit => unit.Witness)
             .Concat(packageGraph?.ManifestWitnesses ?? Enumerable.Empty<SourceUnitIdentity>())
-            .OrderBy(w => w.Path, StringComparer.Ordinal).ToArray();
-        var graphText = string.Concat(witnesses.Select(w => w.Path + "\0" + w.Sha256 + "\n"));
-        return new SourceModuleCompilation(OresStructuredCfgLowering.LowerModule(rootProgram!),
+            .OrderBy(witness => witness.Path, StringComparer.Ordinal).ToArray();
+        var graphText = string.Concat(witnesses.Select(witness => witness.Path + "\0" + witness.Sha256 + "\n"));
+        var resolvedUnits = ordered.Select(unit => new ResolvedSourceUnit(unit.Identity, unit.Source,
+            comparer.Equals(unit.PhysicalPath, entry), PackageNamespace(unit.PhysicalPath),
+            Array.AsReadOnly(unit.Imports.Select(import =>
+                new ResolvedSourceImport(import, units[Resolve(unit.PhysicalPath, import)].Identity)).ToArray())))
+            .ToArray();
+        return new ResolvedSourceGraph(Array.AsReadOnly(resolvedUnits),
             Array.AsReadOnly(witnesses), Convert.ToHexStringLower(SHA256.HashData(Utf8.GetBytes(graphText))));
 
         void Visit(string path, int depth)
@@ -228,9 +248,11 @@ public static class OresSourceModuleCompiler
                 : Identity(path);
             var unit = new Unit(path, identity, source,
                 new SourceUnitIdentity(identity, Convert.ToHexStringLower(SHA256.HashData(bytes)), bytes.Length),
-                PackageNamespace(path) is { } expectedNamespace
-                    ? OresStructuredParser.ReadPackageLinkedImports(source, expectedNamespace)
-                    : OresStructuredParser.ReadLinkedImports(source, path is CoreMath or CoreHash or CoreCell));
+                ownedNominal
+                    ? OresStructuredParser.ReadNominalImportHeader(source, PackageNamespace(path), path is CoreMath or CoreHash or CoreCell)
+                    : PackageNamespace(path) is { } expectedNamespace
+                        ? OresStructuredParser.ReadPackageLinkedImports(source, expectedNamespace)
+                        : OresStructuredParser.ReadLinkedImports(source, path is CoreMath or CoreHash or CoreCell));
             units.Add(path, unit);
             states.Add(path, 1);
             foreach (var import in unit.Imports) Visit(Resolve(path, import), depth + 1);

@@ -87,6 +87,34 @@ The existing async-only and blocking-wait scans include all runtime providers.
 The local Native AOT result is macOS ARM64 evidence; Linux and Windows require
 their own published binary executions.
 
+## Same-root nominal ownership and frozen identity
+
+`oresnet emit-owned-nominal-csharp guest.atto --out NominalProgram.g.cs`
+checks nominal fields, implicit constructors, readonly and writable receivers,
+typed arrays and checked projections, scalar and String operations, and tagged
+Option/Result values before emitting C# for static Native AOT linking. `Shared<T>` preserves a real allocation identity;
+`share! new T()` requires an immutable payload, `share! owner` for an already
+shared handle preserves identity, and `take!` invalidates the source place.
+Calls check declared parameter modes. Consuming constructor fields, array
+insertion and explicit consuming formals require fresh owned values or a checked
+`take!`/`share!` operation. Readonly array access and checked exclusive projection
+loans retain distinct provenance from their owner. A conflicting write, growth
+or move is rejected while a scoped loan remains accessible. Identity comparisons
+require matching nominal shared types.
+
+`python verification/verify-owned-nominal-native-aot.py osx-arm64` publishes
+and executes the same three Shared identity cases used by the LLVM probe,
+plus dynamic repeated allocation, checked owning collection projection, and identity
+through a declared path-package import. `emit-owned-nominal-modules-csharp INPUT --root ROOT --out OUTPUT.cs`
+uses the same authenticated package scope, direct dependency and export resolver
+as the scalar module compiler, and records the exact source and manifest hashes.
+Targeted negatives require a diagnostic category and absence of a generated
+artifact. This is a same-root managed Native AOT subset. With a router checkout supplied via `--router-root`
+the same script publishes and executes the real expected-output router guests
+against their unmodified source graph. Explicit constructors, the broader generic
+library surface, cross-actor frozen transfer and native non-GC heap regions
+require further lowering.
+
 ## Remaining source-level work (goal remains open)
 
 1. Resolve/import and type-check the real Spin/router module graphs with pinned

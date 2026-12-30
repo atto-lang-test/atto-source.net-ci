@@ -299,6 +299,40 @@ public static partial class OresStructuredParser
         return reader.ReadImports();
     }
 
+    // The nominal frontend parses the complete declaration bodies itself.
+    // Authenticate the header before probing imports without routing body
+    // tokens through the scalar-only ownership admission gate.
+    internal static IReadOnlyList<SourceImport> ReadNominalImportHeader(string source,
+        string? expectedNamespace, bool compilerOwnedCoreNamespace)
+    {
+        ValidateSourceInput(source);
+        var lexer = new Lexer(source, moduleMode: true, attachedStructTarget: true, ownedNominal: true);
+        var header = new List<Token>();
+        Token current = lexer.Read();
+        if (current.Text == "namespace" && expectedNamespace is null)
+            throw new FormatException("E_PACKAGE_NAMESPACE: namespace header requires a declared package namespace");
+        if (current.Text is "namespace" or "use")
+            ReadHeaderDeclaration();
+        while (current.Text == "import")
+            ReadHeaderDeclaration();
+        header.Add(new Token("", current.Offset));
+        return new Reader(header, expectedPackageNamespace: expectedNamespace,
+            allowCoreNamespace: compilerOwnedCoreNamespace).ReadImports();
+
+        void ReadHeaderDeclaration()
+        {
+            while (current.Text != ";")
+            {
+                if (current.Text.Length == 0 || header.Count >= MaxTokens)
+                    throw new FormatException("Unterminated or over-budget import header");
+                header.Add(current);
+                current = lexer.Read();
+            }
+            header.Add(current);
+            current = lexer.Read();
+        }
+    }
+
     // Import discovery must enforce the same byte, NUL and UTF-16 admission
     // as full parsing BEFORE it can resolve or probe another module.
     private static void ValidateSourceInput(string source)
@@ -1116,7 +1150,8 @@ public static partial class OresStructuredParser
 
     private readonly record struct Token(string Text, int Offset, bool NewlineBefore = false);
     private sealed class Lexer(string source, bool moduleMode = false,
-        bool allowStaticTupleProjection = false, bool attachedStructTarget = false, bool ownedUnwind = false)
+        bool allowStaticTupleProjection = false, bool attachedStructTarget = false, bool ownedUnwind = false,
+        bool ownedNominal = false)
     {
         private int index;
         private bool previousWasWith;
@@ -1253,7 +1288,8 @@ public static partial class OresStructuredParser
                 insideConditionalSelectorList = false;
                 conditionalSelectorBracket = true;
             }
-            if (!conditionalSelectorBracket && !patternBracket && !booleanPackBracket && !(allowStaticTupleProjection && sawTupleDeclaration))
+            if (!ownedNominal && !conditionalSelectorBracket && !patternBracket && !booleanPackBracket &&
+                !(allowStaticTupleProjection && sawTupleDeclaration))
                 SafeCollectionSourceAdmission.RejectUnverifiedBracket(ch, offset);
             // Injection changes ownership and lifetime authority. The scalar
             // CIL bootstrap cannot treat an annotation as harmless metadata.
@@ -1345,7 +1381,7 @@ public static partial class OresStructuredParser
                 {
                     // Only the checked structured scalar profile admits copy.
                     // Borrow, move, share and linked-module ownership still fail closed.
-                    if (!(ownedUnwind && word == "take") && (word != "copy" || moduleMode))
+                    if (!ownedNominal && !(ownedUnwind && word == "take") && (word != "copy" || moduleMode))
                         throw new FormatException(
                             $"OWNERSHIP_BANG_BACKEND_UNSUPPORTED: '{word}!' requires typed ownership and actor-arena Native AOT lowering at offset {offset}");
                     index++;
@@ -1382,6 +1418,7 @@ public static partial class OresStructuredParser
                      source[index + 1] == '>') index += 2;
             else if (ch == '\u2022') index++;
             else if (attachedStructTarget && ch == '<' && index + 1 < source.Length && source[index + 1] == '-') index += 2;
+            else if (ownedNominal && index + 1 < source.Length && source.Substring(index, 2) is "++" or "--") index += 2;
             else if (ch == '~')
                 throw new FormatException(
                     $"TILDE_AGGREGATE_BACKEND_UNSUPPORTED: typed Map/Record literals require a checked AST, key domains, ownership, transactional constructor and NativeAOT layout at offset {offset}");
@@ -1466,7 +1503,7 @@ public static partial class OresStructuredParser
                     $"nominal enum overloads require compiler-bound dispatch (unsupported .NET bootstrap) at offset {offset}");
             previousWasWith = tokenText == "with";
             // Linked source retains the existing closed tagged-family boundary.
-            if (moduleMode && tokenText is ("Result" or "Ok" or "Err"))
+            if (moduleMode && !ownedNominal && tokenText is ("Result" or "Ok" or "Err"))
                 throw new FormatException($"E_CORE_TYPE_LOWERING_UNSUPPORTED: linked Result ABI is not verified at offset {offset}");
             if (moduleMode && previousWasSync && tokenText == "task")
                 throw new FormatException($"E_LINKED_SYNC_TASK_UNSUPPORTED: linked inline task ABI is not verified at offset {offset}");
