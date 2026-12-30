@@ -195,12 +195,12 @@ ActorRef Spawn(long[] snapshot) {
                 long initial = {{initial}};
                 state = new ActorNativeScalarState(new long[]{initial},new byte[]{1});
                 state.AddInt64(context,0,0);
+                Array.Clear(data);
                 ready.SetResult(true);
-            } catch(Exception ex) { ready.SetException(ex); throw; }
-            finally { Array.Clear(data); }
+            } catch(Exception ex) { Array.Clear(data); ready.SetException(ex); throw; }
             return;
         }
-        var reply = replies[context.Self];
+        if (!replies.TryRemove(context.Self, out var reply)) throw new InvalidOperationException("missing reply");
         try { reply.SetResult(state.AddInt64(context,0,0)); }
         catch(Exception ex) { reply.SetException(ex); throw; }
     });

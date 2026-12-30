@@ -18,7 +18,7 @@ export function emit(p) {
     '  var actor=runtime.Spawn(ActorKind.' + (p.isolated ? 'Private' : 'Shared') + ', (context,mail)=>{',
     '    if(state==null){',
     '      try{',
-    '        var data=init!;init=null;',
+    '        var data=init!;',
     p.guard
       ? '        if(data[' +
         p.guard.slot +
@@ -34,8 +34,8 @@ export function emit(p) {
       ) +
       ');',
     '        state=new ActorNativeScalarState(new long[]{initial},new byte[]{1});',
-    '        state.AddInt64(context,0,0); ready.SetResult(true); return;',
-    '      } catch(Exception ex){ready.SetException(ex);throw;}',
+    '        state.AddInt64(context,0,0); Array.Clear(data); init=null; ready.SetResult(true); return;',
+    '      } catch(Exception ex){if(init!=null)Array.Clear(init);init=null;ready.SetException(ex);throw;}',
     '    }',
     '    try{',
     p.counter
@@ -65,10 +65,10 @@ export function emit(p) {
   }
   if (p.counter)
     lines.push(
-      'while(Console.ReadLine() is string line){',
+      'int restarts=0;try{while(Console.ReadLine() is string line){',
       ' try{Console.WriteLine(await Send(a0,long.Parse(line)));}',
-      ' catch(DivideByZeroException){replies.TryRemove(a0,out _);a0=Spawn(s0);}',
-      '}',
+      ' catch(DivideByZeroException){replies.TryRemove(a0,out _);if(restarts++==16)throw new InvalidOperationException("E_RESTART_LIMIT");a0=Spawn(s0);}',
+      '}}finally{Array.Clear(s0);replies.Clear();}',
     );
   else {
     for (const i of p.instances.keys()) lines.push('var reply' + i + '=Send(a' + i + ',0);');
