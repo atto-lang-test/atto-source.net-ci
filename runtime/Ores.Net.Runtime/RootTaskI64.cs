@@ -51,6 +51,19 @@ public static partial class RootTaskI64
         internal static readonly int CarrierCount = ReadCarrierCount();
     }
 
+    /// <summary>Reject hosted split settings at the closed root-only launcher boundary.</summary>
+    public static void ValidateCarrierEnvironment()
+    {
+        // These closed scalar/pair profiles use the process-wide root-only
+        // scheduler, not the hosted three-domain launcher or receipt schema.
+        // Keep the legacy root carrier count, but reject a request we cannot honor.
+        if (Environment.GetEnvironmentVariable("ATTO_CONTROL_CARRIERS") is not null ||
+            Environment.GetEnvironmentVariable("ATTO_SHARED_CARRIERS") is not null ||
+            Environment.GetEnvironmentVariable("ATTO_ISOLATED_CARRIERS") is not null ||
+            Environment.GetEnvironmentVariable("ATTO_SCHEDULER_RECEIPT") is not null)
+            throw new InvalidOperationException("RootTaskI64 does not support split carrier configuration or ATTO_SCHEDULER_RECEIPT");
+    }
+
     private static int ReadCarrierCount()
     {
         string? configured = Environment.GetEnvironmentVariable("ATTO_ROOT_CARRIERS");
@@ -67,6 +80,7 @@ public static partial class RootTaskI64
     /// <summary>Configure the trusted root ready queue before admission.</summary>
     public static string ConfigureScheduler(string requested)
     {
+        ValidateCarrierEnvironment();
         ReadyPolicy selected = requested switch
         {
             "0" or "auto" or "1" or "fifo" => ReadyPolicy.Fifo,
@@ -97,6 +111,7 @@ public static partial class RootTaskI64
     public static Task<T> RunOnCaller<T>(Func<Task<T>> entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
+        ValidateCarrierEnvironment();
         var carrier = new Carrier();
         using var wake = carrier.Wake;
         lock (Gate)
@@ -334,6 +349,7 @@ public static partial class RootTaskI64
     private static Owner StartCore(Func<long>? producer, ScheduledProducer? scheduled,
         TimedScheduledProducer? timed)
     {
+        ValidateCarrierEnvironment();
         lock (Gate)
         {
             if (active >= Capacity)
@@ -358,6 +374,7 @@ public static partial class RootTaskI64
 
     private static void AdmitPair(Owner consumer, Owner producer, bool startProducer, bool serialize = true)
     {
+        ValidateCarrierEnvironment();
         lock (Gate)
         {
             if (active > Capacity - 2)

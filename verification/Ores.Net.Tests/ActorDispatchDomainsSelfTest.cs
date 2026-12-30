@@ -12,6 +12,7 @@ internal static class ActorDispatchDomainsSelfTest
         RealReadinessAndActorDataUseTheSameCarrier();
         RealTcpAcceptReadWriteUseTheSameCarrier();
         SplitControlSharedAndIsolatedCarriers();
+        TopologyAvailabilityAndWakeOwnership();
         var options = new ActorDispatcherOptions
         {
             PrivateWorkers = 2,
@@ -303,6 +304,69 @@ internal static class ActorDispatchDomainsSelfTest
             final.Isolated.HostWorkItems == 0 && runtime.StartedCarrierThreads == 9,
             "disjoint physical execution accounting and joined lanes");
         Console.WriteLine("PASS .NET split control/shared/coarse isolated physical carriers 2/3/4 and control-owned reactor");
+    }
+
+    private static void TopologyAvailabilityAndWakeOwnership()
+    {
+        foreach (bool capture in new[] { false, true })
+        {
+            using var domains = new ActorDispatchDomains(new ActorDispatcherOptions
+            {
+                ControlWorkers = 1, SharedWorkers = 1, PrivateWorkers = 1,
+                UntrustedWorkers = 1, CaptureTopology = capture
+            });
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            bool wrongDomainDenied = false;
+            bool wrongTimerDomainDenied = false;
+            try
+            {
+                Require(domains.TryDispatch(ActorKind.Shared, () =>
+                {
+                    domains.RecordHttpActorWake(ActorKind.Shared);
+                    _ = domains.TimerReactor(ActorKind.Shared);
+                    try { _ = domains.TimerReactor(ActorKind.Private); }
+                    catch (InvalidOperationException) { wrongTimerDomainDenied = true; }
+                    try { domains.RecordHttpActorWake(ActorKind.Private); }
+                    catch (InvalidOperationException) { wrongDomainDenied = true; }
+                    entered.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("held turn");
+                }), "shared turn admitted for public snapshot");
+                Require(entered.Wait(TimeSpan.FromSeconds(5)), "held shared turn started");
+                ActorDispatchTopology active = domains.CaptureTopology();
+                ActorPoolSnapshot shared = active.Shared;
+                Require(active.DetailedMetricsCaptured == capture && shared.DetailedMetricsCaptured == capture &&
+                    shared.Configured == 1 && shared.Started == 1 && shared.Running == 1 && shared.Queued == 0,
+                    "basic running and configured/started counts must be real even when detailed capture is off");
+                Require(shared.Carriers.Length == 1 && shared.Carriers[0].Id > 0, "actual carrier identity available");
+                Require(wrongDomainDenied, "wrong-domain HTTP wake is rejected independently of diagnostics");
+                Require(wrongTimerDomainDenied && shared.OwnedTimerReactor is { Pending: 0, Disposed: false, Failure: null } &&
+                    active.Isolated.OwnedTimerReactor is null && active.Control?.OwnedTimerReactor is null,
+                    "only the owning actor pool starts its timer reactor, independent of detailed capture");
+                if (!capture)
+                {
+                    Require(shared.PeakRunning is null && shared.IoPolls is null && shared.Rejected is null &&
+                        shared.HostWorkItems is null && shared.ActorWorkItems is null && shared.HttpActorWakeSegments is null &&
+                        shared.Carriers[0].WorkItems is null && shared.Carriers[0].IoPolls is null,
+                        "unmeasured detailed counts are unavailable, not measured zero");
+                }
+                else
+                    Require(shared.PeakRunning == 1 && shared.HttpActorWakeSegments == 1,
+                        "detailed held turn and HTTP-only wake are counted");
+            }
+            finally { release.Set(); }
+            domains.Dispose();
+            ActorPoolSnapshot final = domains.CaptureTopology().Shared;
+            Require(final.WorkItems == 1 && final.Faulted == 0 && final.Running == 0 && final.Queued == 0,
+                "basic completed and physical drain counts are available in both modes");
+            Require(final.OwnedTimerReactor is { Pending: 0, Disposed: true, Failure: null },
+                "pool-owned timer reactor physically retires after carrier join");
+            Require(capture
+                    ? final.ActorWorkItems == 1 && final.HostWorkItems == 0 && final.Carriers[0].WorkItems == 1
+                    : final.ActorWorkItems is null && final.Carriers[0].WorkItems is null,
+                "public detailed metrics exactly reflect capture availability after joining");
+        }
+        Console.WriteLine("NET_TOPOLOGY_AVAILABILITY_AND_HTTP_WAKE_OWNERSHIP_PASS capture=off,on");
     }
 
     private static void DisposalWaitsForEveryActiveDomain()

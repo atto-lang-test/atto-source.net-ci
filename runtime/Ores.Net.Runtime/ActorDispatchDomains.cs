@@ -27,6 +27,9 @@ public sealed class ActorDispatcherOptions
     /// <summary>Opt-in physical control domain. Null retains the existing
     /// combined root/shared carrier pool for embedders and legacy launchers.</summary>
     public int? ControlWorkers { get; init; }
+    /// <summary>Collect per-carrier and categorized work counters. The public
+    /// snapshot always reports configuration, started carriers and basic
+    /// live counts; unavailable detailed metrics are null.</summary>
     public bool CaptureTopology { get; init; }
     public int PrivateWorkers { get; init; } = DefaultPrivateWorkers();
     public int SharedWorkers { get; init; } = DefaultSharedWorkers();
@@ -86,12 +89,18 @@ public sealed class ActorDispatcherOptions
 }
 
 /// <summary>Trusted host diagnostics only; never an actor capability.</summary>
-public sealed record ActorCarrierSnapshot(int Id, long WorkItems, long IoPolls);
+public sealed record ActorCarrierSnapshot(int Id, long? WorkItems, long? IoPolls);
+/// <summary>Physical status of a pool-owned actor timer reactor, if activated.</summary>
+public sealed record ActorTimerReactorSnapshot(int Pending, bool Disposed, string? Failure);
 public sealed record ActorPoolSnapshot(int Configured, int Started, ActorCarrierSnapshot[] Carriers,
-    long WorkItems, long Faulted, long Steals, int Running, int PeakRunning, int Queued,
-    long IoPolls, long Rejected, long HostWorkItems, long ActorWorkItems, long ActorWakeSegments);
+    long WorkItems, long Faulted, long Steals, int Running, int? PeakRunning, int Queued,
+    long? IoPolls, long? Rejected, long? HostWorkItems, long? ActorWorkItems, long? HttpActorWakeSegments,
+    bool DetailedMetricsCaptured, ActorTimerReactorSnapshot? OwnedTimerReactor);
 public sealed record ActorDispatchTopology(ActorPoolSnapshot? Control, ActorPoolSnapshot Shared,
-    ActorPoolSnapshot Isolated, ActorPoolSnapshot Untrusted);
+    ActorPoolSnapshot Isolated, ActorPoolSnapshot Untrusted)
+{
+    public bool DetailedMetricsCaptured => Shared.DetailedMetricsCaptured;
+}
 
 /// <summary>
 /// Bounded execution pools. The opt-in control domain is separate from actor
@@ -175,7 +184,7 @@ public sealed class ActorDispatchDomains : IDisposable
         return owner.EnsureTimerReactor();
     }
 
-    internal void RecordActorWake(ActorKind kind) => Pool(kind).RecordActorWake();
+    internal void RecordHttpActorWake(ActorKind kind) => Pool(kind).RecordHttpActorWake();
 
     public bool TryDispatch(ActorKind kind, Action work) =>
         TryDispatch(kind, work, -1, out _);
@@ -286,6 +295,7 @@ public sealed class ActorDispatchDomains : IDisposable
         private readonly long _stealGraceTicks; // Stopwatch ticks; negative disables
         private volatile SharedReactorPool.IReactor? _reactor;
         private SocketReadinessReactor? _ownedTimerReactor;
+        private bool _ownedTimerReactorDisposed;
         private Exception? _reactorFailure;
         private int _pollOwner;
 
@@ -301,7 +311,7 @@ public sealed class ActorDispatchDomains : IDisposable
         private int _workerStartFailures;
         private readonly bool _captureTopology;
         private int _running, _peakRunning;
-        private long _polls, _rejected, _hostCompleted, _actorCompleted, _actorWakeSegments;
+        private long _polls, _rejected, _hostCompleted, _actorCompleted, _httpActorWakeSegments;
 
         internal ActorDispatchPool(string threadPrefix, int maxWorkers,
             int queueCapacity, int stealGraceMicroseconds, SharedReactorPool.IReactor? reactor = null,
@@ -333,22 +343,34 @@ public sealed class ActorDispatchDomains : IDisposable
             lock (_gate)
             {
                 var carriers = _lanes.Take(_startedLanes).Select(lane => new ActorCarrierSnapshot(
-                    lane.Worker!.ManagedThreadId, Interlocked.Read(ref lane.Completed),
-                    Interlocked.Read(ref lane.Polls))).ToArray();
+                    lane.Worker!.ManagedThreadId,
+                    _captureTopology ? Interlocked.Read(ref lane.Completed) : null,
+                    _captureTopology ? Interlocked.Read(ref lane.Polls) : null)).ToArray();
+                // Lane.Running and the aggregate completed/queued/fault/steal
+                // counters are maintained even without detailed diagnostics.
+                int running = _lanes.Take(_startedLanes).Sum(lane => Volatile.Read(ref lane.Running));
+                ActorTimerReactorSnapshot? timer = _ownedTimerReactor is { } owned
+                    ? new ActorTimerReactorSnapshot(owned.PendingCount, _ownedTimerReactorDisposed,
+                        (owned.Failure ?? ReactorFailure)?.GetType().FullName)
+                    : null;
                 return new ActorPoolSnapshot(_lanes.Length, _startedLanes, carriers,
-                    CompletedWorkItems, FaultedWorkItems, Steals, Volatile.Read(ref _running),
-                    Volatile.Read(ref _peakRunning), QueuedTurns, Interlocked.Read(ref _polls),
-                    Interlocked.Read(ref _rejected), Interlocked.Read(ref _hostCompleted),
-                    Interlocked.Read(ref _actorCompleted), Interlocked.Read(ref _actorWakeSegments));
+                    CompletedWorkItems, FaultedWorkItems, Steals, running,
+                    _captureTopology ? Volatile.Read(ref _peakRunning) : null, QueuedTurns,
+                    _captureTopology ? Interlocked.Read(ref _polls) : null,
+                    _captureTopology ? Interlocked.Read(ref _rejected) : null,
+                    _captureTopology ? Interlocked.Read(ref _hostCompleted) : null,
+                    _captureTopology ? Interlocked.Read(ref _actorCompleted) : null,
+                    _captureTopology ? Interlocked.Read(ref _httpActorWakeSegments) : null,
+                    _captureTopology, timer);
             }
         }
 
-        internal void RecordActorWake()
+        internal void RecordHttpActorWake()
         {
-            if (!_captureTopology) return;
+            // Domain ownership is an invariant, not a diagnostic option.
             if (!IsCurrentWorker)
-                throw new InvalidOperationException("Actor wake resumed outside its owning dispatch domain");
-            Interlocked.Increment(ref _actorWakeSegments);
+                throw new InvalidOperationException("HTTP actor wake resumed outside its owning dispatch domain");
+            if (_captureTopology) Interlocked.Increment(ref _httpActorWakeSegments);
         }
 
         private void RecordTurnStarted()
@@ -524,7 +546,11 @@ public sealed class ActorDispatchDomains : IDisposable
             foreach (Thread? worker in workers)
                 worker?.Join();
 
-            _ownedTimerReactor?.Dispose();
+            if (_ownedTimerReactor is { } owned)
+            {
+                owned.Dispose();
+                lock (_gate) _ownedTimerReactorDisposed = true;
+            }
             foreach (Lane lane in _lanes)
                 lane.Queue.Dispose();
         }
