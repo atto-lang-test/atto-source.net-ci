@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse
 import re
+import os
 import hashlib
 import subprocess
 from tempfile import TemporaryDirectory
@@ -101,6 +102,11 @@ def verify(compiler, mode, native, extra):
             else:
                 run(["dotnet", "build", project, "-c", "Release", *extra], timeout=600)
                 cmd = ["dotnet", work / "bin/Release/net10.0/Guest.dll"]
+            for cap in ("0", "9", "01", "+1", "1 ", "bad", ""):
+                denied = subprocess.run(cmd, capture_output=True, timeout=30,
+                                        env={**os.environ, "ATTO_WORKERS_MAX_CHILDREN": cap})
+                if (denied.returncode, denied.stdout, denied.stderr) != (1, b"", b"E_SPAWN_POLICY\\n"):
+                    raise RuntimeError((cap, denied))
             result = run(cmd, timeout=30)
             if result.stdout != expected or result.stderr.decode().splitlines() != [
                 ("ready Serial" if mode == "serial" else "ready Concurrent"), "sent", "output", "done"
@@ -148,6 +154,7 @@ if __name__ == "__main__":
     command = [opts.compiler.resolve()]
     if opts.compiler.suffix == ".dll":
         command.insert(0, "dotnet")
+    os.environ["ATTO_WORKERS_MAX_CHILDREN"] = "1"
     reject_invalid_siblings(command)
     for mode in ([opts.mode] if opts.mode else HASHES):
         verify(command, mode, opts.native, extra)
