@@ -8,6 +8,7 @@ internal static class ActorDispatchDomainsSelfTest
     {
         RejectOversizedSchedulerConfiguration();
         RealReadinessAndActorDataUseTheSameCarrier();
+        RealTcpAcceptReadWriteUseTheSameCarrier();
         var options = new ActorDispatcherOptions
         {
             PrivateWorkers = 2,
@@ -461,6 +462,88 @@ internal static class ActorDispatchDomainsSelfTest
         Require(runtime.StartedCarrierThreads == 1 && runtime.SharedReactorFailure is null && reactor.Failure is null,
             "one shared carrier without reactor or mailman thread");
         runtime.Stop(actor);
+    }
+
+    private static void RealTcpAcceptReadWriteUseTheSameCarrier()
+    {
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(4);
+        listener.Blocking = false;
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        client.ReceiveTimeout = 5000;
+        using var reactor = new SocketReadinessReactor(8);
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = 4,
+            Dispatcher = new ActorDispatcherOptions
+            {
+                PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1,
+                QueueCapacityPerDomain = 16, SharedReactor = reactor
+            }
+        });
+        using var accepted = new ManualResetEventSlim();
+        using var written = new ManualResetEventSlim();
+        using var eof = new ManualResetEventSlim();
+        Socket? connection = null;
+        int acceptThread = 0, readThread = 0, actorThread = 0, writeThread = 0;
+        byte[] input = new byte[1];
+        byte[] response = [43];
+        var actor = runtime.Spawn(ActorKind.Shared, (_, mail) =>
+        {
+            Require(mail.Span.SequenceEqual(new byte[] {42}), "TCP DATA preserved");
+            actorThread = Environment.CurrentManagedThreadId;
+            Require(reactor.TryWrite(connection!, response, TimeSpan.FromSeconds(2), (outcome, count) =>
+            {
+                Require(outcome == SocketReadiness.Ready && count == response.Length,
+                    "bounded TCP write completion");
+                writeThread = Environment.CurrentManagedThreadId;
+                written.Set();
+            }) is not null, "admit TCP response write from actor carrier");
+        });
+        try
+        {
+            Require(reactor.TryAccept(listener, TimeSpan.FromSeconds(2), (outcome, socket) =>
+            {
+                Require(outcome == SocketReadiness.Ready && socket is not null && !socket.Blocking,
+                    "accept publishes nonblocking socket");
+                connection = socket;
+                acceptThread = Environment.CurrentManagedThreadId;
+                accepted.Set();
+            }) is not null, "admit TCP accept");
+            client.Connect(listener.LocalEndPoint!);
+            Require(accepted.Wait(TimeSpan.FromSeconds(5)), "TCP accept retired");
+            Require(reactor.TryRead(connection!, input, TimeSpan.FromSeconds(2), (outcome, count) =>
+            {
+                Require(outcome == SocketReadiness.Ready && count == 1, "bounded TCP read completion");
+                readThread = Environment.CurrentManagedThreadId;
+                runtime.Send(actor, input.AsSpan(0, count));
+            }) is not null, "admit TCP read");
+            Require(client.Send(new byte[] {42}) == 1, "TCP client byte sent");
+            Require(written.Wait(TimeSpan.FromSeconds(5)), "TCP actor response written");
+            Span<byte> received = stackalloc byte[1];
+            Require(client.Receive(received) == 1 && received[0] == 43, "actual TCP response received");
+            Require(acceptThread != 0 && acceptThread == readThread && readThread == actorThread &&
+                    actorThread == writeThread && runtime.StartedCarrierThreads == 1,
+                "accept, read, actor DATA and write use one shared physical carrier");
+            Require(reactor.TryRead(connection!, input, TimeSpan.FromSeconds(2), (outcome, count) =>
+            {
+                Require(outcome == SocketReadiness.Ready && count == 0, "TCP EOF is a successful read of zero bytes");
+                eof.Set();
+            }) is not null, "admit EOF read");
+            client.Shutdown(SocketShutdown.Send);
+            Require(eof.Wait(TimeSpan.FromSeconds(5)), "EOF settled on shared reactor");
+        }
+        finally
+        {
+            reactor.Close();
+            Require(SpinWait.SpinUntil(() => reactor.PendingCount == 0, TimeSpan.FromSeconds(5)),
+                "all TCP readiness and data publications retired");
+            connection?.Dispose();
+            runtime.Stop(actor);
+        }
+        Require(reactor.Failure is null && runtime.SharedReactorFailure is null, "TCP carrier stayed healthy");
+        Console.WriteLine("NET_SHARED_TCP_CARRIER_PASS accept=1 read=1 actor_data=1 write=1 eof=1 carriers=1");
     }
 
     private static void Require(bool condition, string scenario)

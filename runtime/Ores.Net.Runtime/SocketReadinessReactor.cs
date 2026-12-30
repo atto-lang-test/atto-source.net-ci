@@ -7,6 +7,7 @@ namespace Ores.Net.Runtime;
 public enum SocketReadiness
 {
     Ready,
+    Retry,
     TimedOut,
     Cancelled,
     Closed,
@@ -106,6 +107,110 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         }
         Wake();
         return watch;
+    }
+
+    /// <summary>Admit one bounded nonblocking accept. The accepted socket
+    /// transfers to the trusted publisher after the carrier clears readiness.</summary>
+    public Watch? TryAccept(Socket listener, TimeSpan timeout,
+        Action<SocketReadiness, Socket?> publish)
+    {
+        ArgumentNullException.ThrowIfNull(publish);
+        return TryWatch(listener, SelectMode.SelectRead, timeout, outcome =>
+        {
+            if (outcome != SocketReadiness.Ready) { publish(outcome, null); return; }
+            Socket? accepted = null;
+            try
+            {
+                accepted = AcceptReady(listener);
+                accepted.Blocking = false;
+            }
+            catch (SocketException failure)
+            {
+                accepted?.Dispose();
+                publish(Disposition(failure.SocketErrorCode), null);
+                return;
+            }
+            catch (ObjectDisposedException) { accepted?.Dispose(); publish(SocketReadiness.Closed, null); return; }
+            try { publish(SocketReadiness.Ready, accepted); }
+            catch { accepted.Dispose(); throw; }
+        });
+    }
+
+    /// <summary>One bounded read turn. Ready with zero bytes denotes TCP EOF;
+    /// Retry means the advisory readiness was lost. The trusted caller retains
+    /// the destination buffer until the terminal publisher returns.</summary>
+    public Watch? TryRead(Socket socket, Memory<byte> destination, TimeSpan timeout,
+        Action<SocketReadiness, int> publish)
+    {
+        ArgumentNullException.ThrowIfNull(publish);
+        ValidateDataLength(destination.Length);
+        return TryWatch(socket, SelectMode.SelectRead, timeout, outcome =>
+            TransferReady(outcome, () =>
+            {
+                int count = ReceiveReady(socket, destination.Span, out SocketError error);
+                return (count, error);
+            }, publish));
+    }
+
+    /// <summary>One bounded write turn. The callback reports the exact partial
+    /// write count; a continuation may re-register the unwritten suffix.</summary>
+    public Watch? TryWrite(Socket socket, ReadOnlyMemory<byte> source, TimeSpan timeout,
+        Action<SocketReadiness, int> publish)
+    {
+        ArgumentNullException.ThrowIfNull(publish);
+        ValidateDataLength(source.Length);
+        return TryWatch(socket, SelectMode.SelectWrite, timeout, outcome =>
+            TransferReady(outcome, () =>
+            {
+                int count = SendReady(socket, source.Span, out SocketError error);
+                return (count, error);
+            }, publish));
+    }
+
+    private static void ValidateDataLength(int length)
+    {
+        if (length is < 1 or > 65_536)
+            throw new ArgumentOutOfRangeException(nameof(length));
+    }
+
+    private static void TransferReady(SocketReadiness outcome,
+        Func<(int Count, SocketError Error)> transfer, Action<SocketReadiness, int> publish)
+    {
+        if (outcome != SocketReadiness.Ready) { publish(outcome, 0); return; }
+        (int count, SocketError error) result;
+        try { result = transfer(); }
+        catch (SocketException failure) { publish(Disposition(failure.SocketErrorCode), 0); return; }
+        catch (ObjectDisposedException) { publish(SocketReadiness.Closed, 0); return; }
+        SocketReadiness disposition = Disposition(result.error);
+        publish(disposition, disposition == SocketReadiness.Ready ? result.count : 0);
+    }
+
+    private static SocketReadiness Disposition(SocketError error) => error switch
+    {
+        SocketError.Success => SocketReadiness.Ready,
+        SocketError.WouldBlock or SocketError.IOPending => SocketReadiness.Retry,
+        _ => SocketReadiness.Failed
+    };
+
+    // These are the only data-plane syscalls in the provider. The private
+    // helpers recheck the nonblocking invariant immediately before the call.
+    // The host owns the socket mode until retirement; guest code cannot access it.
+    private static Socket AcceptReady(Socket socket)
+    {
+        if (socket.Blocking) throw new InvalidOperationException();
+        return socket.Accept();
+    }
+
+    private static int ReceiveReady(Socket socket, Span<byte> buffer, out SocketError error)
+    {
+        if (socket.Blocking) throw new InvalidOperationException();
+        return socket.Receive(buffer, SocketFlags.None, out error);
+    }
+
+    private static int SendReady(Socket socket, ReadOnlySpan<byte> buffer, out SocketError error)
+    {
+        if (socket.Blocking) throw new InvalidOperationException();
+        return socket.Send(buffer, SocketFlags.None, out error);
     }
 
     public bool Cancel(Watch watch)
