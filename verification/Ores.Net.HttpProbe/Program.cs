@@ -299,6 +299,161 @@ await using (var bounded = await ActorHttpServer.StartAsync(actors, Resolve,
     await Until(() => bounded.ActiveRequests == 0);
     Require(await boundedClient.GetStringAsync("/private") == "private", "admission recovers after deadline");
 }
+// Hold the physical retirement of an already-responded private actor while
+// the shared carrier admits a second connection. The test barrier is confined
+// to this probe: the runtime must wait through its reactor without borrowing
+// the occupied admission or parking another carrier.
+var retirementEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using var retirementRelease = new ManualResetEventSlim();
+await using (var retirementServer = await ActorHttpServer.StartAsync(actors,
+    (method, path) => path == "/retire-after-response"
+        ? new ActorHttpEndpoint(ActorKind.Private, (actor, exchange) =>
+            exchange.Respond(actor, 200, "text/plain", "first"))
+        {
+            AfterResponse = (actor, runtime) =>
+            {
+                retirementEntered.TrySetResult();
+                if (!retirementRelease.Wait(TimeSpan.FromSeconds(3)))
+                    throw new InvalidOperationException("Retirement regression barrier did not open");
+                runtime.Stop(actor.Self);
+            }
+        }
+        : Resolve(method, path),
+    new ActorHttpServerOptions { MaxRequests = 1, RequestTimeout = TimeSpan.FromSeconds(3) }))
+{
+    using var retirementClient = new HttpClient { BaseAddress = retirementServer.Address };
+    try
+    {
+        Require(await retirementClient.GetStringAsync("/retire-after-response") == "first", "first physical response");
+        await retirementEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Task<HttpResponseMessage> next = retirementClient.GetAsync("/shared");
+        await Until(() => retirementServer.RetirementAdmissionWaits == 1);
+        Require(retirementServer.ActiveRequests == 1 && !next.IsCompleted,
+            "transient admission waits for the occupied physical retirement");
+        retirementRelease.Set();
+        using HttpResponseMessage admitted = await next;
+        Require(admitted.IsSuccessStatusCode && await admitted.Content.ReadAsStringAsync() == "shared",
+            "retired permit resumes the next real request");
+        Require(retirementServer.PeakActive == 1 && retirementServer.Rejected == 0,
+            "retirement wait never exceeds the actor admission bound");
+    }
+    finally { retirementRelease.Set(); }
+}
+Console.WriteLine("ATTO_NET_HTTP_RETIREMENT_ADMISSION_WAIT_PASS");
+
+ActorHttpEndpoint HeldRetirement(TaskCompletionSource entered, ManualResetEventSlim release) =>
+    new(ActorKind.Private, (actor, exchange) => exchange.Respond(actor, 200, "text/plain", "held"))
+    {
+        AfterResponse = (actor, runtime) =>
+        {
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(5))) throw new InvalidOperationException("Retirement probe barrier expired");
+            runtime.Stop(actor.Self);
+        }
+    };
+var saturatedEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using var saturatedRelease = new ManualResetEventSlim();
+await using (var saturated = await ActorHttpServer.StartAsync(actors,
+    (method, path) => path == "/held-retirement" ? HeldRetirement(saturatedEntered, saturatedRelease) : Resolve(method, path),
+    new ActorHttpServerOptions { MaxRequests = 1, RequestTimeout = TimeSpan.FromSeconds(5) }))
+{
+    // Every client owns its own already-admitted keepalive transport. Their
+    // next requests reach concurrent session admission independently of accept.
+    HttpClient[] peers = Enumerable.Range(0, 12).Select(_ => new HttpClient { BaseAddress = saturated.Address }).ToArray();
+    using var owner = new HttpClient { BaseAddress = saturated.Address };
+    try
+    {
+        foreach (HttpClient peer in peers)
+        {
+            Require(await peer.GetStringAsync("/shared") == "shared", "persistent cohort warmup");
+            await Until(() => saturated.ActiveRequests == 0);
+        }
+        long priorWaits = saturated.RetirementAdmissionWaits;
+        Require(await owner.GetStringAsync("/held-retirement") == "held", "held physical response");
+        await saturatedEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var burst = await Task.WhenAll(peers.Select(peer => peer.GetAsync("/shared")));
+        try
+        {
+            Require(burst.All(response => response.StatusCode == HttpStatusCode.ServiceUnavailable),
+                "saturated retirement cohort reaches bounded deadline without admitting early");
+        }
+        finally { foreach (HttpResponseMessage response in burst) response.Dispose(); }
+        Require(saturated.RetirementAdmissionWaits > priorWaits && saturated.PeakRetirementAdmissionWaiters == 1 &&
+            saturated.RetirementAdmissionWaiters == 0 && saturated.ActiveRequests == 1 && saturated.PeakActive == 1,
+            "one exact waiter quota and deadline retirement under 12 simultaneous persistent clients");
+        saturatedRelease.Set();
+        await Until(() => saturated.ActiveRequests == 0);
+        Require(await owner.GetStringAsync("/shared") == "shared", "bounded wait timeout restores admission");
+    }
+    finally
+    {
+        saturatedRelease.Set();
+        foreach (HttpClient peer in peers) peer.Dispose();
+    }
+}
+
+await using (var live = await ActorHttpServer.StartAsync(actors, Resolve,
+    new ActorHttpServerOptions { MaxRequests = 2, RequestTimeout = TimeSpan.FromSeconds(2) }))
+using (var liveClient = new HttpClient { BaseAddress = live.Address })
+{
+    // Pre-establish every transport while the listener is idle. A simultaneous
+    // TCP connect burst against backlog two can otherwise defer a request
+    // until after the two actor deadlines, when successful admission is legal.
+    HttpClient[] peers = Enumerable.Range(0, 12).Select(_ => new HttpClient { BaseAddress = live.Address }).ToArray();
+    try
+    {
+        foreach (HttpClient peer in peers)
+        {
+            Require(await peer.GetStringAsync("/shared") == "shared", "live cohort warmup");
+            await Until(() => live.ActiveRequests == 0);
+        }
+        long priorWaits = live.RetirementAdmissionWaits;
+        var first = liveClient.GetAsync("/timeout");
+        var second = liveClient.GetAsync("/timeout");
+        await Until(() => live.ActiveRequests == 2);
+        var burst = await Task.WhenAll(peers.Select(peer => peer.GetAsync("/shared")));
+        try
+        {
+            Require(burst.All(response => response.StatusCode == HttpStatusCode.ServiceUnavailable) &&
+                live.RetirementAdmissionWaits == priorWaits && live.RetirementAdmissionWaiters == 0 && live.ActiveRequests == 2,
+                "genuine nonresponding overload refuses without scheduling retirement waits");
+        }
+        finally { foreach (HttpResponseMessage response in burst) response.Dispose(); }
+        using var firstTimeout = await first; using var secondTimeout = await second;
+        Require(firstTimeout.StatusCode == HttpStatusCode.GatewayTimeout && secondTimeout.StatusCode == HttpStatusCode.GatewayTimeout,
+            "live actors retain both permits until their configured deadlines");
+        await Until(() => live.ActiveRequests == 0);
+    }
+    finally { foreach (HttpClient peer in peers) peer.Dispose(); }
+}
+
+var cancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using var cancellationRelease = new ManualResetEventSlim();
+var cancelledWait = await ActorHttpServer.StartAsync(actors,
+    (method, path) => path == "/held-retirement" ? HeldRetirement(cancellationEntered, cancellationRelease) : Resolve(method, path),
+    new ActorHttpServerOptions { MaxRequests = 1, RequestTimeout = TimeSpan.FromSeconds(5) });
+using (var cancellationClient = new HttpClient { BaseAddress = cancelledWait.Address })
+try
+{
+    Require(await cancellationClient.GetStringAsync("/held-retirement") == "held", "shutdown wait seed");
+    await cancellationEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    Task<HttpResponseMessage> pending = cancellationClient.GetAsync("/shared");
+    await Until(() => cancelledWait.RetirementAdmissionWaiters == 1);
+    Task stopping = cancelledWait.DisposeAsync().AsTask();
+    cancellationRelease.Set();
+    await stopping.WaitAsync(TimeSpan.FromSeconds(3));
+    try
+    {
+        using HttpResponseMessage outcome = await pending;
+        Require(!outcome.IsSuccessStatusCode, "shutdown never commits the waiting request");
+    }
+    catch (HttpRequestException) { }
+    Require(cancelledWait.ActiveRequests == 0 && cancelledWait.RetirementAdmissionWaiters == 0,
+        "shutdown cancels pending retirement wait and restores every permit");
+}
+finally { cancellationRelease.Set(); await cancelledWait.DisposeAsync(); }
+Console.WriteLine("ATTO_NET_HTTP_BOUNDED_RETIREMENT_WAIT_SATURATION_PASS");
+
 await Until(() => actors.LiveActors == 0 && actors.NativeReservedBytes == 0);
 var shutdown = await ActorHttpServer.StartAsync(actors, Resolve,
     new ActorHttpServerOptions { MaxRequests = 1, RequestTimeout = TimeSpan.FromSeconds(30) });

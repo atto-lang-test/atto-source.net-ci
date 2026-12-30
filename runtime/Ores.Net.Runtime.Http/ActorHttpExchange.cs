@@ -130,6 +130,7 @@ internal sealed class HttpExchangeLease
     private ActorRef _owner;
     private ulong _generation = 1;
     private bool _claimed;
+    private int _retainsAdmissionAfterResponse;
     private bool _pending;
     private bool _streaming, _streamBusy, _streamFinished;
     private int _streamStatus, _streamBytes, _bodyOffset;
@@ -151,6 +152,13 @@ internal sealed class HttpExchangeLease
                 ValidateResponseHeader(_responseHeaders, name, value);
     }
     internal Task Completion => _completion.Task;
+    // A client may already have received the final bytes while the carrier
+    // still needs to publish the write completion and retire the owning actor.
+    // This is only a reason to wait briefly for an actual permit; it grants
+    // no new admission or authority and never releases the actor early.
+    internal bool MayRetireResponse => Volatile.Read(ref _retainsAdmissionAfterResponse) == 0 &&
+        (_completion.Task.IsCompletedSuccessfully || Volatile.Read(ref _http)?.HasStarted == true);
+    internal void RetainAdmissionAfterResponse() => Volatile.Write(ref _retainsAdmissionAfterResponse, 1);
     internal string RequestId { get; }
     internal Task OwnerTermination { get; private set; } = Task.CompletedTask;
     internal void Fail(Exception failure) => _completion.TrySetException(failure);

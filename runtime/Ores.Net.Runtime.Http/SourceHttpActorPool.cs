@@ -123,7 +123,10 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
                 // A fresh receive which explicitly returns without self.end
                 // retains its admission through its configured deadline.
                 if (_ephemeral && !ended)
+                {
+                    lease.RetainAdmissionAfterResponse();
                     await invocation.Slot.Termination.WaitAsync(cancellation);
+                }
                 retain = !_ephemeral && !ended;
             }
             else
