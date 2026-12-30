@@ -1,6 +1,7 @@
 """Compile and execute single-turn actors. Pass an oresnet executable or its developer DLL."""
 from pathlib import Path
 import argparse
+import re
 import hashlib
 import subprocess
 from tempfile import TemporaryDirectory
@@ -9,8 +10,8 @@ from xml.sax.saxutils import escape
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 HASHES = {
-    "ordinary": "397c490145fbfa93f5a63587ffcc22488d489c46",
-    "serial": "639263486210e33c0e0fad529271a0579b1cba5c",
+    "ordinary": "87026edc454dc2c407ac0dc3a2a99264ed836ca9",
+    "serial": "58e215da3962253d7a725b67f81e5bd88e54ee40",
 }
 
 
@@ -43,8 +44,18 @@ def verify(compiler, mode, native, extra):
 </Project>
 """)
         original = raw.decode()
+        short = " under workers"
+        grouped = " with { supervisor = workers; }"
+        chosen, alternate = (short, grouped) if mode == "ordinary" else (grouped, short)
         trial = work / "trial.atto"
         for before, after in [
+            (chosen, ""),
+            (chosen, " under missing"),
+            (chosen, " with { supervisor = missing; }"),
+            (chosen, short + grouped),
+            (chosen, " with { supervisor = workers; supervisor = workers; }"),
+            (chosen, " with { }"),
+            (chosen, " under workers under workers"),
             ("spawn A1()", "spawn Other()"),
             ("worker.send(41);", "worker.send(9223372036854775807);"),
             ("await worker.get_ready();", ""),
@@ -64,7 +75,7 @@ def verify(compiler, mode, native, extra):
                 raise RuntimeError((before, rejected))
         for before, after in [("mail", "cpu"), ("worker", "gpu"), ("reply", "quantum"),
                               ("A1", "cpu")]:
-            trial.write_text(original.replace(before, after))
+            trial.write_text(re.sub(r"\b" + before + r"\b", after, original))
             rejected = run([*compiler, "emit-csharp", trial, "--out", cs], False)
             if rejected.returncode != 1 or not any(why in rejected.stderr for why in (b"reserved binding", b"execution region")) or cs.exists():
                 raise RuntimeError((before, rejected))
@@ -76,8 +87,8 @@ def verify(compiler, mode, native, extra):
         for path, expected in [(source, b"42"), (trial, b"-5")]:
             if path == trial:
                 # Prove both the input and checked receive operand affect guest output.
-                trial.write_text(original.replace("41", "-14").replace("+ 1", "+ 9")
-                                 .replace("A1", "Other").replace("worker", "peer"))
+                changed = original.replace(chosen, alternate).replace("41", "-14").replace("+ 1", "+ 9")
+                trial.write_text(re.sub(r"\bworker\b", "peer", changed.replace("A1", "Other")))
             run([*compiler, "check", path])
             run([*compiler, "emit-csharp", path, "--out", cs])
             if native and path == source:

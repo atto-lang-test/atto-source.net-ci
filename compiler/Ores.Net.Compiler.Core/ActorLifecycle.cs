@@ -38,7 +38,7 @@ public static partial class OresParser
             if (name is "self" or "stdio" or "await" or "spawn" or "val" or "const" or "let"
                 or "actor" or "serial" or "define" or "as" or "end" or "return" or "receive"
                 or "fnc" or "type" or "private" or "pub" or "async" or "routine" or "main" or "int" or "void" or "ActorMail"
-                or "cpu" or "gpu" or "quantum" or "true" or "false" or "null" or "handle_state" or "suspends" or "_")
+                or "workers" or "supervisor" or "under" or "with" or "cpu" or "gpu" or "quantum" or "true" or "false" or "null" or "handle_state" or "suspends" or "_")
                 throw new FormatException("E_ACTOR_LIFECYCLE: reserved binding");
             return name;
         }
@@ -55,7 +55,8 @@ public static partial class OresParser
         Expect("pub", "async", "routine", "main", "(", ")", ":", "void", "{", "val");
         string worker = Binding();
         Expect("=", "spawn", actor, "(", ")");
-        r.RejectUnloweredSpawnOptions();
+        if (r.TakeLifecycleUnder()) Expect("workers");
+        else Expect("with", "{", "supervisor", "=", "workers", ";", "}");
         Expect(";", "await", worker, ".", "get_ready", "(", ")", ";", worker, ".", "send", "(");
         long input = r.Number();
         Expect(")", ";", "val");
@@ -78,53 +79,23 @@ public static partial class OresParser
             n.ToString(CultureInfo.InvariantCulture) + "L";
         return $$"""
         using System;
-        using System.Buffers.Binary;
         using System.Globalization;
         using System.Threading.Tasks;
         using Ores.Net.Runtime;
 
         public static class ActorLifecycleProgram
         {
-            [System.Diagnostics.Conditional("ATTO_LIFECYCLE_TRACE")]
-            static void Trace(string step) => Console.Error.WriteLine(step);
-
-            public static async Task Main()
+            static void Trace(string step)
             {
-                var quota = new ActorSpawnQuotaGate(new(4608, 1024, 8, 1), 1, 1);
-                using var runtime = new ActorRuntime(new ActorRuntimeOptions {
-                    SpawnQuota = quota, MaxActors = 1, ActorPersistentBytes = 4096,
-                    ActorScratchBytes = 512, MailboxBytes = 8, MailboxMessages = 1,
-                    NativeMailboxSlotBytes = 8
-                });
-                // One owned scalar output. Continuations never execute on the actor's stack.
-                var output = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var worker = runtime.Spawn(ActorKind.Private, (context, payload) => {
-                    if (payload.Length != 8) throw new InvalidOperationException("bad actor mail");
-                    long value = BinaryPrimitives.ReadInt64LittleEndian(payload.Span);
-                    output.SetResult(checked(value + {{Literal(delta)}}));
-                    runtime.Stop(context.Self);
-                });
-                // Synchronous registration resolves readiness for this no-init profile.
-                Task done = runtime.ObserveTermination(worker);
-                Trace("{{(serial ? "serial" : "ordinary")}} ready");
-                var bytes = new byte[8];
-                BinaryPrimitives.WriteInt64LittleEndian(bytes, {{Literal(input)}});
-                runtime.Send(worker, bytes);
-                Trace("sent");
-                // A receive fault must not strand the root waiting for an output.
-                if (await Task.WhenAny(output.Task, done) == done && !output.Task.IsCompleted)
-                {
-                    await done;
-                    throw new InvalidOperationException("actor stopped without output");
-                }
-                long reply = await output.Task;
-                Console.Write(reply.ToString(CultureInfo.InvariantCulture));
-                Trace("output");
-                await done;
-                if (runtime.LiveActors != 0 || runtime.NativeReservedBytes != 0 || quota.Usage != default)
-                    throw new InvalidOperationException("actor resource imbalance");
-                Trace("done");
+        #if ATTO_LIFECYCLE_TRACE
+                Console.Error.WriteLine(step);
+        #endif
             }
+
+            public static Task Main() => OresVmHost.RunUnderWorkersAsync(
+                "{{actor}}", {{(serial ? "true" : "false")}}, {{Literal(input)}},
+                static value => checked(value + {{Literal(delta)}}),
+                static reply => Console.Write(reply.ToString(CultureInfo.InvariantCulture)), Trace);
         }
         """;
     }

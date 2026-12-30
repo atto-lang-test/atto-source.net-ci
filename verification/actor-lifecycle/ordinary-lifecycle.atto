@@ -8,7 +8,7 @@ define actor A1 as
 end
 
 pub async routine main(): void {
-  val worker = spawn A1();
+  val worker = spawn A1() under workers;
   await worker.get_ready();
   worker.send(41);
   val reply = (await worker.outputs.next()).value.unwrap();
