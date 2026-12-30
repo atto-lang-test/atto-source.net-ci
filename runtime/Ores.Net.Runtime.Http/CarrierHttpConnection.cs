@@ -50,13 +50,11 @@ internal sealed class CarrierHttpConnection : IDisposable
     // Each response-complete exchange retains immutable framing metadata
     // even if its actor has not retired. The next exchange gets a fresh
     // capability over the same carrier-owned socket and input buffer.
-    internal async Task<CarrierHttpConnection> NextRequestAsync(CancellationToken cancellation)
+    internal CarrierHttpConnection NextRequest()
     {
         if (!CanReuse || Interlocked.Exchange(ref _nextCreated, 1) != 0)
             throw new InvalidOperationException("HTTP exchange cannot be reused");
-        var next = new CarrierHttpConnection(_transport);
-        await next.FillAsync(cancellation);
-        return next;
+        return new CarrierHttpConnection(_transport);
     }
 
     internal Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -231,12 +229,11 @@ internal sealed class CarrierHttpConnection : IDisposable
         }
     }
 
-    private async Task FillAsync(CancellationToken cancellation)
-    {
-        _transport.End = await TransferAsync(_transport.Input, false, cancellation);
-        _transport.Begin = 0;
-        if (_transport.End == 0) throw new EndOfStreamException("HTTP peer closed during framing");
-    }
+    // Complete the carrier-owned refill in the physical-read continuation.
+    // Forward that task directly to the framing caller; no second host
+    // continuation is needed just to publish the private buffer bounds.
+    internal Task FillAsync(CancellationToken cancellation) =>
+        TransferAsync(_transport.Input, false, cancellation);
 
     internal async Task WriteResponseAsync(int status, string contentType, ReadOnlyMemory<byte> body,
         IReadOnlyDictionary<string, string> headers, CancellationToken cancellation)
@@ -357,7 +354,16 @@ internal sealed class CarrierHttpConnection : IDisposable
             using var registration = cancellation.Register(() => _transport.Reactor.Cancel(watch));
             var result = await completion.Task;
             cancellation.ThrowIfCancellationRequested();
-            if (result.State == SocketReadiness.Ready) return result.Count;
+            if (result.State == SocketReadiness.Ready)
+            {
+                if (!writing)
+                {
+                    _transport.Begin = 0;
+                    _transport.End = result.Count;
+                    if (result.Count == 0) throw new EndOfStreamException("HTTP peer closed during framing");
+                }
+                return result.Count;
+            }
             if (result.State != SocketReadiness.Retry)
                 throw new IOException($"HTTP socket readiness ended: {result.State}");
         }

@@ -552,7 +552,14 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 if (!await transportReady.Task || _stopping.IsCancellationRequested) return;
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
                 idle.CancelAfter(_options.RequestTimeout);
-                try { http = await http.NextRequestAsync(idle.Token); }
+                try
+                {
+                    // Keep idle persistent sockets outside the request
+                    // admission budget until their next bytes arrive.
+                    CarrierHttpConnection next = http.NextRequest();
+                    await next.FillAsync(idle.Token);
+                    http = next;
+                }
                 catch (IOException) { return; }
                 catch (OperationCanceledException) { return; }
                 admitted = await TryAdmissionAsync();
