@@ -22,7 +22,7 @@ internal static class AttoLibrariesV1SelfTest
         "net_core_int_slice.atto", "net_layered_policy.atto", "net_shared_byte_budget.atto",
         "net_shared_fs_text_policy.atto", "net_shared_borrow_ranges.atto",
         "net_shared_borrow_ranges_2.atto", "net_shared_borrow_ranges_3.atto",
-        "net_shared_borrow_ranges_4.atto"
+        "net_shared_borrow_ranges_4.atto", "net_shared_arena_policy.atto"
     };
     private static readonly Dictionary<string, string> KnownUnsupported = new(StringComparer.Ordinal)
     {
@@ -47,13 +47,15 @@ internal static class AttoLibrariesV1SelfTest
     private static readonly Dictionary<string, string> PinnedLayeredSources = new(StringComparer.Ordinal)
     {
         ["@atto.core/num.atto"] = "42b0adc66e34c44918538e71b3b6de935ee2c48e0b047ac443191db35614e1e3",
-        ["@atto.core/cmp.atto"] = "798cc7fd12f6e679ed4c7bf6876c8685bd8c59f0168c06d8fdb0883a3b05dafe",
+        ["@atto.core/cmp.atto"] = "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d",
         ["@atto.core/mem.atto"] = "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4",
-        ["@atto.core/byte_budget.atto"] = "862f0393fab9df148f376cc84ed27e10cf68082a8899e2ba67e600d561e3b31a",
-        ["@atto.core/borrow_ranges.atto"] = "b3d763362d91f304ab37bca7de2957741bb1c644fcc358129e3517afe15688f8",
+        ["@atto.core/byte_budget.atto"] = "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876",
+        ["@atto.core/borrow_ranges.atto"] = "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44",
+        ["@atto.core/arena_limits.atto"] = "dd7fddf0dfcf33f0c00221969271f55266593327afa126fc2e6042910e21ab36",
+        ["@atto.alloc/arena_lifecycle.atto"] = "6524664ceecad25ff5d61569ef207950b413be4f7712f59dc5e666faf79ce804",
         ["@atto.alloc/capacity_plan.atto"] = "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428",
-        ["@atto.std/stream_watermarks.atto"] = "e68572c4e9af518416894bcdae6cad20bed7f9d464793f84be795e8901f60eae",
-        ["@atto.std/fs_text_policy.atto"] = "39dbd1caaec38c72c0a6e32f163d4ae22d38b1372f072c962af512551aacfc8d"
+        ["@atto.std/stream_watermarks.atto"] = "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41",
+        ["@atto.std/fs_text_policy.atto"] = "38b20ee2f06f4bfa785e17f62e67c41b3ed00f5595ce0fe779a5b55cc280175d"
     };
 
     private static void VerifyLayeredWitnesses(string name, SourceModuleCompilation compiled)
@@ -68,6 +70,7 @@ internal static class AttoLibrariesV1SelfTest
                 "net_shared_borrow_ranges_3.atto" or "net_shared_borrow_ranges_4.atto" =>
                 new[] { "@atto.core/borrow_ranges.atto" },
             "net_shared_fs_text_policy.atto" => new[] { "@atto.std/fs_text_policy.atto" },
+            "net_shared_arena_policy.atto" => new[] { "@atto.core/arena_limits.atto", "@atto.alloc/arena_lifecycle.atto" },
             "net_layered_policy.atto" => new[] { "@atto.core/cmp.atto", "@atto.alloc/capacity_plan.atto",
                 "@atto.std/stream_watermarks.atto" },
             _ => Array.Empty<string>()
