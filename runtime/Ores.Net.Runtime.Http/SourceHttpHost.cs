@@ -839,7 +839,7 @@ internal sealed class SourceHttpMetadata(CarrierHttpConnection http, SourceStdou
     internal string RequestHeader(string name) => RequestHeaders.GetValueOrDefault(name, "");
 
     internal void SetHeader(string name, string value) =>
-        HttpExchangeLease.ValidateResponseHeader(ResponseHeaders, name, value);
+        HttpExchangeLease.ValidateResponseHeader(ResponseHeaders, name, value, sourceValidation: true);
 
     internal void AddParameter(string name, string value)
     {
@@ -1008,7 +1008,7 @@ public sealed class SourceHttpExchange
     public void SetHeader(string name, string value)
     {
         RequireLive();
-        if (_actorExchange is not null) _actorExchange.SetResponseHeader(Actor, name, value);
+        if (_actorExchange is not null) _actorExchange.SetSourceResponseHeader(Actor, name, value);
         else _metadata.SetHeader(name, value);
     }
 

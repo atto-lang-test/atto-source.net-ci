@@ -73,6 +73,9 @@ public sealed class ActorHttpExchange
     public void SetResponseHeader(ActorContext actor, string name, string value) =>
         _lease.SetResponseHeader(actor, _generation, name, value);
 
+    internal void SetSourceResponseHeader(ActorContext actor, string name, string value) =>
+        _lease.SetResponseHeader(actor, _generation, name, value, sourceValidation: true);
+
     /// <summary>Starts native async response I/O; never blocks the actor carrier.</summary>
     public void Respond(ActorContext actor, int status, string contentType, string body) =>
         _lease.Respond(actor, _generation, status, contentType, body);
@@ -619,23 +622,27 @@ internal sealed class HttpExchangeLease
         }
     }
 
-    internal void SetResponseHeader(ActorContext actor, ulong generation, string name, string value)
+    internal void SetResponseHeader(ActorContext actor, ulong generation, string name, string value,
+        bool sourceValidation = false)
     {
         lock (_gate)
         {
             RequireOwner(actor, generation);
             if (_pending) throw new InvalidOperationException("HTTP response already started");
-            ValidateResponseHeader(_responseHeaders, name, value);
+            ValidateResponseHeader(_responseHeaders, name, value, sourceValidation);
         }
     }
 
-    internal static void ValidateResponseHeader(Dictionary<string, string> headers, string name, string value)
+    internal static void ValidateResponseHeader(Dictionary<string, string> headers, string name, string value,
+        bool sourceValidation = false)
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(value);
         if (name.Length is < 1 or > 128 || name.Any(c => !IsHeaderNameCharacter(c)) ||
             TransportHeaders.Contains(name))
-            throw new ArgumentException("Invalid or transport-owned HTTP response header");
+            throw sourceValidation
+                ? GuestResults.Throw(new GuestError("HttpError", "Invalid or transport-owned HTTP response header"))
+                : new ArgumentException("Invalid or transport-owned HTTP response header");
 
         bool replaces = headers.TryGetValue(name, out string? previous);
         int oldSize = replaces ? name.Length + previous!.Length + 4 : 0;
@@ -643,9 +650,13 @@ internal sealed class HttpExchangeLease
         int remaining = MaxResponseHeaderBytes - responseHeaderBytes + oldSize;
         if ((!replaces && headers.Count == MaxResponseHeaders) ||
             value.Length > remaining - name.Length - 4)
-            throw new ArgumentOutOfRangeException(nameof(value), "HTTP response header budget exceeded");
+            throw sourceValidation
+                ? GuestResults.Throw(new GuestError("ResourceLimitError", "HTTP response header budget exceeded"))
+                : new ArgumentOutOfRangeException(nameof(value), "HTTP response header budget exceeded");
         if (value.Any(c => c is < ' ' or > '~'))
-            throw new ArgumentException("Invalid HTTP response header value", nameof(value));
+            throw sourceValidation
+                ? GuestResults.Throw(new GuestError("HttpError", "Invalid HTTP response header value"))
+                : new ArgumentException("Invalid HTTP response header value", nameof(value));
         headers[name] = value;
     }
 
