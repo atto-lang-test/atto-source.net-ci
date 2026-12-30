@@ -1801,7 +1801,9 @@ public static partial class OresStructuredParser
                     RequireType(message, Text);
                     Expect(")"); Expect(";");
                     Line(indentation, $"throw Ores.Net.Runtime.GuestResults.Panic(Ores.Net.Runtime.GuestResults.CreateError({message.Code}));");
-                    borrowObserver?.Throw(scopes, ActiveLocalLoans, Current.Offset);
+                    // Panic is terminal for this invocation, including inside
+                    // an ordinary try. Keep only the lexical cleanup exit.
+                    borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
                     returns = true;
                 }
                 else if (Take("throw!"))

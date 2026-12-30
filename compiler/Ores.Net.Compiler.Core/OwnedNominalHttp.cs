@@ -822,7 +822,11 @@ public static partial class OresStructuredParser
             // Only owners live on both possible paths remain usable.
             Restore(before);
             var reportHandler = borrowObserver?.TryCatch();
-            Line(indentation, "catch (Exception)");
+            // Guest ordinary throws include the CLR checked arithmetic
+            // exceptions emitted by this compiler. Panic, raise, scheduler
+            // cancellation and host faults must escape guest catch.
+            string caught = "guestCatch_" + Current.Offset.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Line(indentation, $"catch (Exception {caught}) when ({caught} is Ores.Net.Runtime.GuestThrowSignal or OverflowException or DivideByZeroException)");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
             bool catchReturns = Statements(indentation + 1, "}");

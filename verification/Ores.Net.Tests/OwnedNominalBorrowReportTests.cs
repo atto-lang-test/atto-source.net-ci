@@ -77,6 +77,7 @@ internal static class OwnedNominalBorrowReportTests
             throw new Exception("Temporary call loan must retain the checked owner until its loan expires");
 
         ArgumentUnwind();
+        PanicBypassesCatch();
 
         JsonElement moved = Report(Item + "pub fnc main() -> int { val p = new Item(21); loop { if p.value eq 21 do val q = take! p; break; fi } return p.value; }").Single();
         RequireVerdict(moved, "reject", "E_MOVED"); RequireOps(moved, "Move", "Read", "DropIfOwned");
@@ -130,6 +131,23 @@ internal static class OwnedNominalBorrowReportTests
         string negative = program.Replace("catch (e) { return 42; }",
             "catch (e) { return x.value; }", StringComparison.Ordinal);
         RequireVerdict(Report(negative)[^1], "reject", "E_MOVED");
+    }
+
+    private static void PanicBypassesCatch()
+    {
+        const string body = "pub fnc main(): int { try { panic! new Error(\"fatal\"); } catch (e) { return 42; } }";
+        string code = OresStructuredParser.EmitOwnedNominalCSharp(body);
+        if (!code.Contains("is Ores.Net.Runtime.GuestThrowSignal or OverflowException or DivideByZeroException", StringComparison.Ordinal))
+            throw new Exception("ordinary catch must not intercept panic, cancellation or host failure");
+        JsonElement row = Report(body).Single();
+        RequireVerdict(row, "accept");
+        JsonElement[] blocks = row.GetProperty("mir").GetProperty("blocks").EnumerateArray().ToArray();
+        int bodyId = blocks[0].GetProperty("successors")[0].GetInt32();
+        JsonElement panic = blocks.Single(block => block.GetProperty("id").GetInt32() == bodyId);
+        if (panic.GetProperty("successors").GetArrayLength() != 0 ||
+            !panic.GetProperty("instructions").EnumerateArray().Any(instruction =>
+                instruction.GetProperty("op").GetProperty("op").GetString() == "Return"))
+            throw new Exception("panic ownership exit must be terminal without a guest catch successor");
     }
 
 }
