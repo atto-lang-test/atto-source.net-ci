@@ -6,6 +6,35 @@ using Ores.Net.Compiler;
 
 internal static class StructuredCfgLoweringTests
 {
+    public static void RunFixedMatchLocals()
+    {
+        foreach (var (source, expected) in new (string, long)[] {
+            ("fnc main():int{val int result=match true over on true -> {val int local=7;return local;} on false -> {const int local=9;return local;} end;return result;}",7),
+            ("fnc main():int{val int result=match false over on true -> {val int local=7;return local;} on false -> {const int local=9;return local;} end;return result;}",9),
+            ("fnc main():int{return match true over on false -> 0,on true -> {int local=40;return local+2;} end;}",42),
+            ("fnc main():int{val int n=9223372036854775807;return match true over on true -> {const int local=42;return local;} on false -> {val int local=n+1;return local;} end;}",42)
+        }) Check(source, expected, "fixed match locals", executeClr:true, requireScalarOnly:true);
+        foreach (var prefix in new[] {
+            "let int local=7;return local;",
+            "const local=7;return local;",
+            "const bool local=true;return local;",
+            "val int local=true;return local;",
+            "const int local=7;val int local=9;return local;",
+            "val int local=7;return false;",
+            "val int local=7;local;"
+        })
+        {
+            string source="fnc main():int{return match true over on true -> {"+prefix+"} on false -> 0 end;}";
+            try { _ = OresStructuredCfgLowering.Lower(source); }
+            catch (FormatException) { continue; }
+            throw new Exception("Fixed match accepted invalid prefix: "+prefix);
+        }
+        const string escape="fnc main():int{val int r=match true over on true -> {val int local=7;return local;} on false -> 0 end;return local;}";
+        try { _ = OresStructuredCfgLowering.Lower(escape); }
+        catch (FormatException) { Console.WriteLine("NET_FIXED_MATCH_LOCALS_PASS positives=4 negatives=8"); return; }
+        throw new Exception("Match arm local escaped lexical scope");
+    }
+
     public static void RunPatternMembership()
     {
         // Exercise production structured CFG + emitted CIL, not a host matcher.
@@ -75,7 +104,7 @@ internal static class StructuredCfgLoweringTests
         }
     }
 
-    private static void Check(string source, long expected, string label, bool executeClr = false)
+    private static void Check(string source, long expected, string label, bool executeClr = false, bool requireScalarOnly = false)
     {
         var graph = OresStructuredCfgLowering.Lower(source);
         if (CfgReferenceEvaluator.Evaluate(graph) != expected)
@@ -92,6 +121,25 @@ internal static class StructuredCfgLoweringTests
             var entry = assembly.MainModule.Types.Single(t =>
                 t.FullName == "Oreslang.Generated.OresProgram")
                 .Methods.Single(m => m.Name == "Run");
+            // Closed call-free scalar CIL profile, including unexecuted blocks.
+            // This structural check is not a native allocation measurement.
+            if (requireScalarOnly)
+            {
+                foreach (var v in entry.Body.Variables)
+                    if (v.VariableType.MetadataType is not (MetadataType.Int64 or MetadataType.Boolean))
+                        throw new Exception("Unexpected non-scalar CIL local: " + label);
+                foreach (var ins in entry.Body.Instructions)
+                    if (ins.OpCode.Code is not (
+                        Code.Nop or Code.Ldc_I8 or Code.Ldc_I4 or Code.Ldc_I4_S or
+                        Code.Ldc_I4_M1 or Code.Ldc_I4_0 or Code.Ldc_I4_1 or Code.Ldc_I4_2 or
+                        Code.Ldc_I4_3 or Code.Ldc_I4_4 or Code.Ldc_I4_5 or Code.Ldc_I4_6 or
+                        Code.Ldc_I4_7 or Code.Ldc_I4_8 or
+                        Code.Ldloc or Code.Ldloc_S or Code.Ldloc_0 or Code.Ldloc_1 or Code.Ldloc_2 or Code.Ldloc_3 or
+                        Code.Stloc or Code.Stloc_S or Code.Stloc_0 or Code.Stloc_1 or Code.Stloc_2 or Code.Stloc_3 or
+                        Code.Add_Ovf or Code.Sub_Ovf or Code.Mul_Ovf or Code.Ceq or Code.Clt or Code.Cgt or
+                        Code.Br or Code.Br_S or Code.Brtrue or Code.Brtrue_S or Code.Brfalse or Code.Brfalse_S or Code.Ret))
+                        throw new Exception("Unexpected scalar CIL opcode " + ins.OpCode.Code + ": " + label);
+            }
             if (CfgCilTestInterpreter.Evaluate(entry) != expected)
                 throw new Exception("Structured CIL mismatch: " + label);
             if (executeClr)
@@ -482,6 +530,7 @@ internal static class StructuredCfgLoweringTests
     public static void Run()
     {
         RunPatternMembership();
+        RunFixedMatchLocals();
         Check("pub fnc <int> main() { return 42; }", 42, "angle entry", executeClr:true);
         Check("fnc <int> twice(int x) { return x*2; } pub fnc main():int { return twice(21); }",
             42, "angle helper", executeClr:true);
@@ -530,6 +579,28 @@ internal static class StructuredCfgLoweringTests
             catch (FormatException) { continue; }
             throw new Exception("Expected scalar binding transfer rejection: "+body);
         }
+
+        // Loop-carried scalar transfer targets; distinct values expose clobbering.
+        foreach (var body in new[]{
+            "let a=1; let b=42; let i=0; while i<3 { let t <- a; set a <- b; set b <- t; set i=i+1; } return a;",
+            "let a=42; let b=1; let i=0; while i<2 { let t <- a; set a <- b; set b <- t; set i=i+1; } return a;",
+            "let a=1; let b=42; let i=0; while i<3 { let t <- a; set a <- b; set b <- t; set i=i+1; } return a+b-1;",
+            "let a=42; let b=1; let i=0; while i<0 { let t <- a; set a <- b; set b <- t; set i=i+1; } return a;"})
+            Check("fnc main():int{"+body+"}",42,"scalar arrow loop edge "+body,executeClr:true,requireScalarOnly:true);
+
+        // Arrow self-transfer must compare the resolved storage identity,
+        // not the spelling which is replaced by a fresh name on shadowing.
+        foreach (var body in new[]{
+            "let a=21; let a <- a; return a+a;",
+            "let a=0; let a <- 21; let b=21; set a <- b; return a+b;",
+            "let a=21; let b <- a; let a <- 0; set a <- b; return a+b;"})
+            Check("fnc main():int{"+body+"}",42,"scalar arrow shadow "+body,executeClr:true);
+        foreach (var body in new[]{
+            "let a=21; let a <- a; set a <- a; return a;",
+            "let a=0; let a=1; let a=42; set a <- a; return a;",
+            "let a=false; let a <- true; set a <- a; return 42;"})
+            RejectWithDiagnostic("fnc main():int{"+body+"}",
+                "E_OWNERSHIP: cannot transfer a binding into itself", "shadow self-transfer "+body);
 
         foreach (var body in new[]{
             "let int x=40; set x++; set ++x; return x;",
@@ -1317,8 +1388,11 @@ internal static class StructuredCfgLoweringTests
 
         // Negative tests must reject before CIL artifact creation.
         Reject("fnc main():int{return unknown(42);}", "unknown helper");
-        Reject("fnc main():int{return plus_one(41);}fnc plus_one(int x):int{return x+1;}",
-            "forward helper calls disabled");
+        // #892 admits closed scalar forward calls; verify actual emitted CLR code.
+        Check("fnc main():int{return plus_one(41);}fnc plus_one(int x):int{return x+1;}",
+            42, "closed scalar forward helper", executeClr:true);
+        Reject("fnc first(int x):int{return second(x);}fnc second(int x):int{return first(x);}fnc main():int{return first(1);}",
+            "mutually recursive forward helpers denied");
         Reject("fnc recursive(int x):int{return recursive(x);}fnc main():int{return recursive(1);}",
             "recursive helper calls disabled");
         Reject("fnc loop(int x):int{return loop(x);}fnc main():int{return 0;}",

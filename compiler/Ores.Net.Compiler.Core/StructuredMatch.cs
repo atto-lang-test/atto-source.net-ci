@@ -24,6 +24,8 @@ public static partial class OresStructuredParser
             foreach (var arm in match.Arms)
             {
                 if (arm.Guard is { } guard) children.Add(guard);
+                if (arm.Body is { } prefix)
+                    foreach (var declaration in prefix.Cast<StructuredLet>()) children.Add(declaration.Initializer);
                 children.Add(arm.Value!);
             }
             return TaggedPostfix(TypedNode(new StructuredMatchValue(offset, match), children.ToArray()), depth);
@@ -55,7 +57,7 @@ public static partial class OresStructuredParser
                 MatchTags uncovered = MatchTags.Any;
                 var coveredLiterals = new HashSet<long>();
                 bool completes = !imperative;
-                while (Current.Text is "on" or "is" or "in")
+                while (Current.Text is "on" or "is" or "in" or "_" || patternConstants.ContainsKey(Current.Text))
                 {
                     bool membershipHead = Take("in");
                     if (!membershipHead) Take("on");
@@ -154,10 +156,32 @@ public static partial class OresStructuredParser
                         else
                         {
                             bool braced = Take("{");
+                            var prefix = new List<StructuredStmt>();
+                            // Reuse the ordinary fixed scalar declaration parser.
+                            while (braced && Current.Text is ("val" or "const" or "int"))
+                            {
+                                if (subject.Type != IrValueType.Bool || prefix.Count >= 4 ||
+                                    guard is not null || binding is not null)
+                                    throw Error("MATCH_LOCAL_PROFILE: fixed bool arm prefix only");
+                                bool typed = Current.Text == "int" ||
+                                    index + 1 < tokens.Count && tokens[index + 1].Text == "int" ||
+                                    index + 3 < tokens.Count && tokens[index + 2].Text == ":" &&
+                                        tokens[index + 3].Text == "int";
+                                if (!typed) throw Error("MATCH_LOCAL_TYPE: explicit int required");
+                                if (++statements > MaxStatements) throw Error("Structured match statement budget exceeded");
+                                var (statement, terminal) = Statement(depth + 1);
+                                if (terminal || statement is not StructuredLet declaration ||
+                                    declaration.Kind is not (StructuredBindingKind.Val or StructuredBindingKind.Const) ||
+                                    declaration.ValueType != IrValueType.I64 ||
+                                    !ClosedMatchIntInitializer(declaration.Initializer))
+                                    throw Error("MATCH_LOCAL_PROFILE: fixed scalar initializer required");
+                                prefix.Add(declaration);
+                            }
                             if (braced && !Take("return") && !Take("^"))
                                 throw Error("MATCH_ARM_RETURN_REQUIRED: a value match block requires return or ^");
                             if (!braced && !arrow) throw Error("Expected a match arm block or '->'");
-                            var value = ReadMatchStatementArm(depth + 1, result ?? context, writebackRoot);
+                            var value = ReadMatchStatementArm(depth + 1, prefix.Count == 0 ? result ?? context : IrValueType.I64, writebackRoot && prefix.Count == 0);
+                            if (prefix.Count != 0) Require(value, IrValueType.I64, "MATCH_LOCAL_TYPE: int result required");
                             if (value.Type is IrValueType.FixedArrayI64 or IrValueType.Void)
                                 throw Error("MATCH_VALUE_ABI_UNSUPPORTED: match requires a supported scalar or tagged result");
                             result ??= value.Type;
@@ -168,7 +192,8 @@ public static partial class OresStructuredParser
                                 Expect("}");
                             }
                             else Take(";");
-                            arms.Add(new StructuredMatchArm(tags, literal, binding, bindingType, guard, null, value, wholeAlias, LiteralGroup: membership));
+                            arms.Add(new StructuredMatchArm(tags, literal, binding, bindingType, guard,
+                                prefix.Count == 0 ? null : prefix.AsReadOnly(), value, wholeAlias, LiteralGroup: membership));
                         }
                     }
                     finally { scopes.RemoveAt(scopes.Count - 1); }
@@ -182,6 +207,18 @@ public static partial class OresStructuredParser
             }
             finally { expectedExpressionType = context; }
         }
+
+        // Only existing scalar reads and checked arithmetic in this first prefix.
+        private static bool ClosedMatchIntInitializer(StructuredExpr expression) =>
+            expression.Type == IrValueType.I64 && (expression switch
+            {
+                StructuredInt or StructuredRead => true,
+                StructuredNegate unary => ClosedMatchIntInitializer(unary.Value),
+                StructuredBinary binary when binary.Operator is
+                    (StructuredOperator.Add or StructuredOperator.Subtract or StructuredOperator.Multiply) =>
+                    ClosedMatchIntInitializer(binary.Left) && ClosedMatchIntInitializer(binary.Right),
+                _ => false
+            });
 
         // Scalar imperative switch: no new guest container, no local return scope.
         private StructuredMatch ReadScalarSwitch(int depth, bool explicitDo)
@@ -292,6 +329,7 @@ public static partial class OresStructuredParser
         }
 
         private sealed record CompilePattern(long[] Ints, bool[] Bools, IrValueType[] Types);
+        private readonly Dictionary<string, CompilePattern[]> patternArrayElements = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (bool Array, CompilePattern Pattern)> patternConstants = new(StringComparer.Ordinal);
         private readonly HashSet<int> patternNameUses = new();
         private readonly Dictionary<string, CompilePattern> patternTypeAliases = new(StringComparer.Ordinal);
@@ -332,13 +370,25 @@ public static partial class OresStructuredParser
         private CompilePattern ReadPatternRef(bool array)
         {
             int at = Current.Offset;
-            if (!patternConstants.TryGetValue(Current.Text, out var entry) || entry.Array != array)
+            string name = Current.Text;
+            if (!patternConstants.TryGetValue(name, out var entry))
                 throw Error("PATTERN_TYPE: unknown, forward/cyclic or wrong-category Pattern reference");
             patternNameUses.Add(at);
             index++;
+            if (!array && entry.Array && TakePatternBracket("["))
+            {
+                long element = ReadMatchLiteral() ?? throw Error("PATTERN_INDEX: expected integer index");
+                ExpectPatternBracket("]");
+                var elements = patternArrayElements[name];
+                if (element < 0 || element >= elements.Length)
+                    throw Error("PATTERN_INDEX: index out of range");
+                return elements[(int)element];
+            }
+            if (entry.Array != array)
+                throw Error("PATTERN_TYPE: wrong-category Pattern reference");
             return entry.Pattern;
         }
-        private CompilePattern ReadPatternArray(int depth)
+        private CompilePattern ReadPatternArray(int depth, List<CompilePattern>? elements = null)
         {
             if (depth >= 32) throw Error("PATTERN_LIMIT: nesting limit");
             ExpectPatternBracket("[");
@@ -351,6 +401,7 @@ public static partial class OresStructuredParser
                 Expect(",");
                 if (TakePatternBracket("]")) break;
             } while (true);
+            elements?.AddRange(parts);
             return CombinePatterns(parts);
         }
         private CompilePattern ReadPatternMembership(int depth)
@@ -358,7 +409,7 @@ public static partial class OresStructuredParser
             if (depth >= 32) throw Error("PATTERN_LIMIT: nesting limit");
             if (Current.Text != "[") return ReadPatternRef(true);
             string next = tokens[index + 1].Text;
-            if (next is "on" or "is" or "in" || patternConstants.ContainsKey(next))
+            if (next is "on" or "is" or "in" or "match" || patternConstants.ContainsKey(next))
                 return ReadPatternArray(depth + 1);
             ExpectPatternBracket("[");
             var parts = new List<CompilePattern>();
@@ -384,6 +435,7 @@ public static partial class OresStructuredParser
                 long v = ReadMatchLiteral() ?? throw Error("PATTERN_TYPE: expected constant int/bool pattern");
                 return new CompilePattern([v], [], []);
             }
+            if (Take("match")) return ReadClosedMatcher();
             if (Take("in")) return ReadPatternMembership(depth + 1);
             if (Take("is"))
             {
@@ -406,6 +458,26 @@ public static partial class OresStructuredParser
                 return CombinePatterns(parts);
             }
             return ReadPatternRef(false);
+        }
+        private CompilePattern ReadClosedMatcher()
+        {
+            Expect("|");
+            string parameter = Name();
+            if (parameter is "_" or "Pattern" || patternConstants.ContainsKey(parameter) || patternTypeAliases.ContainsKey(parameter))
+                throw Error("PATTERN_NAME: reserved or shadowed matcher parameter");
+            Expect("|");
+            Expect("->");
+            var parts = new List<CompilePattern>();
+            do
+            {
+                if (parts.Count >= 64) throw Error("PATTERN_LIMIT: matcher alternatives exceed 64");
+                if (Current.Text != parameter) throw Error("PATTERN_NAME: matcher must compare its own subject");
+                index++;
+                if (!Take("eq") && !Take("==")) throw Error("PATTERN_TYPE: matcher requires exact integer equality");
+                long value = ReadMatchLiteral() ?? throw Error("PATTERN_TYPE: matcher requires signed i64 literal");
+                parts.Add(new CompilePattern([value], [], []));
+            } while (Take("||"));
+            return CombinePatterns(parts);
         }
         private CompilePattern ReadPatternTypeAtom()
         {
@@ -455,8 +527,10 @@ public static partial class OresStructuredParser
                 patternConstants.ContainsKey(name) || patternTypeAliases.ContainsKey(name) || patternConstants.Count >= 128)
                 throw Error("PATTERN_NAME: duplicate, reserved or over-budget declaration");
             Expect("=");
-            var p = array ? ReadPatternArray(0) : ReadPatternDescriptor(0);
+            var elements = new List<CompilePattern>();
+            var p = array ? ReadPatternArray(0, elements) : ReadPatternDescriptor(0);
             Expect(";");
+            if (array) patternArrayElements.Add(name, elements.ToArray());
             patternConstants.Add(name, (array, p));
             patternNameUses.Add(at);
         }

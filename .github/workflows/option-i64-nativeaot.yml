@@ -29,7 +29,7 @@ jobs:
           test "$(git hash-object contracts/option-i64/v1/option-is-none42.atto)" = c9ba0fa0bcd14863e098e77ff090ac9c4e46a893
           test "$(git hash-object contracts/option-i64/v1/option-equality42.atto)" = 771643415dfe2a8e7948fb5b9822a14835d20922
           test "$(git hash-object contracts/option-i64/v1/reject-nested-option.atto)" = ed0f192cfd3b6db259b24ae44ecb28fff57461dc
-          test "$(git hash-object contracts/option-i64/v1/reject-unsafe-unwrap.atto)" = 2ffc57354271b6b8f679ee1776f5e1e3b04829d7
+          test "$(git hash-object contracts/option-i64/v1/option-unwrap42.atto)" = 2ffc57354271b6b8f679ee1776f5e1e3b04829d7
           test -z "$(git status --porcelain)"
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
@@ -42,14 +42,12 @@ jobs:
           dotnet run --project verification/Ores.Net.Tests/Ores.Net.Tests.csproj -c Release | tee option-tests.log
           grep -F 'NET_OPTION_I64_CFG_CIL_TESTS_EXECUTED' option-tests.log
           compiler=compiler/Ores.Net.Compiler/Ores.Net.Compiler.csproj
-          for source in contracts/option-i64/v1/option-{some42,none42,is-none42,equality42}.atto; do
+          for source in contracts/option-i64/v1/option-{some42,none42,is-none42,equality42,unwrap42}.atto; do
             dotnet run --no-build --project "$compiler" -c Release -- check-structured "$source"
-            if dotnet run --no-build --project "$compiler" -c Release -- check "$source"; then
-              echo 'Shipping scalar compiler accepted experimental Option<int>' >&2
-              exit 1
-            fi
+            # The production .atto entry point uses the same verified structured CFG.
+            dotnet run --no-build --project "$compiler" -c Release -- check "$source"
           done
-          for source in contracts/option-i64/v1/reject-{nested-option,unsafe-unwrap}.atto; do
+          for source in contracts/option-i64/v1/reject-nested-option.atto; do
             if dotnet run --no-build --project "$compiler" -c Release -- check-structured "$source"; then
               echo "Option negative source unexpectedly accepted: $source" >&2
               exit 1
@@ -64,21 +62,25 @@ jobs:
           bash scripts/publish-linux.sh contracts/option-i64/v1/option-some42.atto artifacts/option-i64-some --structured
           binary=artifacts/option-i64-some/linux-x64/oreslang-app
           bash verification/assert-linux-native-release.sh "$binary"
-          test "$("$binary")" = 42
+          guest_stdout=$("$binary")
+          test "$guest_stdout" = 42
           bash scripts/publish-linux.sh contracts/option-i64/v1/option-none42.atto artifacts/option-i64-none --structured
           binary=artifacts/option-i64-none/linux-x64/oreslang-app
           bash verification/assert-linux-native-release.sh "$binary"
-          test "$("$binary")" = 42
+          guest_stdout=$("$binary")
+          test "$guest_stdout" = 42
           bash scripts/publish-linux.sh contracts/option-i64/v1/option-is-none42.atto artifacts/option-i64-is-none --structured
           binary=artifacts/option-i64-is-none/linux-x64/oreslang-app
           bash verification/assert-linux-native-release.sh "$binary"
-          test "$("$binary")" = 42
+          guest_stdout=$("$binary")
+          test "$guest_stdout" = 42
           bash scripts/publish-linux.sh contracts/option-i64/v1/option-equality42.atto artifacts/option-i64-equality --structured
           binary=artifacts/option-i64-equality/linux-x64/oreslang-app
           bash verification/assert-linux-native-release.sh "$binary"
-          test "$("$binary")" = 42
+          guest_stdout=$("$binary")
+          test "$guest_stdout" = 42
           compiler=artifacts/compiler/linux-x64/oresnet
-          for source in contracts/option-i64/v1/reject-{nested-option,unsafe-unwrap}.atto; do
+          for source in contracts/option-i64/v1/reject-nested-option.atto; do
             rejected=artifacts/option-i64-negative/OresGenerated.dll
             mkdir -p "$(dirname "$rejected")"
             rm -f -- "$rejected"
@@ -114,7 +116,7 @@ jobs:
             'contracts/option-i64/v1/option-is-none42.atto' = 'c9ba0fa0bcd14863e098e77ff090ac9c4e46a893'
             'contracts/option-i64/v1/option-equality42.atto' = '771643415dfe2a8e7948fb5b9822a14835d20922'
             'contracts/option-i64/v1/reject-nested-option.atto' = 'ed0f192cfd3b6db259b24ae44ecb28fff57461dc'
-            'contracts/option-i64/v1/reject-unsafe-unwrap.atto' = '2ffc57354271b6b8f679ee1776f5e1e3b04829d7'
+            'contracts/option-i64/v1/option-unwrap42.atto' = '2ffc57354271b6b8f679ee1776f5e1e3b04829d7'
           }
           foreach ($fixture in $expected.Keys) {
             if ((& git hash-object $fixture).Trim() -cne $expected[$fixture]) {
@@ -136,7 +138,7 @@ jobs:
       - name: Run actual Windows NativeAOT compiler and guests
         shell: pwsh
         run: |
-          foreach ($variant in @('some42','none42','is-none42','equality42')) {
+          foreach ($variant in @('some42','none42','is-none42','equality42','unwrap42')) {
             $source = "contracts/option-i64/v1/option-$variant.atto"
             $destination = "artifacts/option-i64-$variant"
             ./scripts/publish-windows.ps1 -Source $source -Rid win-x64 -Output $destination -Structured
@@ -150,9 +152,11 @@ jobs:
             (Get-FileHash $binary -Algorithm SHA256).Hash
           }
           $compiler = 'artifacts/compiler/win-x64/oresnet.exe'
-          foreach ($negative in @('reject-nested-option','reject-unsafe-unwrap')) {
+          foreach ($negative in @('reject-nested-option')) {
             $source = "contracts/option-i64/v1/$negative.atto"
-            $denied = 'artifacts/generated/RejectedOption.dll'
+            $negativeDir = Join-Path 'artifacts/option-i64-negative' $negative
+            New-Item -ItemType Directory -Path $negativeDir -Force | Out-Null
+            $denied = Join-Path $negativeDir 'OresGenerated.dll'
             Remove-Item -LiteralPath $denied -Force -ErrorAction SilentlyContinue
             & $compiler compile-structured $source --out $denied
             if ($LASTEXITCODE -eq 0 -or (Test-Path -LiteralPath $denied)) {

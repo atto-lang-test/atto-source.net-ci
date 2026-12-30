@@ -9,7 +9,7 @@ public static partial class OresStructuredParser
 {
     // Use the existing lexer only as a conservative profile gate. The
     // declaration table and types below come from the checked parser.
-    internal static StructuredProgram ParseIndexDeclarationProfile(string source)
+    internal static StructuredProgram ParseIndexDeclarationProfile(string source, bool allowScalarComparisons = false)
     {
         ValidateSourceInput(source);
         var lexer = new Lexer(source, moduleMode: false);
@@ -19,7 +19,9 @@ public static partial class OresStructuredParser
                 or "class" or "actor" or "struct" or "type" or "denote" or "enum"
                 or "gen" or "generator" or "routine" or "task" or "sync" or "async"
                 or "susp" or "suspends" or "trap" or "trap!" or "throw" or "throw!"
-                or "raises" or "throws" or "panics" or "<" or ">" or "@" or "->")
+                or "raises" or "throws" or "panics" or "@" or "->" ||
+                (!allowScalarComparisons && token.Text is ("<" or ">")) ||
+                (allowScalarComparisons && token.Text is ("Option" or "Result" or "Some" or "None" or "Ok" or "Err")) )
                 throw new FormatException("Unsupported index declaration profile");
         }
         return Parse(source);
@@ -32,7 +34,7 @@ public static class IndexDeclarationsV1
         s.Length is >= 1 and <= 128 && Regex.IsMatch(s, @"\A[A-Za-z_][A-Za-z0-9_]*\z",
             RegexOptions.CultureInvariant);
     // Same lossless UTF-8 unit identity as Rust/Java/JS; no normalization.
-    private static bool Unit(string s)
+    internal static bool Unit(string s)
     {
         if (string.IsNullOrEmpty(s) ||
             s.Any(c => char.IsControl(c) || c == ':' || c == '\\') ||
@@ -81,19 +83,20 @@ public static class IndexDeclarationsV1
             j.WriteString("kind", "unit"); j.WriteString("schema", "atto-index-facts-v1");
             j.WriteString("unit", unit); j.WriteString("source_sha256", digest);
             j.WriteString("compiler", "atto-source.net");
-            j.WriteString("compiler_version", "net-checked-scalar-declarations-v1");
+            j.WriteString("compiler_version", "net-checked-scalar-body-v1");
             j.WriteNull("compiler_git_sha"); j.WriteString("outcome", "accepted");
             j.WriteNull("diagnostic"); j.WriteString("precision", "none");
             j.WriteNumber("lines", source.Count(c => c == '\n') +
                 (source.Length > 0 && !source.EndsWith('\n') ? 1 : 0));
         });
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        void Function(string name, IrValueType result, IReadOnlyList<StructuredParameter> parameters)
+        void Function(string name, IrValueType result, IReadOnlyList<StructuredParameter> parameters, IReadOnlyList<StructuredStmt> statements)
         {
             if (parameters.Count > 1024 || !Name(name) || !seen.Add(name) || parameters.Any(p => !Name(p.Name)) ||
                 parameters.Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() != parameters.Count)
                 throw new FormatException("Invalid declaration identity");
             string id = name + "/" + parameters.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var body = IndexScalarBodyV1.Project(name, result, parameters, statements, declarations);
             Record(j =>
             {
                 j.WriteString("kind", "function"); j.WriteString("id", id);
@@ -102,7 +105,7 @@ public static class IndexDeclarationsV1
                 j.WriteBoolean("suspends", false); j.WriteNumber("line", 0);
                 j.WriteNumber("col", 0); j.WriteNumber("end_line", 0);
                 j.WriteString("coverage", "partial"); j.WriteStartArray("gaps");
-                j.WriteStringValue("body-not-exported"); j.WriteStringValue("spans-not-exported");
+                j.WriteStringValue(body is { Count: > 0 } ? "body-profile-limited" : "body-not-exported"); j.WriteStringValue("spans-not-exported");
                 j.WriteEndArray(); j.WriteNull("rejected");
             });
             for (int i = 0; i < parameters.Count; i++)
@@ -116,14 +119,15 @@ public static class IndexDeclarationsV1
                     j.WriteNumber("param_index", i); j.WriteNumber("line", 0); j.WriteNumber("col", 0);
                 });
             }
+            if (body is not null) foreach (var row in body) Record(row);
         }
         foreach (var name in order)
         {
             var f = declarations[name];
             if (f.Name != name) throw new FormatException("Noncanonical declaration");
-            Function(f.Name, f.ResultType, f.Parameters);
+            Function(f.Name, f.ResultType, f.Parameters, f.Body);
         }
-        Function(program.Name, IrValueType.I64, Array.Empty<StructuredParameter>());
+        Function(program.Name, IrValueType.I64, Array.Empty<StructuredParameter>(), program.Body);
         return output.ToString();
     }
 }

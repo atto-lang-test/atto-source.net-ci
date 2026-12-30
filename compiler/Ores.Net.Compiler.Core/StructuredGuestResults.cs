@@ -7,10 +7,15 @@ public sealed record StructuredGuestError(int At, string Message)
     : StructuredExpr(At, IrValueType.GuestError);
 public sealed record StructuredGuestText(int At, string Text)
     : StructuredExpr(At, IrValueType.GuestText);
+public sealed record StructuredTextReplaceLiteral(int At, StructuredExpr Text, StructuredExpr Needle,
+    StructuredExpr Replacement) : StructuredExpr(At, IrValueType.GuestText);
 public sealed record StructuredResult(int At, StructuredExpr Value, bool Success, IrValueType ResultType)
     : StructuredExpr(At, ResultType);
 public sealed record StructuredTrap(int At, StructuredExpr Operand, IrValueType ResultType)
     : StructuredExpr(At, ResultType);
+// Internal success conversion of an evaluated direct Option, not explicit Ok.
+internal sealed record StructuredTrapOptionSuccess(int At, StructuredExpr Operand)
+    : StructuredExpr(At, IrValueType.ResultI64);
 public sealed record StructuredResultWiden(int At, StructuredExpr Operand)
     : StructuredExpr(At, IrValueType.ResultI64TextOrError);
 public sealed record StructuredResultInspect(int At, StructuredExpr Result, CfgOpcode Operation,
@@ -45,6 +50,10 @@ internal static class GuestResultTypes
         _ => throw new FormatException("Expected a closed Result type")
     };
 
+    // Explicit construction/type spelling retains an Option payload.
+    internal static IrValueType TrapWrap(IrValueType type) =>
+        type == IrValueType.OptionI64 ? IrValueType.ResultI64 : Wrap(type);
+
     internal static IrValueType Wrap(IrValueType type) => type switch
     {
         IrValueType.I64 => IrValueType.ResultI64,
@@ -76,7 +85,7 @@ public static partial class OresStructuredParser
             var operands = declaration.Parameters.Select(parameter => (StructuredExpr)
                 new StructuredRead(at, parameter.Name, parameter.Type)).ToArray();
             var call = new StructuredCall(at, rawName, Array.AsReadOnly(operands), raw.ResultType);
-            var result = new StructuredTrap(at, call, GuestResultTypes.Wrap(raw.ResultType));
+            var result = new StructuredTrap(at, call, GuestResultTypes.TrapWrap(raw.ResultType));
             return declaration with { ResultType = result.Type, ReturnValue = result,
                 Body = new[] { new StructuredReturn(at, result) } };
         }
@@ -124,7 +133,7 @@ public static partial class OresStructuredParser
             StructuredExpr operand;
             try { operand = Unary(depth + 1); }
             finally { trapOperandDepth--; }
-            return TypedNode(new StructuredTrap(at, operand, GuestResultTypes.Wrap(operand.Type)), operand);
+            return TypedNode(new StructuredTrap(at, operand, GuestResultTypes.TrapWrap(operand.Type)), operand);
         }
 
         // Admit only source operations proven not to raise an ordinary
@@ -303,6 +312,20 @@ public static partial class OresStructuredParser
 
         private StructuredExpr TaggedPostfix(StructuredExpr value, int depth)
         {
+            while (linking?.AllowsHostedText == true && value.Type == IrValueType.GuestText && Take("."))
+            {
+                int at = Current.Offset;
+                Expect("replace_literal");
+                Expect("(");
+                var needle = ExpectedExpr(depth + 1, IrValueType.GuestText);
+                Expect(",");
+                var replacement = ExpectedExpr(depth + 1, IrValueType.GuestText);
+                Expect(")");
+                Require(needle, IrValueType.GuestText, "String.replace_literal needle must be String");
+                Require(replacement, IrValueType.GuestText, "String.replace_literal replacement must be String");
+                value = TypedNode(new StructuredTextReplaceLiteral(at, value, needle, replacement),
+                    value, needle, replacement);
+            }
             if (value.Type.IsResult() && Take("."))
             {
                 int at = Current.Offset;
@@ -356,11 +379,13 @@ public static partial class OresStructuredParser
             return TypedNode(new StructuredPropagate(operand.Offset, operand, payload), operand);
         }
 
-        private string ErrorMessage()
+        private string ErrorMessage() => ReadTextLiteral(errorMessage: true);
+
+        private string ReadTextLiteral(bool errorMessage = false)
         {
             string token = Current.Text;
             if (!IsOrdinaryText(token))
-                throw Error("Error requires an ordinary literal message");
+                throw Error(errorMessage ? "Error requires an ordinary literal message" : "Expected ordinary String literal");
             int at = Current.Offset;
             index++;
             var message = new StringBuilder(token.Length - 2);
@@ -384,7 +409,8 @@ public static partial class OresStructuredParser
                 message.Append(ch switch { 'n' => '\n', 'r' => '\r', 't' => '\t', _ => ch });
             }
             if (message.Length > 16_384)
-                throw new FormatException($"Guest Error message exceeds the literal budget at offset {at}");
+                throw new FormatException(
+                    $"{(errorMessage ? "Guest Error message" : "String")} exceeds the literal budget at offset {at}");
             return message.ToString();
         }
 

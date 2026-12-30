@@ -21,6 +21,22 @@ expect_42() {
   echo "ATTO_DIRECT_CIL_$label"_PASS exit=42
 }
 dotnet build "$compiler" -c Release
+
+# The integer exit42 guest alone cannot check the generated float ABI.
+# The float host calls quotient and passthrough and checks overflow before
+# widening. Rebuild it so incremental outputs cannot mask a stale reference.
+float_host=tests/Atto.Cil.Float.Guest.Host/Atto.Cil.Float.Guest.Host.csproj
+dotnet run --no-build -c Release --project "$compiler" -- fixtures/cil/float-division.atto "$guest"
+test -s "$guest"
+dotnet build "$float_host" -c Release --no-incremental
+expect_42 FLOAT_CORECLR dotnet run --no-build -c Release --project "$float_host"
+float_dir="$(mktemp -d)"
+dotnet publish "$float_host" -c Release -r linux-x64 -p:PublishAot=true \
+  --self-contained true -o "$float_dir"
+expect_42 FLOAT_NATIVEAOT "$float_dir/Atto.Cil.Float.Guest.Host"
+rm -rf "$float_dir"
+rm -f "$guest"
+
 dotnet run --no-build -c Release --project "$compiler" -- fixtures/cil/exit42.atto "$guest"
 test -s "$guest"
 
@@ -61,6 +77,36 @@ for case in \
   test ! -e artifacts/Rejected.dll || { echo "NEGATIVE_ARTIFACT_LEAK case=$name"; exit 1; }
 done
 echo "ATTO_DIRECT_CIL_NEGATIVE_PASS checks=20"
+
+# Ownership-qualified channel sends are not implemented by this direct-CIL
+# scalar compiler. Exercise actual compiler rejection and absence of an
+# emitted assembly in both written directions; never label this guest parity.
+channel_work="$(mktemp -d)"
+channel_cases=0
+for op in 'copy!' 'copy!!' 'take!' 'share!' 'borrow!' 'borrow! mut'; do
+  for direction in forward reverse; do
+    if [[ "$direction" == forward ]]; then
+      statement="$op x >> sink"
+    else
+      statement="sink << $op x"
+    fi
+    printf 'pub fnc main(): int { val x = 42; val sink = 7; %s; return 42; }\n' "$statement" > "$channel_work/send.atto"
+    rejected="$channel_work/rejected.dll"
+    rm -f "$rejected"
+    result=0
+    dotnet run --no-build -c Release --project "$compiler" -- \
+      "$channel_work/send.atto" "$rejected" \
+      >"$channel_work/stdout" 2>"$channel_work/stderr" || result=$?
+    if [[ "$result" -ne 2 ]] || ! grep -Fq 'E_PARSE:' "$channel_work/stderr" || [[ -e "$rejected" ]]; then
+      cat "$channel_work/stderr"
+      echo "CHANNEL_SEND_REJECTION_FAILED direction=$direction op=$op exit=$result"
+      exit 1
+    fi
+    channel_cases=$((channel_cases + 1))
+  done
+done
+rm -rf "$channel_work"
+echo "ATTO_DIRECT_CIL_CHANNEL_SEND_UNSUPPORTED_PASS checks=$channel_cases GUEST=NOT_EXECUTED"
 dotnet build "$host" -c Release
 expect_42 CORECLR_GUEST dotnet run --no-build -c Release --project "$host"
 dotnet publish "$host" -c Release -r linux-x64 -p:PublishAot=true \

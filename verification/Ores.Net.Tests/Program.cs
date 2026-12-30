@@ -3,9 +3,103 @@ using Mono.Cecil.Cil;
 using Ores.Net.Compiler;
 using Ores.Net.Runtime;
 
+if (args.Length == 2 && args[0] == "--electrical-dimensions-cil")
+{
+    ElectricalDimensionsCilTests.Run(args[1]);
+    return;
+}
+
+if (args is ["--actor-pump-combination"])
+{
+    ActorPumpCombinationSelfTest.Run();
+    return;
+}
+
+if (args is ["--actor-turn-select-fence"])
+{
+    ActorTurnSelectFenceSelfTest.Run();
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--supervisor-terminal-host-only")
+{
+    VmIsolateHostTests.RunSupervisorTerminalChecks();
+    ActorAwaitSourceTests.Run();
+    return;
+}
+
+if (args is ["--par-filesession-denial"])
+{
+    ParFileSessionDenialTests.Run();
+    return;
+}
+
+if (args is ["--temporal-rank-guard-chain"])
+{
+    StructuredSourceTests.RunTemporalRankGuardChain();
+    Console.WriteLine("NET_TEMPORAL_RANK_GUARD_CHAIN_PASS");
+    return;
+}
+
+if (args is ["--temporal-rank-mut"])
+{
+    StructuredSourceTests.RunTemporalRankMut();
+    Console.WriteLine("NET_TEMPORAL_RANK_MUT_ADMISSION_PASS");
+    return;
+}
+
+if (args is ["--strict-i64"])
+{
+    StrictI64ProofTests.Run();
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--incremental-declaration-identity")
+{
+    IncrementalDeclarationIdentityTests.Run(args[1]);
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--frozen-cil-cache-guests")
+{
+    FrozenDependencyGraphSelfTest.EmitCilCacheGuests(args[1]);
+    Console.WriteLine("NET_FROZEN_CIL_CACHE_EQUIVALENCE_PASS");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--actor-owned-pair")
+{
+    ActorOwnedPairV1SelfTest.Run();
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--inverted-f64-layout")
+{
+    NativeInvertedF64LayoutPlanV1Tests.Run();
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--index-cfg-evidence")
+{
+    StaticFactsV0Tests.Run();
+    const string chain = "fnc increment(int input): int { return input + 1; }\nfnc twice(int input): int { return input + input; }\nfnc main(): int { return twice(increment(10)); }\n";
+    const string branch = "fnc main():int{if true{return 42;}else{return 7;}}";
+    Console.WriteLine("CFG_RECEIPT " + IndexCfgV1.Emit(chain, "src/scalar_chain.atto"));
+    Console.WriteLine("CFG_RECEIPT " + IndexCfgV1.Emit(branch, "src/branch.atto"));
+    Console.WriteLine("NET_CFG_EVIDENCE_FOCUSED_PASS");
+    return;
+}
+
 if (args.Length == 1 && args[0] == "--empty-local-products")
 {
     StructuredCfgLoweringTests.RunEmptyLocalProducts();
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--fixed-match-locals")
+{
+    StructuredCfgLoweringTests.RunFixedMatchLocals();
+    StructuredCfgLoweringTests.RunPatternMembership();
     return;
 }
 
@@ -107,6 +201,7 @@ if (args.Length == 1 && args[0] == "--unsigned-ir")
     return;
 }
 
+SuiteLedger.Run("ReturnFirstBeginParityTests.Run", () => ReturnFirstBeginParityTests.Run());
 SuiteLedger.Run("UnsignedIrCilTests.Run", () => UnsignedIrCilTests.Run());
 SuiteLedger.Run("ScalarIdentityCastBootstrapTests.Run", () => ScalarIdentityCastBootstrapTests.Run());
 SuiteLedger.Run("PinnedScalarCilArtifactSelfTest.Run", () => PinnedScalarCilArtifactSelfTest.Run());
@@ -812,14 +907,21 @@ SuiteLedger.Run("ActorStateSchemaAdmissionTests.Run", () => ActorStateSchemaAdmi
 SuiteLedger.Run("ActorStateLayoutIntegrationTests.Run", () => ActorStateLayoutIntegrationTests.Run());
 SuiteLedger.Run("ActorGeneratedCounterTests.Run", () => ActorGeneratedCounterTests.Run());
 SuiteLedger.Run("VmActorStateCellsTests.Run", () => VmActorStateCellsTests.Run()); // compiled but never executed before 2026-11-20
+SuiteLedger.Run("VmMailRecordBudgetTests.Run", () => VmMailRecordBudgetTests.Run());
 SuiteLedger.Run("VmActorHeapModelTests.Run", () => VmActorHeapModelTests.Run()); // atto-spec ch. 27 actor heap model for OresVmHost actors
+SuiteLedger.Run("AttoActorStateHeapTests.Run", () => AttoActorStateHeapTests.Run()); // atto-spec ch. 27 actor state on the 32-bit slab heap
+SuiteLedger.Run("AttoActorStateUpgradeV1Tests.Run", () => AttoActorStateUpgradeV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor state adopt/migrate (CBC21 HU-M)
+SuiteLedger.Run("ActorCodeRouteV1Tests.Run", () => ActorCodeRouteV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor code route: in-place generated-code switch
+SuiteLedger.Run("AttoActorCohortV1Tests.Run", () => AttoActorCohortV1Tests.Run()); // same-process canary, rollback, fault and restart over ActorCodeRouteV1
 SuiteLedger.Run("ShiftOperatorTests.Run", () => ShiftOperatorTests.Run()); // atto-spec bitwise-and-stream-operators-v1 shifts on the real CLR
 SuiteLedger.Run("DeclaredActorCounterV2Tests.Run", () => DeclaredActorCounterV2Tests.Run());
 SuiteLedger.Run("CounterMainV2Tests.Run", () => CounterMainV2Tests.Run());
+SuiteLedger.Run("ActorSpawnQuotaGateSelfTest.Run", () => ActorSpawnQuotaGateSelfTest.Run());
 SuiteLedger.Run("SourceByteBudgetTests.Run", () => SourceByteBudgetTests.Run());
 SuiteLedger.Run("ExecutionGraphV1Tests.Run", () => ExecutionGraphV1Tests.Run());
 SuiteLedger.Run("OwnedF32RegionV1Tests.Run", () => OwnedF32RegionV1Tests.Run());
 SuiteLedger.Run("OwnedF32GraphV1Tests.Run", () => OwnedF32GraphV1Tests.Run());
+SuiteLedger.Run("ActorAwaitSourceTests.Run", () => ActorAwaitSourceTests.Run());
 
 // The scalar bootstrap must reserve each execution-domain/nb form and
 // reject it before emitting a misleading CIL host fallback.
@@ -850,6 +952,7 @@ SuiteLedger.Run("AdtGuardParityAdmissionTests.Run", () => AdtGuardParityAdmissio
 SuiteLedger.Run("NumericSeparatorParityTests.Run", () => NumericSeparatorParityTests.Run());
 SuiteLedger.Run("ExplicitExportSyntaxTests.Run", () => ExplicitExportSyntaxTests.Run());
 SuiteLedger.Run("CrossBackendCheckedI64ParityTests.Run", () => CrossBackendCheckedI64ParityTests.Run());
+SuiteLedger.Run("StrictI64ProofTests.Run", () => StrictI64ProofTests.Run());
 SuiteLedger.Run("Signed64CandidateParityTests.Run", () => Signed64CandidateParityTests.Run()); // ten source-identical i64 candidates 40-49: typed IR + emitted CIL, not NativeAOT
 SuiteLedger.Run("StrictSigned64ArithmeticSelfTest.Run", () => StrictSigned64ArithmeticSelfTest.Run()); // host reference semantics vs shared Java contract vectors
 SuiteLedger.Run("StrictSigned64GuestRemTests.Run", () => StrictSigned64GuestRemTests.Run()); // Integer.rem/mod/pow verified IR + runtime MemberRef CIL, not NativeAOT
@@ -1088,7 +1191,7 @@ foreach (var operation in new[] { "copy", "share", "take", "borrow", "mut borrow
 try
 {
     _ = OresParser.Parse("fnc main():int{return rt borrow mut value;}");
-    throw new Exception("Legacy rt borrow mut spelling was admitted");
+    throw new Exception("Legacy rt borrow mut spelling bypassed unsupported ownership gate");
 }
 catch (FormatException ex) when
     (ex.Message.Contains("'rt mut borrow' requires typed actor-arena lowering",
@@ -1691,7 +1794,11 @@ SuiteLedger.Run("NominalEnumV1GuestTests.Run", () => NominalEnumV1GuestTests.Run
 SuiteLedger.Run("NominalEnumFunctionV2GuestTests.Run", () => NominalEnumFunctionV2GuestTests.Run()); // source-nominal arg/result -> actual private MethodDef call
 SuiteLedger.Run("ExplicitReturnFlowTests.Run", () => ExplicitReturnFlowTests.Run()); // nonvoid explicit + void fallthrough CIL proof
 SuiteLedger.Run("StaticFactsV0Tests.Run", () => StaticFactsV0Tests.Run());
+SuiteLedger.Run("ToolHooksCapabilitiesV1Tests.Run", () => ToolHooksCapabilitiesV1Tests.Run());
 SuiteLedger.Run("ValueBoundaryTests.Run", () => ValueBoundaryTests.Run());
+SuiteLedger.Run("CpuGpuExecutionGraphTests.Run", () => CpuGpuExecutionGraphTests.Run());
+SuiteLedger.Run("AttoStdlibShardRouteGuestTests.Run", () => AttoStdlibShardRouteGuestTests.Run()); // shared stdlib/core/shard_route.atto compiled to CIL
+SuiteLedger.Run("AttoHotDeployContractV1Tests.Run", () => AttoHotDeployContractV1Tests.Run()); // shared contracts/v1/hot-deploy vectors
 SuiteLedger.Finish();
 Console.WriteLine("Oreslang .NET bootstrap, CFG verifier, CIL stress and structured source tests passed");
 

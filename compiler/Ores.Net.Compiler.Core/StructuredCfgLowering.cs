@@ -23,6 +23,10 @@ public static partial class OresStructuredCfgLowering
     public static VerifiedCfgModule LowerModule(string source)
         => LowerModule(OresStructuredParser.Parse(source));
 
+    // Separate opt-in profile: no default lowering or cache change.
+    public static (VerifiedCfgModule Module, int Count) LowerProjectedWrapperModule(string source)
+        => ScalarProjectedWrapperElision.Rewrite(LowerModule(source));
+
     public static VerifiedCfgModule? TryLowerGuardedModule(string source)
         => OresStructuredParser.HasGuardToken(source)
             ? LowerModule(OresStructuredParser.ParseProduction(source))
@@ -49,8 +53,10 @@ public static partial class OresStructuredCfgLowering
         {
             string name;
             do { name = "_atto_trap_" + nextTrap++; } while (declarations.ContainsKey(name));
-            var resultType = GuestResultTypes.Wrap(operand.Type);
-            var result = operand.Type == IrValueType.ResultI64Text
+            var resultType = GuestResultTypes.TrapWrap(operand.Type);
+            StructuredExpr result = operand.Type == IrValueType.OptionI64
+                ? new StructuredTrapOptionSuccess(operand.Offset, operand)
+                : operand.Type == IrValueType.ResultI64Text
                 ? new StructuredResultWiden(operand.Offset, operand)
                 : operand.Type.IsResult() ? operand
                 : new StructuredResult(operand.Offset, operand, Success: true, resultType);
@@ -81,7 +87,7 @@ public static partial class OresStructuredCfgLowering
             AddHelper(helper);
         }
         var main = new Builder(emitCalls: true, OutlineTrap).Lower(program, helperSignatures);
-        return new VerifiedCfgModule(main, methods.AsReadOnly());
+        return new VerifiedCfgModule(main, methods.AsReadOnly(), program.Protocols, program.ProtocolActors);
     }
 
     // A closed Option<int> is represented by two separately verified SSA IDs.
@@ -156,7 +162,12 @@ public static partial class OresStructuredCfgLowering
             callSignatures = signatures;
             var entry = NewBlock();
             var environment = new Dictionary<string, Binding>(StringComparer.Ordinal);
-            if (EmitStatements(program.Body, entry, environment) is not null)
+            // A long sequence of literal-only terminal guards needs just
+            // one shared typed return block. Keep the existing hard caps.
+            bool shareLiteralReturns = program.Body.Count(IsLiteralReturnGuard)
+                >= OresCfgVerifier.MaxBlocks / 2;
+            if (EmitStatements(program.Body, entry, environment,
+                    shareLiteralReturns: shareLiteralReturns) is not null)
                 throw new FormatException("Structured CFG has an unterminated return path");
             return OresCfgVerifier.Verify(new CfgFunction(program.Name,
                 IrValueType.I64, entry.Name, blocks.Select(b => b.Freeze()).ToArray()),
@@ -304,6 +315,27 @@ public static partial class OresStructuredCfgLowering
                     return (Emit(block, CfgOpcode.ReadOptionI64Tag, IrValueType.Bool, left: value),
                         Emit(block, CfgOpcode.ReadOptionI64Payload, IrValueType.I64, left: value));
                 }
+                case StructuredConditional choice when choice.Type == IrValueType.OptionI64:
+                {
+                    // Pure conditional Option branches join the split SSA tag
+                    // and payload, not a scalar or a heap carrier. Only the
+                    // selected arm executes (including its effects).
+                    int condition = Expression(choice.Test, ref block, variables);
+                    var yes = NewBlock();
+                    var no = NewBlock();
+                    var join = NewBlock();
+                    int tag = NextValue();
+                    int payload = NextValue();
+                    join.Parameters.Add(new CfgParameter(tag, IrValueType.Bool));
+                    join.Parameters.Add(new CfgParameter(payload, IrValueType.I64));
+                    block.Terminator = new CfgBranch(condition, yes.Name, [], no.Name, []);
+                    var a = OptionParts(choice.WhenTrue, ref yes, variables);
+                    yes.Terminator = new CfgJump(join.Name, [a.Tag, a.Payload]);
+                    var b = OptionParts(choice.WhenFalse, ref no, variables);
+                    no.Terminator = new CfgJump(join.Name, [b.Tag, b.Payload]);
+                    block = join;
+                    return (tag, payload);
+                }
                 case StructuredSyncTaskValue task when task.Type == IrValueType.OptionI64:
                 {
                     int value = InlineTaskValue(task, ref block, variables);
@@ -378,6 +410,14 @@ public static partial class OresStructuredCfgLowering
                     return Emit(block, CfgOpcode.GuestErrorLiteral, error.Type, text: error.Message);
                 case StructuredGuestText literal:
                     return Emit(block, CfgOpcode.GuestTextLiteral, literal.Type, text: literal.Text);
+                case StructuredTextReplaceLiteral replace:
+                {
+                    int text = Expression(replace.Text, ref block, variables);
+                    int needle = Expression(replace.Needle, ref block, variables);
+                    int replacement = Expression(replace.Replacement, ref block, variables);
+                    return Emit(block, CfgOpcode.GuestTextReplaceLiteral, replace.Type,
+                        arguments: new[] { text, needle, replacement });
+                }
                 case StructuredResultWiden widen:
                 {
                     int operand = Expression(widen.Operand, ref block, variables);
@@ -391,10 +431,28 @@ public static partial class OresStructuredCfgLowering
                 }
                 case StructuredResult result:
                     return ConstructResult(result, ref block, variables);
+                case StructuredTrapOptionSuccess normalized:
+                {
+                    var (tag, payload) = OptionParts(normalized.Operand, ref block, variables);
+                    return Emit(block, CfgOpcode.TrapNormalizeOption, IrValueType.ResultI64,
+                        left: tag, right: payload);
+                }
                 case StructuredTrap trap:
                     return Trap(trap, ref block, variables);
                 case StructuredResultInspect selected:
                 {
+                    // Only an already-defined Option SSA read. All initializer
+                    // effects have completed outside the trap; neither payload
+                    // nor absence identity can escape a direct Boolean query.
+                    if (selected.Type == IrValueType.Bool && selected.Fallback is null &&
+                        selected.Operation is CfgOpcode.ResultIsOk or CfgOpcode.ResultIsErr &&
+                        selected.Result is StructuredTrap { Type: IrValueType.ResultI64,
+                            Operand: StructuredRead { Type: IrValueType.OptionI64 } read })
+                    {
+                        int tag = OptionParts(read, ref block, variables).Tag;
+                        return selected.Operation == CfgOpcode.ResultIsOk ? tag
+                            : Emit(block, CfgOpcode.BoolNot, IrValueType.Bool, left: tag);
+                    }
                     int result = Expression(selected.Result, ref block, variables);
                     int? fallback = selected.Fallback is null ? null : Expression(selected.Fallback, ref block, variables);
                     return Emit(block, selected.Operation, selected.Type, left: result, right: fallback);
@@ -458,6 +516,19 @@ public static partial class OresStructuredCfgLowering
                         return Emit(block, CfgOpcode.Call, call.Type,
                             target: call.Name, arguments: slots);
                     return Expression(InlineReturn(function), ref block, parameters);
+                }
+                case StructuredCheckedI32 check:
+                {
+                    int operand = Expression(check.Value, ref block, variables);
+                    return Emit(block, CfgOpcode.CheckedI32, IrValueType.I64, left: operand);
+                }
+                case StructuredCheckRefinement cast:
+                {
+                    int operand = Expression(cast.Value, ref block, variables);
+                    int minimum = Emit(block, CfgOpcode.ConstantI64, IrValueType.I64, value: cast.Minimum);
+                    int maximum = Emit(block, CfgOpcode.ConstantI64, IrValueType.I64, value: cast.Maximum);
+                    return Emit(block, CfgOpcode.CheckRefinement, IrValueType.I64, left: operand,
+                        arguments: [minimum, maximum]);
                 }
                 case StructuredNegate negate:
                 {
@@ -539,14 +610,17 @@ public static partial class OresStructuredCfgLowering
                         StructuredOperator.Subtract => CfgOpcode.CheckedSubtract,
                         StructuredOperator.Multiply => CfgOpcode.CheckedMultiply,
                         StructuredOperator.Divide => CfgOpcode.CheckedDivide,
+                        StructuredOperator.DivideQuantity => CfgOpcode.CheckedDivide,
                         StructuredOperator.Remainder => CfgOpcode.CheckedRemainder,
                         StructuredOperator.Modulo => CfgOpcode.CheckedModulo,
                         StructuredOperator.EqualGuestError => CfgOpcode.GuestErrorEqual,
                         StructuredOperator.NotEqualGuestError => CfgOpcode.GuestErrorNotEqual,
                         StructuredOperator.EqualGuestText => CfgOpcode.GuestTextEqual,
                         StructuredOperator.NotEqualGuestText => CfgOpcode.GuestTextNotEqual,
+                        StructuredOperator.ConcatGuestText => CfgOpcode.GuestTextConcat,
                         StructuredOperator.BitXor => CfgOpcode.BitXorI64,
                         StructuredOperator.BitAnd => CfgOpcode.BitAndI64,
+                        StructuredOperator.BitOr => CfgOpcode.BitOrI64,
                         StructuredOperator.ShiftLeft => CfgOpcode.ShiftLeftI64,
                         StructuredOperator.ShiftRightLogical => CfgOpcode.ShiftRightLogicalI64,
                         StructuredOperator.ShiftRightArithmetic => CfgOpcode.ShiftRightArithmeticI64,
@@ -650,8 +724,10 @@ public static partial class OresStructuredCfgLowering
 
         private Block? EmitStatements(IReadOnlyList<StructuredStmt> statements,
             Block start, Dictionary<string, Binding> variables,
-            Action<Block, Dictionary<string, Binding>, int?>? localExit = null)
+            Action<Block, Dictionary<string, Binding>, int?>? localExit = null,
+            bool shareLiteralReturns = false)
         {
+            Block? sharedLiteralReturn = null;
             Block? current = start;
             foreach (var stmt in statements)
             {
@@ -754,6 +830,11 @@ public static partial class OresStructuredCfgLowering
                     case StructuredOverflowCatchReturn caught:
                         current = OverflowCatch(caught, current, variables);
                         break;
+                    case StructuredIf conditional when shareLiteralReturns &&
+                        localExit is null && IsLiteralReturnGuard(conditional):
+                        current = LiteralReturnGuard(conditional, current, variables,
+                            ref sharedLiteralReturn);
+                        break;
                     case StructuredIf conditional:
                         current = If(conditional, current, variables, localExit);
                         break;
@@ -812,16 +893,13 @@ public static partial class OresStructuredCfgLowering
         private Block? OverflowCatch(StructuredOverflowCatchReturn statement,
             Block origin, Dictionary<string, Binding> variables)
         {
-            if (statement.TypeTest is not null &&
-                statement.TypeTest is not ("ArithmeticOverflowError" or "Error"))
+            if (statement.TypeTest is not null && statement.TypeTest != "ArithmeticOverflowError")
                 throw new FormatException("Unsupported structured guest Error type");
+            if (statement.TypeTest is not null && statement.FallbackValue is not null)
+                throw new FormatException("Typed overflow mismatch requires explicit rethrow");
 
-            // V1 is intentionally terminal and result-only. The CLR
-            // OverflowException is an internal transport detail: only
-            // checked arithmetic overflow may enter this handler, therefore
-            // both ArithmeticOverflowError and its Error root select the
-            // source match arm. The source mismatch literal is retained in
-            // the AST for future multi-error regions but is unreachable here.
+            // V1 is terminal and overflow-only; other CLR errors propagate.
+            // General Error-root matching requires multi-error lowering.
             var protectedBlock = NewBlock();
             var handlerBlock = NewBlock();
             var joinBlock = NewBlock();
@@ -846,6 +924,38 @@ public static partial class OresStructuredCfgLowering
 
             joinBlock.Terminator = new CfgReturn(joinValue);
             return null;
+        }
+
+        // Only a direct main-body if without else, with exactly one
+        // literal i64 return, may share this exit. No calls, cleanup, local
+        // exits, or mutable environment changes are moved across branches.
+        private static bool IsLiteralReturnGuard(StructuredStmt statement) =>
+            statement is StructuredIf conditional && conditional.Else is null &&
+            conditional.Then.Count == 1 &&
+            conditional.Then[0] is StructuredReturn { Value: StructuredInt };
+
+        private Block LiteralReturnGuard(StructuredIf statement, Block origin,
+            Dictionary<string, Binding> variables, ref Block? sharedReturn)
+        {
+            Block conditionBlock = origin;
+            int condition = Expression(statement.Condition, ref conditionBlock, variables);
+            var literal = (StructuredInt)((StructuredReturn)statement.Then[0]).Value;
+            if (sharedReturn is null)
+            {
+                sharedReturn = NewBlock();
+                int parameter = NextValue();
+                sharedReturn.Parameters.Add(new CfgParameter(parameter, IrValueType.I64));
+                sharedReturn.Terminator = new CfgReturn(parameter);
+            }
+            // Materialize a side-effect-free literal only after evaluating
+            // the original condition. Its SSA value is sent on the true
+            // edge; the false edge retains the dominating environment.
+            int value = Emit(conditionBlock, CfgOpcode.ConstantI64, IrValueType.I64,
+                value: literal.Value);
+            Block next = NewBlock();
+            conditionBlock.Terminator = new CfgBranch(condition, sharedReturn.Name,
+                new[] { value }, next.Name, Array.Empty<int>());
+            return next;
         }
 
         private Block? If(StructuredIf statement, Block origin,
