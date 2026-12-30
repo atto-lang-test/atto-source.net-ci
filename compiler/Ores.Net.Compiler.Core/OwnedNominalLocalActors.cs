@@ -316,7 +316,7 @@ public static partial class OresStructuredParser
 
         private bool ReadLocalMailMatch(int indentation)
         {
-            Expect("<"); Expect("void"); Expect(">");
+            if (Take("<")) { Expect("void"); Expect(">"); }
             Binding mail = Lookup(Name()); Expect("."); Expect("value"); Expect("over");
             LocalActor actor = localActors[method!.ActorKey!];
             if (mail.Type.Name != "ActorMail" || mail.Type.Argument?.Name != "Union")
@@ -326,10 +326,14 @@ public static partial class OresStructuredParser
             var variants = new HashSet<NominalType>();
             bool allReturn = true;
             NominalType? prior = narrowedReply;
-            while (Take("is"))
+            while (Current.Text is "is" or "on")
             {
                 Restore(before);
-                NominalType request = ReadType(); Expect("as"); string binder = Name(); Expect("->"); Expect("{");
+                bool explicitPattern = Take("on");
+                Expect("is");
+                NominalType request = ReadType(); Expect("as");
+                if (explicitPattern) Expect("val");
+                string binder = Name(); Expect("->"); Expect("{");
                 if (!actor.Contracts.TryGetValue(request, out NominalType? reply) || !variants.Add(request))
                     throw Error("ACTOR", "invalid or duplicate nominal request arm");
                 string condition = $"{mail.Code}.Is<{TypeCode(request)}>()";
@@ -350,7 +354,7 @@ public static partial class OresStructuredParser
                 }
             }
             narrowedReply = prior;
-            Expect("end"); Expect(";");
+            Expect("end"); Take(";");
             if (variants.Count != actor.Contracts.Count) throw Error("ACTOR", "mailbox match must cover every nominal request");
             Line(indentation, "else throw new InvalidOperationException(\"Unknown nominal actor request\");");
             Restore(merged ?? before);

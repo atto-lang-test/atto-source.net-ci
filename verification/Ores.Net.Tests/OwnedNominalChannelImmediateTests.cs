@@ -83,6 +83,45 @@ internal static class OwnedNominalChannelImmediateTests
                 return 0;
             }
             """, "NET_NOMINAL_INIT");
+        const string mail = """
+            define class Ping implements UnaryRequest<int> as
+              pub val int n;
+            end
+            define class Probe implements UnaryRequest<bool> as
+              pub val bool enabled;
+            end
+            define serial actor Reader receives Ping | Probe sends int | bool as
+              state { let int count = 0; }
+              init() using state.write {}
+              receive(ActorMail<Ping | Probe> mail): void using state.read {
+                do match mail.value over
+                  on is Ping as val request -> { mail.respond_with(request.n).unwrap(); }
+                  on is Probe as val request -> { mail.respond_with(request.enabled).unwrap(); }
+                end
+              }
+            end
+            pub susp fnc main() -> int {
+              val reader = await spawn Reader();
+              val first = await reader.request(new Ping(42));
+              val second = await reader.request(new Probe(true));
+              stop! reader;
+              await reader.get_done();
+              if !second.unwrap() do return 1; fi
+              return first.unwrap();
+            }
+            """;
+        string dispatch = OresStructuredParser.EmitOwnedNominalCSharp(mail);
+        if (!dispatch.Contains(".Is<", StringComparison.Ordinal) ||
+            !dispatch.Contains(".Value<", StringComparison.Ordinal))
+            throw new Exception("missing typed actor dispatch");
+        OresStructuredParser.EmitOwnedNominalCSharp(mail.Replace("on is ", "is ").Replace("as val ", "as "));
+        Reject(mail.Replace("as val request", "as request"), "expected 'val'");
+        Reject(mail.Replace("as val request", "as let request"), "expected 'val'");
+        Reject(mail.Replace("on is Probe", "on is Ping"), "duplicate nominal request arm");
+        Reject(mail.Replace("respond_with(request.n)", "respond_with(false)"), "NET_NOMINAL_TYPE");
+        Reject(mail.Replace("mail.respond_with(request.n)",
+            "val stolen = take! request; mail.respond_with(stolen.n)"), "NET_NOMINAL_OWNERSHIP");
+        Console.WriteLine("ATTO_NET_TYPED_MAIL_SOURCE_CHECK_PASS positives=2 negatives=5");
         Console.WriteLine("ATTO_NET_TYPED_CHANNEL_SOURCE_CHECK_PASS positives=1 negatives=4");
     }
 }

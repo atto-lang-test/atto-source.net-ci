@@ -1618,8 +1618,10 @@ public static partial class OresStructuredParser
                     }
                     Expect("match");
                     borrowObserver?.Unavailable("match ownership requires its typed arm graph");
-                    bool nominalMail = InLocalActor && Current.Text == "<" && index + 5 < tokens.Count &&
-                        tokens[index + 4].Text == "." && tokens[index + 5].Text == "value";
+                    int subject = index + (Current.Text == "<" ? 3 : 0);
+                    bool nominalMail = InLocalActor && subject + 3 < tokens.Count &&
+                        tokens[subject + 1].Text == "." && tokens[subject + 2].Text == "value" &&
+                        tokens[subject + 3].Text == "over";
                     returns = nominalMail ? ReadLocalMailMatch(indentation) : ReadChannelWriteMatch(indentation);
                 }
                 else if (Current.Text == "val" && index + 1 < tokens.Count && tokens[index + 1].Text == "(")
