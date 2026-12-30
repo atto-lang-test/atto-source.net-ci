@@ -15,6 +15,14 @@ internal static class OwnedNominalLocalAuthorityTests
         fnc holder(): Holder { return new Holder(new Boxed()); }
         fnc read(Boxed item): int { return item.value; }
         fnc process(borrow! Boxed item): int { return read(item); }
+        define class Marker as pub final int id = 7; end
+        define class Snapshot as
+          pub val Shared<Marker> witness;
+          pub val Boxed item;
+          pub inspect(): int { return self.item.value; }
+        end
+        fnc snapshot(): Snapshot { return new Snapshot(share! new Marker(), new Boxed()); }
+        fnc inspect_snapshot(Snapshot owner): int { return owner.item.value; }
         """;
 
     private static void Emit(string body) => OresStructuredParser.EmitOwnedNominalCSharp(
@@ -65,9 +73,12 @@ internal static class OwnedNominalLocalAuthorityTests
         Emit("return read(make());");
         Emit("return read(new Boxed());");
         Emit("return make().inspect();");
+        Emit("return snapshot().inspect();");
+        Emit("return inspect_snapshot(snapshot());");
         Emit("val x = new Boxed(); return process(borrow! x);");
         RejectAmbiguousTemporary("return read(holder().item);");
         RejectAmbiguousTemporary("return holder().item.inspect();");
+        RejectAmbiguousTemporary("return read(snapshot().item);");
         RejectAmbiguousTemporary("return read(borrow! holder().item);");
         Reject("val x = new Boxed(); return read(take! x);", "BORROW");
         NamedArgumentLoans();

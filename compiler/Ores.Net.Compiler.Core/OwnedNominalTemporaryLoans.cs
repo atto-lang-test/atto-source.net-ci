@@ -25,6 +25,13 @@ public static partial class OresStructuredParser
                 // opaque external destructor may escape temporary cleanup.
                 // SourceBytes owns a bounded managed byte array; provider
                 // operations synchronously check/copy its contents.
+                // SharedIdentity is a managed, immutable wrapper. Its frozen
+                // target cannot contain an owning external resource or mutable
+                // field. A fresh enclosing owner can retain this handle while
+                // borrowed without exposing the owner's storage through it.
+                if (type.Shared)
+                    return classes.TryGetValue(type.Argument!.Name, out Class? frozen) &&
+                        !frozen.Interface && !frozen.ActorState && Frozen(frozen);
                 if (type.Array || type.Option)
                     return HasManagedTemporaryStorage(type.Argument!, path);
                 if (type.Result)
