@@ -19,7 +19,7 @@ public static partial class OresStructuredParser
         private static readonly NominalType ResponseFuture = new("Future", new NominalType("void"));
 
         private sealed class HttpActor(string key, Method receive, bool isolated, bool unary, bool serial,
-            Class? state, Method? onStart, bool generalAsync)
+            Class? state, Method? onStart, bool generalAsync, IReadOnlyDictionary<string, Method> helpers)
         {
             internal string Key { get; } = key;
             internal Method Receive { get; } = receive;
@@ -28,6 +28,7 @@ public static partial class OresStructuredParser
             internal bool Serial { get; } = serial;
             internal Class? State { get; } = state;
             internal Method? OnStart { get; } = onStart;
+            internal IReadOnlyDictionary<string, Method> Helpers { get; } = helpers;
             internal bool GeneralAsync { get; } = generalAsync;
             internal bool EndAfterResponse { get; set; }
         }
@@ -91,7 +92,18 @@ public static partial class OresStructuredParser
                     throw Error("ACTOR", "on_start must return void and accept no parameters");
                 onStart = onStart with { Name = "actor_" + name + "_on_start" };
             }
+            var helpers = new Dictionary<string, Method>(StringComparer.Ordinal);
             bool suspend = Take("susp") || Take("suspends") || Take("async");
+            while (Current.Text != "receive")
+            {
+                if (unary) throw Error("ACTOR", "unary member continuations require a typed unary frame");
+                Method helper = ReadMethod(null, isPublic: false, suspend: suspend, actorKey: key);
+                string helperName = helper.Name;
+                helper = helper with { Name = "actor_" + name + "_helper_" + helperName, ActorHelper = true };
+                if (!helpers.TryAdd(helperName, helper))
+                    throw Error("DUPLICATE", "actor helper " + helperName);
+                suspend = Take("susp") || Take("suspends") || Take("async");
+            }
             if (unary && !suspend) throw Error("ACTOR", "unary HTTP receive requires suspension typing");
             Method receive = ReadMethod(null, isPublic: false, suspend: suspend, actorKey: key);
             if (receive.Name != "receive" || receive.Parameters.Count != 1 ||
@@ -103,11 +115,11 @@ public static partial class OresStructuredParser
             // Multi-operation streaming and explicit abort are lowered to
             // the general compiled async frame. The smaller terminal-response
             // receive remains a separately verified simple continuation.
-            bool generalAsync = !unary && (!suspend ||
+            bool generalAsync = !unary && (!suspend || helpers.Count != 0 ||
                 Enumerable.Range(receive.BodyStart + 1, receive.BodyEnd - receive.BodyStart - 2)
                     .Any(at => tokens[at - 1].Text == "." && tokens[at + 1].Text == "(" &&
                         tokens[at].Text is "start" or "write" or "write_bytes" or "finish" or "read_chunk" or "abort"));
-            if (!httpActors.TryAdd(key, new HttpActor(key, receive, isolated, unary, serial, state, onStart, generalAsync)))
+            if (!httpActors.TryAdd(key, new HttpActor(key, receive, isolated, unary, serial, state, onStart, generalAsync, helpers)))
                 throw Error("DUPLICATE", "HTTP actor " + key);
             usesHttp = true;
         }
@@ -263,8 +275,22 @@ public static partial class OresStructuredParser
         {
             if (receiver.Type == ActorSelf)
             {
-                if (member != "handle_state") throw Error("ACTOR", "unknown source actor receiver operation");
-                return StateGuard();
+                if (member == "handle_state") return StateGuard();
+                HttpActor actor = httpActors[method!.ActorKey!];
+                if (!actor.Helpers.TryGetValue(member, out Method? helper) || inStateGuard)
+                    throw Error("ACTOR", "unknown source actor receiver operation");
+                if (helper.Suspend && (!method.Suspend || localLoans.Count != 0 || callLoans.Count != 0))
+                    throw Error("EFFECT", "suspended actor member requires an admitted caller without live loans");
+                string helperArguments = Arguments(helper.Parameters);
+                string stateArgument = actor.State is not null ? "actorState, " : "";
+                string mail = CurrentActorMail().Code;
+                string call = $"{CallableCode(helper)}({stateArgument}{helperArguments}" +
+                    (helperArguments.Length == 0 ? "" : ", ") + mail + ")";
+                // The helper belongs to this logical receive. A direct
+                // suspending member call resumes in the same invocation.
+                string code = helper.Suspend ? $"await {mail}.Await({call})" : call;
+                return new Value(helper.Result, helper.Result.Owned ? Access.Owned : Access.Value,
+                    helper.Result.Void || !helper.Suspend ? code : $"({code})", Writable: helper.Result.Owned && !helper.Result.Shared);
             }
             if (inStateGuard) throw Error("STATE", "state guard cannot access transport capability");
             EnsureReadable(receiver);
@@ -474,7 +500,7 @@ public static partial class OresStructuredParser
         }
 
         private Binding CurrentActorMail() =>
-            Lookup(method!.ActorHook ? "_actor_mail" : method.Parameters[0].Name);
+            Lookup(method!.ActorHook || method.ActorHelper ? "_actor_mail" : method.Parameters[0].Name);
 
         private void RecordGuardResult(NominalType result)
         {

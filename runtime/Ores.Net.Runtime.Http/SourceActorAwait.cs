@@ -35,3 +35,18 @@ public readonly struct SourceActorAwait<T>(SourceHttpMail mail, Task<T> task)
         public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
     }
 }
+
+/// <summary>Runnable cooperative handoff. Registers one authenticated
+/// continuation and yields the physical turn even though no I/O is pending.</summary>
+public readonly struct SourceActorCooperate(SourceHttpMail mail)
+{
+    public Awaiter GetAwaiter() => new(mail);
+
+    public readonly struct Awaiter(SourceHttpMail mail) : ICriticalNotifyCompletion
+    {
+        public bool IsCompleted => false;
+        public void GetResult() { }
+        public void OnCompleted(Action continuation) => mail.ScheduleAwait(Task.CompletedTask, continuation);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(Task.CompletedTask, continuation);
+    }
+}

@@ -114,7 +114,7 @@ public static partial class OresStructuredParser
             NominalType Result, IReadOnlyList<Parameter> Parameters, int BodyStart, int BodyEnd,
             bool Constructor = false, bool Static = false, bool ExpressionBody = false,
             bool Suspend = false, string? ActorKey = null, bool SignatureOnly = false,
-            bool ActorHook = false, bool StateRead = false, bool StateWrite = false);
+            bool ActorHook = false, bool StateRead = false, bool StateWrite = false, bool ActorHelper = false);
         private sealed class Class(string name, string unit, bool isPublic, bool interfaceType = false, bool actorState = false)
         {
             internal string Name { get; } = name;
@@ -634,6 +634,7 @@ public static partial class OresStructuredParser
                 SwitchScope(sourceByIdentity[actor.Receive.Unit]);
                 ValidateSignature(actor.Receive);
                 if (actor.OnStart is { } hook) ValidateSignature(hook);
+                foreach (Method helper in actor.Helpers.Values) ValidateSignature(helper);
             }
             SwitchScope(entryScope);
             if (!functions.TryGetValue(entryScope.Canonical("main"), out Method? main))
@@ -720,6 +721,7 @@ public static partial class OresStructuredParser
             foreach (HttpActor actor in httpActors.Values)
             {
                 if (actor.OnStart is { } hook) EmitMethod(hook);
+                foreach (Method helper in actor.Helpers.Values) EmitMethod(helper);
                 EmitMethod(actor.Receive);
             }
             if (usesHttp) EmitActorBindings();
@@ -896,10 +898,11 @@ public static partial class OresStructuredParser
             foreach (Parameter parameter in declaration.Parameters)
                 Bind(parameter.Name, parameter.Type, parameter.Mode == ParameterMode.Take, false,
                     parameter.Mode is ParameterMode.Take or ParameterMode.MutBorrow && !parameter.Type.Shared);
-            Binding? hookMail = declaration.ActorHook ? Bind("_actor_mail", HttpMail, false, false) : null;
+            Binding? hookMail = declaration.ActorHook || declaration.ActorHelper ? Bind("_actor_mail", HttpMail, false, false) : null;
             string staticPart = declaration.Owner is null || declaration.Static ? "static " : "";
             bool asyncMethod = declaration.Suspend && declaration.ActorKey is null ||
-                declaration.ActorKey is not null && !declaration.ActorHook && httpActors[declaration.ActorKey].GeneralAsync;
+                declaration.ActorKey is not null && !declaration.ActorHook &&
+                (!declaration.ActorHelper || declaration.Suspend) && httpActors[declaration.ActorKey].GeneralAsync;
             string resultCode = asyncMethod
                 ? declaration.Result.Void ? "Task" : $"Task<{TypeCode(declaration.Result)}>"
                 : TypeCode(declaration.Result);
@@ -930,7 +933,7 @@ public static partial class OresStructuredParser
             }
             else returns = Statements(2, "}");
             if (declaration.Constructor) RequireCompleteConstructor();
-            if (declaration.ActorKey is not null && !declaration.ActorHook &&
+            if (declaration.ActorKey is not null && !declaration.ActorHook && !declaration.ActorHelper &&
                 !httpActors[declaration.ActorKey].Unary && !httpActors[declaration.ActorKey].GeneralAsync &&
                 !actorTerminalAwait)
                 throw Error("ACTOR", "HTTP actor source receive must await its response");
@@ -1095,6 +1098,15 @@ public static partial class OresStructuredParser
                 {
                     if (method!.Constructor) RequireCompleteConstructor();
                     ForStatement(indentation);
+                }
+                else if (Take("rt"))
+                {
+                    Expect("cooperate");
+                    Take(";");
+                    if (method.ActorKey is null || !method.Suspend || !httpActors[method.ActorKey].GeneralAsync ||
+                        localLoans.Count != 0 || callLoans.Count != 0 || inStateGuard)
+                        throw Error("EFFECT", "cooperation requires an admitted suspendable actor frame without live loans");
+                    Line(indentation, $"await {CurrentActorMail().Code}.Cooperate();");
                 }
                 else if (Take("while"))
                 {

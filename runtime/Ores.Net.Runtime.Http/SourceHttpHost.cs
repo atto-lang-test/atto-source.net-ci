@@ -517,6 +517,7 @@ public sealed class SourceHttpMail
         exchange.BindSourceTask(_actor, task, this);
     }
 
+    public SourceActorCooperate Cooperate() => new(this);
     public SourceActorAwait Await(Task task) => new(this, task);
     public SourceActorAwait<T> Await<T>(Task<T> task) => new(this, task);
 
