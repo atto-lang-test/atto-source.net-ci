@@ -1,0 +1,108 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Channels;
+
+namespace Ores.Net.Runtime.Http;
+
+/// <summary>One bounded output admission channel and physical writer,
+/// executing exclusively on the root actor carrier scheduler. Admission
+/// copies one complete UTF-8 record before it can be observed by the sink.
+/// Drain retains partial writes until the reactor completes each suffix.</summary>
+internal sealed class SourceStdout : IAsyncDisposable
+{
+    private const int MaximumRecordBytes = 65_536;
+    private readonly Channel<byte[]> _records = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
+    {
+        FullMode = BoundedChannelFullMode.Wait,
+        SingleReader = true,
+        SingleWriter = false
+    });
+    private readonly SocketReadinessReactor _reactor;
+    private readonly HostContinuationScheduler _scheduler;
+    private readonly PosixOutputDescriptor _descriptor;
+    private readonly Task _drain;
+
+    internal SourceStdout(SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
+    {
+        _reactor = reactor;
+        _scheduler = scheduler;
+        _descriptor = new PosixOutputDescriptor(1);
+        try { _drain = scheduler.Run(DrainAsync); }
+        catch { _descriptor.Dispose(); throw; }
+    }
+
+    internal Task WriteLineAsync(string text, CancellationToken cancellation)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (Encoding.UTF8.GetByteCount(text) >= MaximumRecordBytes)
+            throw new IOException("Source stdout record exceeds bounded admission");
+        byte[] record = Encoding.UTF8.GetBytes(text + "\n");
+        // Register admission before leaving the caller's turn. The channel
+        // holds the pending record until its exact admission or cancellation.
+        // No new physical thread or continuation is needed for immediate
+        // admission; pending cleanup is reserved on the same carrier pool.
+        ValueTask admission;
+        try { admission = _records.Writer.WriteAsync(record, cancellation); }
+        catch { CryptographicOperations.ZeroMemory(record); throw; }
+        if (admission.IsCompletedSuccessfully) return Task.CompletedTask;
+        Task pending = admission.AsTask();
+        try
+        {
+            return _scheduler.Run(async () =>
+            {
+                try { await pending; }
+                catch { CryptographicOperations.ZeroMemory(record); throw; }
+            });
+        }
+        catch (InvalidOperationException)
+        {
+            // Registration already transferred the pending payload to the
+            // channel. Preserve that exact outcome; erasing the record here
+            // could corrupt an admitted write. No guest continuation escapes
+            // the source awaiter's carrier admission.
+            return pending;
+        }
+    }
+
+    private async Task DrainAsync()
+    {
+        try
+        {
+            await foreach (byte[] record in _records.Reader.ReadAllAsync())
+            {
+                try
+                {
+                    ReadOnlyMemory<byte> remaining = record;
+                    while (!remaining.IsEmpty)
+                    {
+                        var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(
+                            TaskCreationOptions.RunContinuationsAsynchronously);
+                        var watch = _reactor.TryWriteOutput(_descriptor, remaining,
+                            (state, count) => completion.TrySetResult((state, count)));
+                        if (watch is null) throw new IOException("Source stdout readiness admission exhausted");
+                        var result = await completion.Task;
+                        if (result.State == SocketReadiness.Retry) continue;
+                        if (result.State != SocketReadiness.Ready || result.Count <= 0)
+                            throw new IOException("Source stdout physical write failed");
+                        remaining = remaining[result.Count..];
+                    }
+                }
+                finally { CryptographicOperations.ZeroMemory(record); }
+            }
+        }
+        catch (Exception failure)
+        {
+            _records.Writer.TryComplete(failure);
+            while (_records.Reader.TryRead(out byte[]? pending))
+                CryptographicOperations.ZeroMemory(pending);
+            throw;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _records.Writer.TryComplete();
+        try { await _drain; }
+        finally { _descriptor.Dispose(); }
+    }
+}

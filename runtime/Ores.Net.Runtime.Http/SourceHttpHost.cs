@@ -12,9 +12,12 @@ public sealed class SourceHttpEnvironment
 {
     private static readonly AsyncLocal<SourceHttpEnvironment?> CurrentEnvironment = new();
     private readonly ActorRuntime _runtime;
+    private readonly SourceStdout _stdout;
+    private readonly HostContinuationScheduler _scheduler;
     private readonly List<SourceHttpListener> _listeners = [];
 
-    private SourceHttpEnvironment(ActorRuntime runtime) => _runtime = runtime;
+    private SourceHttpEnvironment(ActorRuntime runtime, SourceStdout stdout, HostContinuationScheduler scheduler)
+    { _runtime = runtime; _stdout = stdout; _scheduler = scheduler; }
 
     public static async Task RunAsync(Func<Task> main)
     {
@@ -33,7 +36,9 @@ public sealed class SourceHttpEnvironment
             }
         });
         using var scheduler = runtime.CreateHostContinuationScheduler(32);
-        var environment = new SourceHttpEnvironment(runtime);
+        using var outputScheduler = runtime.CreateHostContinuationScheduler(8192);
+        await using var stdout = new SourceStdout(reactor, outputScheduler);
+        var environment = new SourceHttpEnvironment(runtime, stdout, scheduler);
         await scheduler.Run(async () =>
         {
             SourceHttpEnvironment? prior = CurrentEnvironment.Value;
@@ -48,6 +53,21 @@ public sealed class SourceHttpEnvironment
         }).ConfigureAwait(false);
     }
 
+    // A nested ordinary function receives the active actor invocation from
+    // generated code. A root call resolves its scheduler-owned context.
+    public static Task PrintAsync(string text, SourceHttpMail? mail = null) =>
+        (mail?.Output ?? CurrentEnvironment.Value?._stdout ??
+            throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? default);
+
+    public static SourceContextAwait Await(Task task, SourceHttpMail? mail) => new(task, mail);
+    public static SourceContextAwait<T> Await<T>(Task<T> task, SourceHttpMail? mail) => new(task, mail);
+
+    public static long MonotonicNanoseconds() =>
+        checked((long)((Int128)System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000_000 /
+            System.Diagnostics.Stopwatch.Frequency));
+    public static long UnixMilliseconds() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public static string UniqueId() => Guid.NewGuid().ToString("D");
+
     public static SourceHttpListener Listen(string address, long port,
         long backlog, long maximumBody, long requestTimeoutMilliseconds)
     {
@@ -59,7 +79,7 @@ public sealed class SourceHttpEnvironment
             MaxRequests = checked((int)backlog), MaxBodyBytes = checked((int)maximumBody),
             RequestTimeout = TimeSpan.FromMilliseconds(requestTimeoutMilliseconds)
         };
-        var listener = SourceHttpListener.Start(environment._runtime, options);
+        var listener = SourceHttpListener.Start(environment._runtime, options, environment._stdout, environment._scheduler);
         environment._listeners.Add(listener);
         return listener;
     }
@@ -71,27 +91,31 @@ public sealed class SourceHttpListener : IAsyncDisposable
 {
     private readonly Channel<SourceHttpExchange> _accepted;
     private ActorHttpServer? _server;
-    private int _closed;
+    private readonly HostContinuationScheduler _scheduler;
+    private int _closed, _serving;
 
-    private SourceHttpListener(int capacity)
+    private SourceHttpListener(int capacity, HostContinuationScheduler scheduler)
     {
+        _scheduler = scheduler;
         _accepted = Channel.CreateBounded<SourceHttpExchange>(new BoundedChannelOptions(capacity)
         {
             FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false
         });
     }
 
-    internal static SourceHttpListener Start(ActorRuntime runtime, ActorHttpServerOptions options)
+    internal static SourceHttpListener Start(ActorRuntime runtime, ActorHttpServerOptions options,
+        SourceStdout stdout, HostContinuationScheduler scheduler)
     {
-        var listener = new SourceHttpListener(options.MaxRequests);
-        listener._server = ActorHttpServer.StartSource(runtime, listener.Publish, options);
+        var listener = new SourceHttpListener(options.MaxRequests, scheduler);
+        listener._server = ActorHttpServer.StartSource(runtime, listener.Publish, options, stdout);
         return listener;
     }
 
     private void Publish(SourceHttpExchange exchange)
     {
+        exchange.MarkQueued();
         if (!_accepted.Writer.TryWrite(exchange))
             exchange.Reject(503);
     }
@@ -107,8 +131,45 @@ public sealed class SourceHttpListener : IAsyncDisposable
         while (true)
         {
             SourceHttpExchange exchange = await _accepted.Reader.ReadAsync();
-            if (exchange.CanRespond) return exchange;
+            if (exchange.CanRespond)
+            {
+                exchange.MarkAccepted();
+                return exchange;
+            }
         }
+    }
+
+    // Compiled read-receiver dispatcher callbacks execute as root-supervisor
+    // logical lanes on the root carrier scheduler. The runtime does not
+    // examine routes, construct responses, or execute application closures on
+    // a separate thread.
+    public async Task ServeAsync(Func<SourceHttpExchange, Task> dispatch, long lanes)
+    {
+        ArgumentNullException.ThrowIfNull(dispatch);
+        if (lanes is < 1 or > 16 || Interlocked.CompareExchange(ref _serving, 1, 0) != 0)
+            throw new InvalidOperationException("Invalid or overlapping source HTTP serve lanes");
+        try
+        {
+            async Task Lane()
+            {
+                while (Volatile.Read(ref _closed) == 0)
+                {
+                    SourceHttpExchange exchange;
+                    try { exchange = await AcceptAsync(); }
+                    catch (ChannelClosedException) { return; }
+                    catch (OperationCanceledException) when (Volatile.Read(ref _closed) != 0) { return; }
+                    try { await dispatch(exchange); }
+                    catch (Exception)
+                    {
+                        if (exchange.CanRespond) exchange.Reject(500);
+                    }
+                }
+            }
+            Task[] work = new Task[checked((int)lanes)];
+            for (int i = 0; i < work.Length; i++) work[i] = _scheduler.Run(Lane);
+            await Task.WhenAll(work);
+        }
+        finally { Volatile.Write(ref _serving, 0); }
     }
 
     public async Task ShutdownAsync(long milliseconds)
@@ -129,9 +190,14 @@ public sealed class SourceHttpListener : IAsyncDisposable
 
 internal sealed record SourceHttpSelection(SourceHttpHandler? Handler, ActorHttpResponse? Direct);
 
-internal sealed class SourceHttpMetadata(CarrierHttpConnection http)
+internal sealed class SourceHttpMetadata(CarrierHttpConnection http, SourceStdout? output)
 {
+    internal SourceStdout? Output { get; } = output;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    internal string RequestId { get; } = Guid.NewGuid().ToString("D");
+    internal long AdmittedNs { get; } = http.AdmittedNs;
+    internal long HttpQueuedNs { get; set; }
+    internal long AcceptReadyNs { get; set; }
     internal string Method { get; } = http.Method;
     internal string Target { get; } = http.Target;
     internal string[] Segments { get; } = DecodePath(http.Path);
@@ -274,9 +340,18 @@ public sealed class SourceHttpExchange
         get
         {
             RequireLive();
-            return _actorExchange?.RequestId(Actor) ?? "";
+            return _actorExchange?.RequestId(Actor) ?? _metadata.RequestId;
         }
     }
+    public long AdmittedNs => Read(() => _metadata.AdmittedNs);
+    public long HttpQueuedNs => Read(() => _metadata.HttpQueuedNs);
+    public long AcceptReadyNs => Read(() => _metadata.AcceptReadyNs);
+    public long MoveToClaimNs => _actorExchange?.MoveToClaimNs(Actor) ??
+        throw new InvalidOperationException("move_to_claim_ns requires claimed actor exchange");
+
+    internal void MarkQueued() => _metadata.HttpQueuedNs = SourceHttpEnvironment.MonotonicNanoseconds();
+    internal void MarkAccepted() => _metadata.AcceptReadyNs = SourceHttpEnvironment.MonotonicNanoseconds();
+
     public string ServerTiming
     {
         get
@@ -515,6 +590,21 @@ public sealed class SourceHttpMail
             throw new InvalidOperationException("HTTP logical receive has no exchange");
         Task task = receive();
         exchange.BindSourceTask(_actor, task, this);
+    }
+
+    internal CancellationToken OutputCancellation =>
+        (_claimed ?? _exchange ?? throw new InvalidOperationException("No output invocation")).SourceCancellation;
+
+    internal SourceStdout Output
+    {
+        get
+        {
+            _actor.ValidateActiveTurn();
+            ActorHttpExchange exchange = _claimed ?? _exchange ??
+                throw new InvalidOperationException("No source exchange for output context");
+            return exchange.SourceMetadata(_actor).Output ??
+                throw new InvalidOperationException("No source process output capability");
+        }
     }
 
     public SourceActorCooperate Cooperate() => new(this);

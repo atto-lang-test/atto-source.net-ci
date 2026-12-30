@@ -77,7 +77,9 @@ public sealed class ActorHttpExchange
     public void Respond(ActorContext actor, int status, string contentType, string body) =>
         _lease.Respond(actor, _generation, status, contentType, body);
 
+    internal CancellationToken SourceCancellation => _lease.SourceCancellation;
     internal string SourceTiming(ActorContext actor) => _lease.ServerTiming(actor, _generation);
+    internal long MoveToClaimNs(ActorContext actor) => _lease.MoveToClaimNs(actor, _generation);
     internal Task StartStream(ActorContext actor, int status, string contentType) =>
         _lease.StartStream(actor, _generation, status, contentType);
     internal Task WriteChunk(ActorContext actor, byte[] body) =>
@@ -143,12 +145,13 @@ internal sealed class HttpExchangeLease
     {
         _runtime = runtime; _scheduler = scheduler; _http = http; _transitBody = body;
         _maxResponseBytes = maxResponseBytes; _cancellation = cancellation; _sourceMetadata = sourceMetadata;
+        RequestId = sourceMetadata?.RequestId ?? Guid.NewGuid().ToString("D");
         if (sourceMetadata is not null)
             foreach (var (name, value) in sourceMetadata.ResponseHeaders)
                 ValidateResponseHeader(_responseHeaders, name, value);
     }
     internal Task Completion => _completion.Task;
-    internal string RequestId { get; } = Guid.NewGuid().ToString("D");
+    internal string RequestId { get; }
     internal Task OwnerTermination { get; private set; } = Task.CompletedTask;
     internal void Fail(Exception failure) => _completion.TrySetException(failure);
     internal bool ResponseBelongsToInitialOwner(ActorRef actor)
@@ -417,6 +420,15 @@ internal sealed class HttpExchangeLease
                 pin.Dispose();
                 throw;
             }
+        }
+    }
+
+    internal long MoveToClaimNs(ActorContext actor, ulong generation)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            return checked((long)((Int128)(_claimedAt - _admittedAt) * 1_000_000_000 / Stopwatch.Frequency));
         }
     }
 

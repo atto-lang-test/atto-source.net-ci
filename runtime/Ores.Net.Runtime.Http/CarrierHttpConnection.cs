@@ -26,6 +26,8 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
     private int _begin, _end, _started;
     private bool _closeAfterResponse = true, _finished;
     private int _headerBytes;
+    internal long AdmittedNs { get; private set; }
+    internal void MarkAdmitted() => AdmittedNs = SourceHttpEnvironment.MonotonicNanoseconds();
     internal string Method { get; private set; } = "";
     internal string Path { get; private set; } = "/";
     internal string Target { get; private set; } = "/";

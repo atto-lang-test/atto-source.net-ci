@@ -405,10 +405,11 @@ public static partial class OresStructuredParser
                     owner.Constructors.Add(constructor);
                     continue;
                 }
+                bool suspendsMember = Take("susp") || Take("suspends") || Take("async");
                 bool staticMember = Take("static");
                 if (staticMember) Expect("fnc");
                 else Take("mtd");
-                Method member = ReadMethod(owner.Name, publicMember, staticMethod: staticMember);
+                Method member = ReadMethod(owner.Name, publicMember, staticMethod: staticMember, suspend: suspendsMember);
                 if (owner.Fields.Any(field => field.Name == member.Name))
                     throw Error("DUPLICATE", "member " + member.Name);
                 if (!owner.Methods.TryGetValue(member.Name, out List<Method>? overloads))
@@ -521,6 +522,100 @@ public static partial class OresStructuredParser
                 result, parameters, start, index - 1, Constructor: constructor, Static: staticMethod,
                 Suspend: suspend, ActorKey: actorKey, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
         }
+
+        private readonly HashSet<Method> parksForOutput = [];
+
+        // Discover ordinary-call runtime parking transitively before emitting
+        // method signatures. Direct module calls are resolved to their source
+        // unit; instance calls conservatively include matching member
+        // declarations until the normal typed call resolver selects one.
+        private void DiscoverOutputParking()
+        {
+            if (!usesHttp) return;
+            Method[] functionsAndMethods = functions.Values
+                .Concat(classes.Values.SelectMany(owner => owner.Methods.Values.SelectMany(overloads => overloads)))
+                .Concat(classes.Values.SelectMany(owner => owner.Constructors))
+                .Concat(httpActors.Values.SelectMany(actor => actor.Helpers.Values.Append(actor.Receive)
+                    .Concat(actor.OnStart is { } hook ? [hook] : Array.Empty<Method>())))
+                .Where(declaration => !declaration.SignatureOnly).ToArray();
+            IEnumerable<Method> ResolveCandidates(Method declaration, int at)
+            {
+                SourceScope scope = sourceByIdentity[declaration.Unit];
+                string symbol = scope.Tokens[at].Text;
+                if (at > declaration.BodyStart && scope.Tokens[at - 1].Text == ".")
+                {
+                    string receiver = at >= 2 ? scope.Tokens[at - 2].Text : "";
+                    if (scope.Imports.TryGetValue(receiver, out var imported) && imported.Import.Kind == "module")
+                    {
+                        SourceScope target = sourceByIdentity[imported.TargetIdentity];
+                        if (functions.TryGetValue(target.Canonical(symbol), out Method? importedFunction))
+                            return [importedFunction];
+                        return [];
+                    }
+                    if (declaration.Owner is { } ownerName && classes.TryGetValue(ownerName, out Class? owner))
+                    {
+                        if (receiver == "self")
+                            return owner.Methods.TryGetValue(symbol, out List<Method>? own) ? own : [];
+                        if (at >= 4 && scope.Tokens[at - 3].Text == "." && scope.Tokens[at - 4].Text == "self" &&
+                            owner.Fields.Find(field => field.Name == receiver) is { } field)
+                            return classes.TryGetValue(field.Type.Name, out Class? fieldOwner) &&
+                                fieldOwner.Methods.TryGetValue(symbol, out List<Method>? members) ? members : [];
+                    }
+                    if (declaration.Parameters.FirstOrDefault(parameter => parameter.Name == receiver) is { } formal)
+                        return classes.TryGetValue(formal.Type.Name, out Class? formalOwner) &&
+                            formalOwner.Methods.TryGetValue(symbol, out List<Method>? members) ? members : [];
+                    return functionsAndMethods.Where(candidate => candidate.Owner is not null &&
+                            candidate.Name == symbol && (candidate.Unit == declaration.Unit ||
+                                scope.Imports.Values.Any(imported => imported.TargetIdentity == candidate.Unit)))
+                        .Concat(declaration.ActorKey is { } key && httpActors[key].Helpers.TryGetValue(symbol, out Method? helper)
+                            ? [helper] : Array.Empty<Method>());
+                }
+                if (functions.TryGetValue(scope.Canonical(symbol), out Method? local)) return [local];
+                if (scope.Imports.TryGetValue(symbol, out var importedFunctionBinding) &&
+                    importedFunctionBinding.Import.Kind == "fnc")
+                {
+                    SourceScope target = sourceByIdentity[importedFunctionBinding.TargetIdentity];
+                    if (functions.TryGetValue(target.Canonical(importedFunctionBinding.Import.ExportedName ??
+                        importedFunctionBinding.Import.Name), out Method? importedFunction)) return [importedFunction];
+                }
+                return [];
+            }
+
+            bool changed;
+            do
+            {
+                changed = false;
+                foreach (Method declaration in functionsAndMethods)
+                {
+                    if (parksForOutput.Contains(declaration)) continue;
+                    SourceScope scope = sourceByIdentity[declaration.Unit];
+                    for (int at = declaration.BodyStart; at < declaration.BodyEnd - 1; at++)
+                    {
+                        bool directOutput = scope.Tokens[at].Text == "stdio" &&
+                            !scope.Imports.ContainsKey("stdio") && scope.Tokens[at + 1].Text == ".";
+                        bool targetParks = scope.Tokens[at + 1].Text == "(" &&
+                            ResolveCandidates(declaration, at).Any(parksForOutput.Contains);
+                        if (!directOutput && !targetParks) continue;
+                        changed |= parksForOutput.Add(declaration);
+                        break;
+                    }
+                }
+            } while (changed);
+            foreach (HttpActor actor in httpActors.Values)
+            {
+                if (actor.OnStart is { } hook && parksForOutput.Contains(hook))
+                    throw Error("EFFECT", "on_start output parking requires a lifecycle continuation");
+                if (!parksForOutput.Contains(actor.Receive) && !actor.Helpers.Values.Any(parksForOutput.Contains))
+                    continue;
+                if (actor.Unary) throw Error("EFFECT", "typed unary output requires a unary continuation");
+                actor.GeneralAsync = true;
+            }
+            if (parksForOutput.Any(declaration => declaration.Constructor))
+                throw Error("EFFECT", "constructor output requires initialization continuation authority");
+        }
+
+        private string ContextMailCode() => method!.ActorKey is not null
+            ? CurrentActorMail().Code : parksForOutput.Contains(method) ? "__source_mail" : "null";
 
         private void ReadDeclarations(bool allowLibrary)
         {
@@ -672,6 +767,7 @@ public static partial class OresStructuredParser
         internal string Emit(bool allowLibrary = false)
         {
             ReadDeclarations(allowLibrary);
+            DiscoverOutputParking();
             Line(0, "// Generated from checked Atto nominal ownership and types.");
             Line(0, "#nullable enable");
             Line(0, "using System;");
@@ -710,7 +806,8 @@ public static partial class OresStructuredParser
                 {
                     if (entry.Result != Void || !usesHttp)
                         throw Error("ENTRY", "suspended nominal root requires the HTTP supervisor and void result");
-                    Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync({CallableCode(entry)}); return 0L; }}");
+                    string runnable = parksForOutput.Contains(entry) ? $"() => {CallableCode(entry)}(null)" : CallableCode(entry);
+                    Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync({runnable}); return 0L; }}");
                 }
                 else if (entry.Result == Void)
                     Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
@@ -820,6 +917,9 @@ public static partial class OresStructuredParser
                         foreach (var scalar in value.EnumerateRunes()) count++;
                         return count;
                     }
+                    internal static long MonotonicNs() =>
+                        checked((long)((Int128)System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000_000 /
+                            System.Diagnostics.Stopwatch.Frequency));
                     internal static void Print(bool value) => Console.WriteLine(value ? "true" : "false");
                     internal static void Print(long value) => Console.WriteLine(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     internal static void Print(string value) => Console.WriteLine(value);
@@ -900,9 +1000,10 @@ public static partial class OresStructuredParser
                     parameter.Mode is ParameterMode.Take or ParameterMode.MutBorrow && !parameter.Type.Shared);
             Binding? hookMail = declaration.ActorHook || declaration.ActorHelper ? Bind("_actor_mail", HttpMail, false, false) : null;
             string staticPart = declaration.Owner is null || declaration.Static ? "static " : "";
-            bool asyncMethod = declaration.Suspend && declaration.ActorKey is null ||
+            bool parks = parksForOutput.Contains(declaration);
+            bool asyncMethod = declaration.ActorKey is null && (declaration.Suspend || parks) ||
                 declaration.ActorKey is not null && !declaration.ActorHook &&
-                (!declaration.ActorHelper || declaration.Suspend) && httpActors[declaration.ActorKey].GeneralAsync;
+                (!declaration.ActorHelper || declaration.Suspend || parks) && httpActors[declaration.ActorKey].GeneralAsync;
             string resultCode = asyncMethod
                 ? declaration.Result.Void ? "Task" : $"Task<{TypeCode(declaration.Result)}>"
                 : TypeCode(declaration.Result);
@@ -917,6 +1018,8 @@ public static partial class OresStructuredParser
                     (arguments.Length == 0 ? "" : ", " + arguments);
             if (hookMail is not null)
                 arguments += (arguments.Length == 0 ? "" : ", ") + $"SourceHttpMail {hookMail.Code}";
+            if (parks && declaration.ActorKey is null)
+                arguments += (arguments.Length == 0 ? "" : ", ") + "SourceHttpMail? __source_mail";
             string declarationText = declaration.Constructor
                 ? $"{visibility} {TypeIdentifier(declaration.Owner!)}({arguments})"
                 : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}({arguments})";
@@ -1580,9 +1683,18 @@ public static partial class OresStructuredParser
                 return HttpIntrinsic();
             if (identifier == "process" && !currentScope.Imports.ContainsKey(identifier))
             {
-                if (method!.ActorKey is null || inStateGuard) throw Error("EFFECT", "process identity requires an actor turn");
-                Expect("."); Expect("unique_id"); Expect("("); Expect(")");
-                return new Value(Text, Access.Value, CurrentActorMail().Code + ".UniqueId()");
+                if (inStateGuard) throw Error("EFFECT", "process operation cannot enter a state guard");
+                Expect(".");
+                string operation = Name();
+                Expect("("); Expect(")");
+                return operation switch
+                {
+                    "unique_id" => new Value(Text, Access.Value, method!.ActorKey is not null
+                        ? CurrentActorMail().Code + ".UniqueId()" : "Guid.NewGuid().ToString(\"D\")"),
+                    "monotonic_ns" => new Value(Int, Access.Value, "GuestText.MonotonicNs()"),
+                    "unix_ms" => new Value(Int, Access.Value, "DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()"),
+                    _ => throw Error("EFFECT", "unsupported process operation " + operation)
+                };
             }
             if (identifier == "to_string" && !currentScope.Imports.ContainsKey(identifier) &&
                 !functions.ContainsKey(currentScope.Canonical(identifier)))
@@ -1596,13 +1708,22 @@ public static partial class OresStructuredParser
             }
             if (identifier == "stdio" && !currentScope.Imports.ContainsKey(identifier))
             {
-                if (!method!.Routine && !(method.Suspend && method.ActorKey is null))
-                    throw Error("EFFECT", "stdio requires routine or suspended root execution");
-                Expect("."); Expect("println"); Expect("(");
+                if (inStateGuard) throw Error("EFFECT", "stdio cannot enter a state guard");
+                Expect(".");
+                string operation = Name();
+                if (operation is not ("println" or "log"))
+                    throw Error("EFFECT", "unsupported stdio display operation " + operation);
+                Expect("(");
                 Value value = Expression();
-                if (!value.Type.Scalar) throw Error("TYPE", "println requires a primitive value");
+                if (!value.Type.Scalar) throw Error("TYPE", "display requires a primitive value");
                 Expect(")");
-                return new Value(Void, Access.Value, $"GuestText.Print({value.Code})");
+                if (!usesHttp) return new Value(Void, Access.Value, $"GuestText.Print({value.Code})");
+                if (!parksForOutput.Contains(method!) || localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("EFFECT", "stdout parking requires an admitted continuation without live loans");
+                string mail = ContextMailCode();
+                string formatted = value.Type == Text ? value.Code : $"GuestText.Format({value.Code})";
+                return new Value(Void, Access.Value,
+                    $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.PrintAsync({formatted}, {mail}), {mail})");
             }
             if (currentScope.Imports.TryGetValue(identifier, out ResolvedSourceImport? imported))
             {
@@ -1859,7 +1980,21 @@ public static partial class OresStructuredParser
             if (target.Routine && !method!.Routine)
                 throw Error("EFFECT", "fnc cannot call a blocking routine");
             string arguments = Arguments(target.Parameters, receiverValue, target.MutableReceiver);
+            bool parking = parksForOutput.Contains(target);
+            string mail = ContextMailCode();
+            if (parking)
+            {
+                if (inStateGuard || localLoans.Count != 0 || callLoans.Count != 0 ||
+                    !parksForOutput.Contains(method!))
+                    throw Error("EFFECT", "transitive stdout parking requires a checked caller continuation");
+                arguments += (arguments.Length == 0 ? "" : ", ") + mail;
+            }
             string code = receiver + CallableCode(target) + "(" + arguments + ")";
+            if (parking && !target.Suspend)
+            {
+                code = $"await SourceHttpEnvironment.Await({code}, {mail})";
+                if (!target.Result.Void) code = "(" + code + ")";
+            }
             NominalType result = target.Suspend ? new NominalType("Future", target.Result) : target.Result;
             return new Value(result, result.Owned ? Access.Owned : Access.Value, code,
                 Writable: result.Owned && !result.Shared,

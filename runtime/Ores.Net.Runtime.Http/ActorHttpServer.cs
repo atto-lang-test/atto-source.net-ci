@@ -75,6 +75,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private readonly ActorHttpServerOptions _options;
     private readonly Func<string, string, ActorHttpEndpoint>? _resolve;
     private readonly Action<SourceHttpExchange>? _publishSource;
+    private readonly SourceStdout? _sourceStdout;
     private long _accepted, _rejected, _completed;
     private int _active, _peakActive;
     private readonly SemaphoreSlim _admission;
@@ -95,9 +96,9 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private readonly HashSet<SourceHttpHandler> _sourcePools = [];
 
     private ActorHttpServer(ActorRuntime actors, ActorHttpServerOptions options,
-        Func<string, string, ActorHttpEndpoint>? resolve, Action<SourceHttpExchange>? publishSource = null)
+        Func<string, string, ActorHttpEndpoint>? resolve, Action<SourceHttpExchange>? publishSource = null, SourceStdout? sourceStdout = null)
     {
-        _actors = actors; _options = options; _resolve = resolve; _publishSource = publishSource;
+        _actors = actors; _options = options; _resolve = resolve; _publishSource = publishSource; _sourceStdout = sourceStdout;
         _reactor = actors.SharedSocketReactor ??
             throw new InvalidOperationException("HTTP transport requires a socket reactor on the actor runtime's shared carrier pool");
         // One outstanding accept, one request task, its response completion
@@ -163,12 +164,12 @@ public sealed class ActorHttpServer : IAsyncDisposable
     }
 
     internal static ActorHttpServer StartSource(ActorRuntime actors,
-        Action<SourceHttpExchange> publish, ActorHttpServerOptions options)
+        Action<SourceHttpExchange> publish, ActorHttpServerOptions options, SourceStdout stdout)
     {
         ArgumentNullException.ThrowIfNull(actors);
         ArgumentNullException.ThrowIfNull(publish);
         options.Validate();
-        var server = new ActorHttpServer(actors, options, null, publish);
+        var server = new ActorHttpServer(actors, options, null, publish, stdout);
         server._acceptLoop = server._scheduler.Run(server.AcceptAsync);
         return server;
     }
@@ -202,6 +203,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 continue;
             }
             bool admitted = await TryAdmissionAsync();
+            if (admitted) http.MarkAdmitted();
             if (!admitted && !await _rejections.WaitAsync(0))
             {
                 http.Dispose();
@@ -268,7 +270,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
             ActorHttpEndpoint endpoint;
             if (_publishSource is not null)
             {
-                metadata = new SourceHttpMetadata(http);
+                metadata = new SourceHttpMetadata(http, _sourceStdout);
                 sourceExchange = new SourceHttpExchange(metadata, timeout.Token);
                 _publishSource(sourceExchange);
                 SourceHttpSelection selected = await sourceExchange.Selection.WaitAsync(timeout.Token);
@@ -462,6 +464,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 catch (IOException) { return; }
                 catch (OperationCanceledException) { return; }
                 admitted = await TryAdmissionAsync();
+                if (admitted) http.MarkAdmitted();
                 if (!admitted && !await _rejections.WaitAsync(0)) return;
             }
         }

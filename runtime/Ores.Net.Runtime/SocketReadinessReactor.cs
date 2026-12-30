@@ -30,6 +30,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
     private readonly int _capacity;
     private readonly Dictionary<(Socket Socket, SelectMode Direction), Watch> _active = new();
     private readonly HashSet<Watch> _timers = [];
+    private readonly Dictionary<PosixOutputDescriptor, Watch> _outputs = [];
     private readonly Queue<(Watch Watch, SocketReadiness Outcome)> _ready = new();
     private int _delivering;
     private int _polling;
@@ -40,14 +41,16 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
     public sealed class Watch
     {
         internal readonly Socket? Socket;
+        internal readonly PosixOutputDescriptor? Output;
         internal readonly SelectMode Direction;
         internal readonly long Deadline;
         internal readonly Action<SocketReadiness> Publish;
 
         internal Watch(Socket? socket, SelectMode direction, long deadline,
-            Action<SocketReadiness> publish)
+            Action<SocketReadiness> publish, PosixOutputDescriptor? output = null)
         {
             Socket = socket;
+            Output = output;
             Direction = direction;
             Deadline = deadline;
             Publish = publish;
@@ -79,7 +82,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
 
     public int PendingCount
     {
-        get { lock (_gate) return _active.Count + _timers.Count + _ready.Count + _delivering; }
+        get { lock (_gate) return _active.Count + _timers.Count + _outputs.Count + _ready.Count + _delivering; }
     }
 
     public Exception? Failure { get { lock (_gate) return _failure; } }
@@ -101,7 +104,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         lock (_gate)
         {
             if (_closed || _failure is not null ||
-                    _active.Count + _timers.Count + _ready.Count + _delivering >= _capacity ||
+                    _active.Count + _timers.Count + _outputs.Count + _ready.Count + _delivering >= _capacity ||
                     _active.ContainsKey((socket, direction))) return null;
             watch = new Watch(socket, direction, expiry, publish);
             _active.Add((socket, direction), watch);
@@ -124,7 +127,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         lock (_gate)
         {
             if (_closed || _failure is not null ||
-                    _active.Count + _timers.Count + _ready.Count + _delivering >= _capacity)
+                    _active.Count + _timers.Count + _outputs.Count + _ready.Count + _delivering >= _capacity)
                 return null;
             watch = new Watch(null, SelectMode.SelectRead, expiry, publish);
             _timers.Add(watch);
@@ -189,6 +192,33 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
                 int count = SendReady(socket, source.Span, out SocketError error);
                 return (count, error);
             }, publish));
+    }
+
+    // The descriptor owner retains the buffer and mode until its one-shot
+    // registration retires. Polling occurs on the same carrier reactor
+    // lease as the socket and timer snapshots.
+    internal Watch? TryWriteOutput(PosixOutputDescriptor output, ReadOnlyMemory<byte> source,
+        Action<SocketReadiness, int> publish)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(publish);
+        ValidateDataLength(source.Length);
+        Watch watch;
+        lock (_gate)
+        {
+            if (_closed || _failure is not null ||
+                _active.Count + _timers.Count + _outputs.Count + _ready.Count + _delivering >= _capacity ||
+                _outputs.ContainsKey(output)) return null;
+            watch = new Watch(null, SelectMode.SelectWrite, long.MaxValue, outcome =>
+            {
+                if (outcome != SocketReadiness.Ready) { publish(outcome, 0); return; }
+                var result = output.WriteReady(source.Span);
+                publish(result.State, result.Count);
+            }, output);
+            _outputs.Add(output, watch);
+        }
+        Wake();
+        return watch;
     }
 
     private static void ValidateDataLength(int length)
@@ -263,7 +293,13 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
 
     private bool CompleteLocked(Watch watch, SocketReadiness outcome)
     {
-        if (watch.Socket is null)
+        if (watch.Output is { } output)
+        {
+            if (!_outputs.TryGetValue(output, out Watch? current) || !ReferenceEquals(watch, current))
+                return false;
+            _outputs.Remove(output);
+        }
+        else if (watch.Socket is null)
         {
             if (!_timers.Remove(watch)) return false;
         }
@@ -286,6 +322,9 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         foreach (Watch timer in _timers)
             _ready.Enqueue((timer, outcome));
         _timers.Clear();
+        foreach (Watch output in _outputs.Values)
+            _ready.Enqueue((output, outcome));
+        _outputs.Clear();
     }
 
     public void Wake()
@@ -320,7 +359,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         {
             if (_disposed) return;
             if (_failure is not null) CompleteAllLocked(SocketReadiness.Failed);
-            snapshot = _active.Values.Concat(_timers).ToArray();
+            snapshot = _active.Values.Concat(_timers).Concat(_outputs.Values).ToArray();
             wait = mayWait && !_closed && _ready.Count == 0 ? MaxPollMicroseconds : 0;
             long now = Stopwatch.GetTimestamp();
             foreach (Watch watch in snapshot)
@@ -344,7 +383,24 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         var errorList = errors.ToList();
         try
         {
+            // Readiness of process pipes is polled alongside sockets, never
+            // with a blocking descriptor syscall or a dedicated writer thread.
+            var outputReadiness = new Dictionary<Watch, SocketReadiness>();
+            foreach (Watch watch in snapshot)
+            {
+                if (watch.Output is not { } output) continue;
+                SocketReadiness outcome = output.ProbeWrite();
+                if (outcome == SocketReadiness.Retry) continue;
+                outputReadiness.Add(watch, outcome);
+                wait = 0;
+            }
             Socket.Select(reads, writes, errorList, wait);
+            foreach (Watch watch in snapshot)
+            {
+                if (watch.Output is not { } output || outputReadiness.ContainsKey(watch)) continue;
+                SocketReadiness outcome = output.ProbeWrite();
+                if (outcome != SocketReadiness.Retry) outputReadiness.Add(watch, outcome);
+            }
             if (reads.Remove(_wakeReader)) DrainWake();
             long now = Stopwatch.GetTimestamp();
             var readable = reads.ToHashSet();
@@ -356,7 +412,12 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
                 // Select was parked; only the exact captured Watch can win.
                 foreach (Watch watch in snapshot)
                 {
-                    if (watch.Socket is not { } socket)
+                    if (watch.Output is not null)
+                    {
+                        if (outputReadiness.TryGetValue(watch, out SocketReadiness outcome))
+                            CompleteLocked(watch, outcome);
+                    }
+                    else if (watch.Socket is not { } socket)
                     {
                         if (watch.Deadline <= now) CompleteLocked(watch, SocketReadiness.Ready);
                     }
@@ -419,7 +480,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         lock (_gate)
         {
             if (_disposed) return;
-            if (_active.Count + _timers.Count + _ready.Count + _delivering != 0)
+            if (_active.Count + _timers.Count + _outputs.Count + _ready.Count + _delivering != 0)
                 throw new InvalidOperationException("close and drain socket watches before disposal");
             _disposed = true;
             _closed = true;

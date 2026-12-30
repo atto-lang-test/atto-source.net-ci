@@ -75,8 +75,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     builder = Path(__file__).resolve().parent / "build-native-source.py"
     binaries = {}
-    sources = [f"examples/{name}.atto" for name in ("mixed", "unary_http", "serial_concurrent", "pooled_http")]
-    sources.append("tests/server.atto")
+    sources = [f"examples/{name}.atto" for name in ("mixed", "unary_http", "serial_concurrent", "pooled_http", "render")]
+    sources.extend(("tests/server.atto", "tests/profiled-concurrent-server.atto"))
     for name in sources:
         source = spin / name
         target = out / source.stem
@@ -108,11 +108,14 @@ def main():
         '\n  *) echo "Unpublished Spin source request" >&2; exit 2 ;;\nesac\n')
     adapter.chmod(0o755)
     env = dict(os.environ, ORESLANG_COMPILER=str(adapter))
-    for script in ("mixed-http.sh", "actor-profiles-http.sh", "integration.py"):
+    for script, options in (("mixed-http.sh", []), ("actor-profiles-http.sh", []),
+                            ("integration.py", []), ("integration.py", ["--concurrent-profile"]),
+                            ("render_dual_mode.py", [])):
         runner = sys.executable if script.endswith(".py") else "bash"
-        result = subprocess.run([runner, str(spin / "tests" / script)], cwd=spin,
+        result = subprocess.run([runner, str(spin / "tests" / script), *options], cwd=spin,
                                 env=env, capture_output=True, text=True)
-        (out / (script + ".log")).write_text(result.stdout + result.stderr)
+        log_name = script + ("-" + options[0].lstrip("-") if options else "") + ".log"
+        (out / log_name).write_text(result.stdout + result.stderr)
         print(result.stdout, end="")
         if result.returncode:
             print(result.stderr, file=sys.stderr)

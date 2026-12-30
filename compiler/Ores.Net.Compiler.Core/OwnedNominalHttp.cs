@@ -29,7 +29,7 @@ public static partial class OresStructuredParser
             internal Class? State { get; } = state;
             internal Method? OnStart { get; } = onStart;
             internal IReadOnlyDictionary<string, Method> Helpers { get; } = helpers;
-            internal bool GeneralAsync { get; } = generalAsync;
+            internal bool GeneralAsync { get; set; } = generalAsync;
             internal bool EndAfterResponse { get; set; }
         }
 
@@ -279,7 +279,8 @@ public static partial class OresStructuredParser
                 HttpActor actor = httpActors[method!.ActorKey!];
                 if (!actor.Helpers.TryGetValue(member, out Method? helper) || inStateGuard)
                     throw Error("ACTOR", "unknown source actor receiver operation");
-                if (helper.Suspend && (!method.Suspend || localLoans.Count != 0 || callLoans.Count != 0))
+                bool parks = parksForOutput.Contains(helper);
+                if ((helper.Suspend || parks) && ((!method.Suspend && !parksForOutput.Contains(method)) || localLoans.Count != 0 || callLoans.Count != 0))
                     throw Error("EFFECT", "suspended actor member requires an admitted caller without live loans");
                 string helperArguments = Arguments(helper.Parameters);
                 string stateArgument = actor.State is not null ? "actorState, " : "";
@@ -288,9 +289,9 @@ public static partial class OresStructuredParser
                     (helperArguments.Length == 0 ? "" : ", ") + mail + ")";
                 // The helper belongs to this logical receive. A direct
                 // suspending member call resumes in the same invocation.
-                string code = helper.Suspend ? $"await {mail}.Await({call})" : call;
+                string code = helper.Suspend || parks ? $"await {mail}.Await({call})" : call;
                 return new Value(helper.Result, helper.Result.Owned ? Access.Owned : Access.Value,
-                    helper.Result.Void || !helper.Suspend ? code : $"({code})", Writable: helper.Result.Owned && !helper.Result.Shared);
+                    helper.Result.Void || !helper.Suspend && !parks ? code : $"({code})", Writable: helper.Result.Owned && !helper.Result.Shared);
             }
             if (inStateGuard) throw Error("STATE", "state guard cannot access transport capability");
             EnsureReadable(receiver);
@@ -366,6 +367,38 @@ public static partial class OresStructuredParser
                     Expect("("); Expect(")");
                     return new Value(new NominalType("Future", HttpExchange), Access.Owned,
                         receiver.Code + ".AcceptAsync()");
+                case "serve":
+                {
+                    if (method!.Owner is null || method.MutableReceiver || inStateGuard)
+                        throw Error("HTTP", "serve requires a read-receiver supervisor method");
+                    Expect("(");
+                    Value dispatcher = Expression();
+                    if (dispatcher.Binding != selfBinding || dispatcher.Type.Name != method.Owner ||
+                        dispatcher.Mode != Access.Borrow || receiver.Binding != selfBinding)
+                        throw Error("HTTP", "serve requires the supervisor's own listener and callback receiver");
+                    Expect(",");
+                    string callbackLiteral = ReadTextLiteral();
+                    using JsonDocument callbackName = JsonDocument.Parse(callbackLiteral);
+                    string selected = callbackName.RootElement.GetString()!;
+                    Class owner = classes[method.Owner];
+                    if (!owner.Methods.TryGetValue(selected, out List<Method>? methods) ||
+                        methods.SingleOrDefault(candidate => !candidate.Static && !candidate.MutableReceiver &&
+                            candidate.Parameters.Count == 1 && candidate.Parameters[0].Type == HttpExchange &&
+                            candidate.Parameters[0].Mode == ParameterMode.Take && candidate.Result.Void) is not { } callback)
+                        throw Error("HTTP", "serve callback must consume one HttpExchange and return void");
+                    Expect(",");
+                    Value lanes = Expression(expected: Int);
+                    RequireType(lanes, Int);
+                    Expect(")");
+                    bool parking = parksForOutput.Contains(callback);
+                    string call = $"{dispatcher.Code}.{CallableCode(callback)}(__exchange" +
+                        (parking ? ", null)" : ")");
+                    string adapter = callback.Suspend || parking
+                        ? $"__exchange => {call}"
+                        : $"__exchange => {{ {call}; return Task.CompletedTask; }}";
+                    return new Value(ResponseFuture, Access.Owned,
+                        $"{receiver.Code}.ServeAsync({adapter}, {lanes.Code})");
+                }
                 case "shutdown":
                 {
                     string timeout = Arguments([new Parameter("timeout", Int, ParameterMode.Value)]);
@@ -382,7 +415,8 @@ public static partial class OresStructuredParser
             NominalType? propertyType = member switch
             {
                 "method" or "target" or "operation_id" or "request_id" or "server_timing" => Text,
-                "path_size" or "pipeline_id" or "contract_id" => Int,
+                "path_size" or "pipeline_id" or "contract_id" or "admitted_ns" or "http_queued_ns" or
+                    "accept_ready_ns" or "move_to_claim_ns" => Int,
                 "can_respond" => Bool,
                 _ => null
             };
@@ -393,6 +427,8 @@ public static partial class OresStructuredParser
                     "method" => "Method", "target" => "Target", "operation_id" => "OperationId",
                     "path_size" => "PathSize", "pipeline_id" => "PipelineId", "contract_id" => "ContractId",
                     "can_respond" => "CanRespond", "request_id" => "RequestId", "server_timing" => "ServerTiming",
+                    "admitted_ns" => "AdmittedNs", "http_queued_ns" => "HttpQueuedNs",
+                    "accept_ready_ns" => "AcceptReadyNs", "move_to_claim_ns" => "MoveToClaimNs",
                     _ => throw Error("HTTP", "unknown exchange property")
                 };
                 return new Value(propertyType, Access.Value, receiver.Code + "." + property);
