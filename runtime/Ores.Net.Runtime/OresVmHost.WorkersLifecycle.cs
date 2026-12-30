@@ -10,8 +10,31 @@ public sealed partial class OresVmHost
         Func<long, long> receive, Action<long> write, Action<string> observe) =>
         RunUnderWorkersAsync(actorName, serial, input, receive, write, observe, false);
 
-    public static async Task RunUnderWorkersAsync(string actorName, bool serial, long input,
-        Func<long, long> receive, Action<long> write, Action<string> observe, bool forwardToSibling)
+    public static Task RunUnderWorkersAsync(string actorName, bool serial, long input,
+        Func<long, long> receive, Action<long> write, Action<string> observe, bool forwardToSibling) =>
+        RunWorkersCoreAsync(actorName, serial, input, receive, write, observe, forwardToSibling, null);
+
+    // A single serial actor keeps its state block and reservation across turns.
+    // Copy the bounded plan before admission so host mutation cannot change it.
+    public static Task RunSerialCounterAsync(string actorName, long initial, long[] inputs,
+        Action<long> write, Action<string> observe)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        if (initial < 0 || inputs.Length is < 1 or > 64)
+            throw new ArgumentOutOfRangeException(nameof(inputs));
+        long[] plan = (long[])inputs.Clone();
+        long sum = initial;
+        foreach (long amount in plan)
+        {
+            if (amount < 0) throw new ArgumentOutOfRangeException(nameof(inputs));
+            sum = checked(sum + amount);
+        }
+        return RunWorkersCoreAsync(actorName, true, initial, static x => x, write, observe, false, plan);
+    }
+
+    private static async Task RunWorkersCoreAsync(string actorName, bool serial, long input,
+        Func<long, long> receive, Action<long> write, Action<string> observe,
+        bool forwardToSibling, long[]? plan)
     {
         ArgumentNullException.ThrowIfNull(receive);
         ArgumentNullException.ThrowIfNull(write);
@@ -34,7 +57,7 @@ public sealed partial class OresVmHost
             try
             {
                 var scheduler = host.CreateTrustedScheduler();
-                ActorStateField[] fields = [new(ActorStateScalarKind.Int64)];
+                ActorStateField[] fields = [new(ActorStateScalarKind.Int64, plan is null ? 0 : input)];
                 string layout = BuildActorStateLayoutIdentity(actorName, fields);
                 var children = new ActorTicket[count];
                 var addresses = new ActorRef[count];
@@ -51,12 +74,9 @@ public sealed partial class OresVmHost
                         addresses[i] = scheduler.Address(tenant, child);
                         observe(serial ? "ready Serial" : "ready Concurrent");
                     }
-                    long value = input;
-                    for (int i = 0; i < count; i++)
+                    async Task<long> Turn(int i, long value)
                     {
                         var child = children[i];
-                        // Forward only the scalar through a fresh mailbox copy. The first
-                        // actor's heap and admission permit are gone before the next send.
                         byte[] message = new byte[8];
                         BinaryPrimitives.WriteInt64LittleEndian(message, value);
                         host.SendActor(tenant, child, addresses[i], message);
@@ -65,11 +85,12 @@ public sealed partial class OresVmHost
                         long? reply = null;
                         try
                         {
-                            await scheduler.RunPumpAsync(tenant, child, layout, (_, payload) =>
+                            await scheduler.RunPumpAsync(tenant, child, layout, (scope, payload) =>
                             {
                                 if (payload.Length != 8 || reply.HasValue)
                                     throw new InvalidOperationException("invalid lifecycle input");
-                                reply = receive(BinaryPrimitives.ReadInt64LittleEndian(payload.Span));
+                                long amount = BinaryPrimitives.ReadInt64LittleEndian(payload.Span);
+                                reply = plan is null ? receive(amount) : scope.AddInt64(0, amount);
                                 end.Cancel();
                                 return null;
                             }, _ => throw new InvalidOperationException("unexpected receipt"),
@@ -78,12 +99,31 @@ public sealed partial class OresVmHost
                         }
                         catch (OperationCanceledException e) when
                             (end.IsCancellationRequested && e.CancellationToken == end.Token) { }
-                        value = reply ?? throw new InvalidOperationException("missing actor output");
+                        return reply ?? throw new InvalidOperationException("missing actor output");
+                    }
+
+                    long value = input;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var child = children[i];
+                        if (plan is null)
+                            value = await Turn(i, value).ConfigureAwait(false);
+                        else
+                        {
+                            foreach (long amount in plan)
+                            {
+                                write(await Turn(i, amount).ConfigureAwait(false));
+                                observe("output");
+                            }
+                        }
                         host.RetireActor(tenant, child);
                         stopped++;
                     }
-                    write(value);
-                    observe("output");
+                    if (plan is null)
+                    {
+                        write(value);
+                        observe("output");
+                    }
                 }
                 finally
                 {
