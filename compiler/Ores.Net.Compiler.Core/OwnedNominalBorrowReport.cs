@@ -308,6 +308,7 @@ public static partial class OresStructuredParser
 
             private static string LocalCode(string message, string? lastOp)
             {
+                if (message.StartsWith("NET_NOMINAL_MUTABILITY:", StringComparison.Ordinal)) return "E_MUTABILITY";
                 if (message.StartsWith("NET_NOMINAL_MOVED:", StringComparison.Ordinal)) return "E_MOVED";
                 if (message.StartsWith("NET_NOMINAL_LIFETIME:", StringComparison.Ordinal)) return "E_LIFETIME";
                 if (message.StartsWith("NET_NOMINAL_BORROW:", StringComparison.Ordinal) ||

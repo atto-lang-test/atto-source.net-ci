@@ -1855,7 +1855,8 @@ public static partial class OresStructuredParser
         private string LocalDeclaration()
         {
             bool mutable = Take("let");
-            if (!mutable && !Take("val")) Expect("const");
+            bool val = !mutable && Take("val");
+            if (!mutable && !val) Expect("const");
             bool mutQualifier = Take("mut");
             NominalType? annotation = null;
             string name;
@@ -1884,8 +1885,12 @@ public static partial class OresStructuredParser
                 throw Error("OWNERSHIP", "owning local requires new, share! or take!; implicit alias denied");
             if (borrowed && value.Binding is null)
                 throw Error("BORROW", "loan from a temporary cannot escape its expression");
-            bool writable = !type.Shared && (owner || borrowed && value.Writable);
-            if (mutQualifier && !writable)
+            // Local binding capability table v2: let controls root replacement.
+            // val requests const mut. Neither ownership nor a new binding alone
+            // grants write access through const, plain let, or a read loan.
+            bool writable = (val || mutQualifier) && !type.Shared &&
+                (owner || borrowed && value.Writable);
+            if (mutQualifier && type.Owned && !writable)
                 throw Error("BORROW", "mutable local qualifier requires writable authority");
             Expect(";");
             if (borrowed)
@@ -1913,6 +1918,8 @@ public static partial class OresStructuredParser
                     : Prefix();
             }
             finally { parsingAssignmentTarget = false; }
+            if (!place.Rebind && place.Path.Length != 0 && place.Binding is { Owns: true, Writable: false })
+                throw Error("MUTABILITY", "interior assignment requires writable referent authority");
             if (!place.Rebind)
                 throw Error("OWNERSHIP", "assignment requires a rebindable place");
             if (HasConflictingLoan(place, mutable: true))
