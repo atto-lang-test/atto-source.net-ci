@@ -584,6 +584,11 @@ public static partial class OresStructuredParser
                 if (!Take(":")) Expect("->");
                 result = ReadType();
             }
+            // This nominal profile has no retained exclusive-loan proof for
+            // an asynchronous invocation or a returned continuation. A plain
+            // borrow! at the callsite cannot grant either lifetime.
+            if ((suspend || result.Future) && parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow))
+                throw Error("BORROW", "suspended or Future-returning callable cannot retain an exclusive formal loan");
             bool stateRead = false, stateWrite = false;
             if (Take("using"))
             {
@@ -1270,6 +1275,8 @@ public static partial class OresStructuredParser
                 ? Bind("_actor_mail", localActor ? LocalActorContextType : HttpMail, false, false) : null;
             string staticPart = declaration.Owner is null || declaration.Static ? "static " : "";
             bool parks = parksForOutput.Contains(declaration);
+            if (parks && declaration.Parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow))
+                throw Error("BORROW", "implicit stdout parking cannot retain an exclusive formal loan");
             bool asyncMethod = localActor && InStageActor && declaration.Suspend ||
                 declaration.ActorKey is null && (declaration.Suspend || parks) ||
                 declaration.ActorKey is not null && !localActor && !declaration.ActorHook &&
@@ -1863,14 +1870,14 @@ public static partial class OresStructuredParser
             LeaveScope();
         }
 
-        private Value Expression(int precedence = 0, NominalType? expected = null)
+        private Value Expression(int precedence = 0, NominalType? expected = null, ParameterMode? argumentMode = null)
         {
             if (++depth > MaxDepth) throw Error("LIMIT", "expression nesting");
             NominalType? previousExpected = expectedExpression;
             expectedExpression = expected;
             try
             {
-                Value left = Prefix();
+                Value left = Prefix(argumentMode);
                 EnsureReadable(left);
                 while (OperatorPriority(NominalOperator()) is int priority && priority > precedence)
                 {
@@ -1890,11 +1897,11 @@ public static partial class OresStructuredParser
                 {
                     RequireType(left, Bool);
                     Dictionary<Binding, BindingLiveness> before = LiveBindings();
-                    Value yes = Expression(expected: expected);
+                    Value yes = Expression(expected: expected, argumentMode: argumentMode);
                     Expect(":");
                     Dictionary<Binding, BindingLiveness> afterYes = LiveBindings();
                     Restore(before);
-                    Value no = Expression(expected: expected ?? yes.Type);
+                    Value no = Expression(expected: expected ?? yes.Type, argumentMode: argumentMode);
                     RequireType(no, yes.Type);
                     if (yes.Mode != no.Mode && yes.Type.Owned)
                         throw Error("OWNERSHIP", "conditional arms have differing ownership modes");
@@ -1937,8 +1944,10 @@ public static partial class OresStructuredParser
             _ => null
         };
 
-        private Value Prefix()
+        private Value Prefix(ParameterMode? argumentMode = null)
         {
+            if (Current.Text == "mut")
+                throw Error("BORROW", "E_CALLSITE_MUT_REQUIRES_BORROW: mut is a declaration qualifier; use borrow! at the callsite");
             if (Take("trap!")) return ReadTrapExpression();
             if (Take("try"))
             {
@@ -2026,14 +2035,12 @@ public static partial class OresStructuredParser
                 return new Value(operand.Type, Access.Owned, $"OwnedMove.Take(ref {operand.Code})",
                     Writable: !operand.Type.Shared);
             }
-            if (Current.Text is "borrow!" or "mut")
+            if (Take("borrow!"))
             {
-                bool writable = Take("mut");
-                if (!writable)
-                {
-                    Expect("borrow!");
-                    writable = Take("mut");
-                }
+                // Lexical loans keep their explicit qualifier. At a call, the
+                // already resolved formal can also direct a plain borrow! to
+                // request exclusive authority from an existing writable place.
+                bool writable = Take("mut") || argumentMode == ParameterMode.MutBorrow;
                 Value operand;
                 if (!writable) guardReadBorrowDepth++;
                 try { operand = Prefix(); }
@@ -2054,14 +2061,14 @@ public static partial class OresStructuredParser
                 EnsureReadable(operand);
                 return new Value(operand.Type, Access.Value, operand.Code);
             }
-            return Postfix(Primary());
+            return Postfix(Primary(argumentMode));
         }
 
-        private Value Primary()
+        private Value Primary(ParameterMode? argumentMode = null)
         {
             if (Take("("))
             {
-                Value result = Expression(expected: expectedExpression);
+                Value result = Expression(expected: expectedExpression, argumentMode: argumentMode);
                 Expect(")");
                 return result with { Code = "(" + result.Code + ")" };
             }
@@ -2689,7 +2696,7 @@ public static partial class OresStructuredParser
                     {
                         if (actual.Count >= formal.Count) throw Error("CALL", "too many arguments");
                         Parameter parameter = formal[actual.Count];
-                        Value value = Expression(expected: parameter.Type);
+                        Value value = Expression(expected: parameter.Type, argumentMode: parameter.Mode);
                         value = CheckArgument(value, parameter.Type, parameter.Mode);
                         if (parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow)
                             Borrow(value, parameter.Mode == ParameterMode.MutBorrow);

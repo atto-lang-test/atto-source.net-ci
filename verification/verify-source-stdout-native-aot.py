@@ -52,8 +52,8 @@ pub susp fnc main(): void {
       await request.respond(200, "text/plain", "stop");
       break;
     fi
-    if request.target eq "/loud" do loud.dispatch(mut request);
-    else quiet.dispatch(mut request);
+    if request.target eq "/loud" do loud.dispatch(borrow! request);
+    else quiet.dispatch(borrow! request);
     fi
   }
   await server.shutdown(1000);

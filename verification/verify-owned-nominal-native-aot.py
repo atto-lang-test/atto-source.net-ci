@@ -17,6 +17,33 @@ TWO = """
     val Shared<Witness> b = share! new Witness();
 """
 POSITIVE = {
+    "directed-mut-formal-borrow": """
+        define class Cell as pub let int value = 0; end
+        define class Pair as
+            pub val mut Cell left;
+            pub val mut Cell right;
+            pub constructor(take! Cell left, take! Cell right) {
+                self.left = take! left;
+                self.right = take! right;
+            }
+            pub change(Cell mut target, int value): void {
+                set target.value <- value;
+            }
+        end
+        fnc set_value(mut Cell cell, int value): void {
+            set cell.value <- value;
+        }
+        fnc sum(Cell left, mut Cell right): int {
+            set_value(borrow! right, 22);
+            return left.value + right.value;
+        }
+        pub fnc main(): int {
+            val pair = new Pair(new Cell(), new Cell());
+            val other = new Pair(new Cell(), new Cell());
+            other.change(borrow! pair.left, 20);
+            return sum(borrow! pair.left, borrow! pair.right);
+        }
+    """,
     "homogeneous-tuple-projection": """
         fnc selector(): int { return 1; }
         pub fnc main(): int {
@@ -99,6 +126,54 @@ POSITIVE = {
     """,
 }
 NEGATIVE = {
+    "directed-borrow-suspended-escape-denied": ("""
+        define class Cell as pub let int value = 0; end
+        susp fnc delayed(mut Cell cell): int { return cell.value; }
+        pub susp fnc main(): int {
+            val cell = new Cell();
+            val pending = delayed(borrow! cell);
+            set cell.value <- 1;
+            return await pending;
+        }
+    """, "BORROW"),
+    "bare-mut-callsite": ("""
+        define class Cell as pub let int value = 0; end
+        fnc write(mut Cell cell): void { set cell.value <- 1; }
+        pub fnc main(): int {
+            val cell = new Cell();
+            write(mut cell);
+            return cell.value;
+        }
+    """, "BORROW"),
+    "directed-borrow-readonly": ("""
+        define class Cell as pub let int value = 0; end
+        fnc write(mut Cell cell): void { set cell.value <- 1; }
+        fnc bad(Cell cell): void { write(borrow! cell); }
+        pub fnc main(): int { return 42; }
+    """, "BORROW"),
+    "directed-borrow-overlapping-formals": ("""
+        define class Cell as pub let int value = 0; end
+        fnc bad(mut Cell left, Cell right): int { return right.value; }
+        pub fnc main(): int {
+            val cell = new Cell();
+            return bad(borrow! cell, borrow! cell);
+        }
+    """, "BORROW"),
+    "directed-borrow-active-read-loan": ("""
+        define class Cell as pub let int value = 0; end
+        fnc write(mut Cell cell): void { set cell.value <- 1; }
+        pub fnc main(): int {
+            val cell = new Cell();
+            val reader = borrow! cell;
+            write(borrow! cell);
+            return reader.value;
+        }
+    """, "BORROW"),
+    "directed-borrow-consume-denied": ("""
+        define class Cell as pub let int value = 0; end
+        fnc escape(mut Cell cell): Cell { return take! cell; }
+        pub fnc main(): int { return 42; }
+    """, "OWNERSHIP"),
     "heterogeneous-dynamic-tuple": ("pub fnc main(): int { val product = Tuple.of(1, true); return product[0]; }", "TYPE"),
     "scalar-identity": ("pub fnc main(): int { if 1 is 1 do return 42; fi return 0; }", "IDENTITY"),
     "value-equality": (WITNESS + "pub fnc main(): int {" + TWO +
@@ -353,6 +428,8 @@ pub fnc main(): int {
         for name, (source, diagnostic) in NEGATIVE.items():
             result = compile_source(name, source)
             assert result.returncode != 0 and f"NET_NOMINAL_{diagnostic}" in result.stderr, (name, result.stderr)
+            if name == "bare-mut-callsite":
+                assert "E_CALLSITE_MUT_REQUIRES_BORROW" in result.stderr, result.stderr
             assert not generated.exists(), name
     print(f"ATTO_NET_OWNED_NOMINAL_NATIVE_AOT_PASS positives={len(POSITIVE) + 1} negatives={len(NEGATIVE) + 2}")
 
