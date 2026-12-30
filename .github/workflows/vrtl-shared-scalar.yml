@@ -60,7 +60,7 @@ jobs:
             grep -F "$diagnostic" "$work/$label.stderr"
           }
           reject_stage0 "$negative" unknown 'E_SYMBOL: undeclared_value'
-          reject_stage0 "$work/main.atto" stage0-vrtl 'E_LEX: unsupported source character at 281'
+          reject_stage0 "$work/main.atto" stage0-vrtl 'E_LEX: unsupported source character at 516'
           echo 'VRTL_STAGE0_EXPECTED_REJECT no_artifact=true supported=false'
           # A real stage0 scalar positive proves the failure is not a dead compiler.
           mkdir -p artifacts

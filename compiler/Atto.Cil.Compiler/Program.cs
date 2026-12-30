@@ -8,13 +8,124 @@ using System.Text;
 
 namespace Atto.Cil.Compiler;
 
-internal sealed class CompilerError(string code, string message) : Exception(message)
+internal sealed class CompilerError(string code, string message, string? unresolvedValue = null) : Exception(message)
 {
     internal string Code { get; } = code;
+    // Resolver-owned detail, never reconstructed from legacy error text.
+    internal string? UnresolvedValue { get; } = unresolvedValue;
 }
+// Bounded custom-delimiter reader for direct stdio values only.
+internal static class PipeTemplateTextV1
+{
+    internal static bool HasOpener(string source, int at) =>
+        source.AsSpan(at).StartsWith("@|", StringComparison.Ordinal) ||
+        source.AsSpan(at).StartsWith("@@", StringComparison.Ordinal);
+
+    internal static (int End, string Text, List<string> Segments, List<Expression> Holes) Read(string source, int start)
+    {
+        int i = start + 2;
+        string tag = "";
+        if (!HasOpener(source, start)) throw new CompilerError("E_PIPE_TEMPLATE_OPENER", "expected template opener");
+        if (source[start + 1] == '@')
+        {
+            int from = i;
+            while (i < source.Length && source[i] != '|')
+            {
+                if (source[i] < '!' || source[i] > '~' || source[i] == '\\')
+                    throw new CompilerError("E_PIPE_TEMPLATE_TAG_CHAR", "invalid template tag");
+                if (i - from == 64) throw new CompilerError("E_PIPE_TEMPLATE_FENCE_LIMIT", "tag exceeds 64 bytes");
+                i++;
+            }
+            if (i == source.Length || i == from) throw new CompilerError("E_PIPE_TEMPLATE_OPENER", "missing template tag or delimiter");
+            tag = source[from..i++];
+        }
+        string close = tag + "|", escapedClose = tag + "\\|";
+        var value = new StringBuilder();
+        List<string> segments = [];
+        List<Expression> holes = [];
+        while (i < source.Length)
+        {
+            if (source.AsSpan(i).StartsWith(close, StringComparison.Ordinal))
+            {
+                var text = value.ToString();
+                segments.Add(text);
+                int bytes = segments.Sum(v => Encoding.UTF8.GetByteCount(v));
+                if (bytes > 4096)
+                    throw new CompilerError("E_LIMIT", "template text exceeds 4096 UTF-8 bytes");
+                if (holes.Count != 0 && bytes + 20 * holes.Count > 256)
+                    throw new CompilerError("E_PIPE_TEMPLATE_BUDGET", "dynamic template exceeds 256 UTF-8 bytes");
+                return (i + close.Length, text, segments, holes);
+            }
+            if (tag.Length != 0 && source.AsSpan(i).StartsWith(escapedClose, StringComparison.Ordinal))
+            { value.Append(close); i += escapedClose.Length; continue; }
+            char c = source[i];
+            if (c == '\\' && i + 1 < source.Length && source[i + 1] is '\\' or '|' or '$')
+            { value.Append(source[i + 1]); i += 2; continue; }
+            if (source.AsSpan(i).StartsWith("$" + "{", StringComparison.Ordinal))
+            {
+                if (holes.Count == 8)
+                    throw new CompilerError("E_PIPE_TEMPLATE_BUDGET", "eight dynamic holes maximum");
+                i += 2;
+                while (i < source.Length && source[i] is ' ' or '\t') i++;
+                int from = i;
+                if (i == source.Length || !(char.IsAsciiLetter(source[i]) || source[i] == '_'))
+                    throw new CompilerError("E_PIPE_TEMPLATE_INTERPOLATION_UNSUPPORTED", "bound i64 identifier required");
+                i++;
+                while (i < source.Length && (char.IsAsciiLetterOrDigit(source[i]) || source[i] == '_'))
+                {
+                    if (i - from == 64)
+                        throw new CompilerError("E_PIPE_TEMPLATE_INTERPOLATION_UNSUPPORTED", "identifier too long");
+                    i++;
+                }
+                string name = source[from..i];
+                while (i < source.Length && source[i] is ' ' or '\t') i++;
+                Expression hole = new Arg(name);
+                if (i < source.Length && source[i] is '+' or '-')
+                {
+                    string op = source[i++].ToString();
+                    while (i < source.Length && source[i] is ' ' or '\t') i++;
+                    int digits = i;
+                    while (i < source.Length && char.IsAsciiDigit(source[i]))
+                    {
+                        if (i - digits == 19)
+                            throw new CompilerError("E_PIPE_TEMPLATE_INTERPOLATION_UNSUPPORTED", "i64 literal limit");
+                        i++;
+                    }
+                    string raw = source[digits..i];
+                    if (raw.Length == 0 || (raw.Length > 1 && raw[0] == '0') ||
+                        !long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out long n))
+                        throw new CompilerError("E_PIPE_TEMPLATE_INTERPOLATION_UNSUPPORTED", "canonical nonnegative i64 literal required");
+                    hole = new Binary(op, hole, new Literal(n));
+                    while (i < source.Length && source[i] is ' ' or '\t') i++;
+                }
+                if (i == source.Length || source[i++] != '}')
+                    throw new CompilerError("E_PIPE_TEMPLATE_INTERPOLATION_UNSUPPORTED", "bound i64 identifier or checked +/- literal required");
+                segments.Add(value.ToString());
+                value.Clear();
+                holes.Add(hole);
+                continue;
+            }
+            if (char.IsHighSurrogate(c) && i + 1 < source.Length && char.IsLowSurrogate(source[i + 1]))
+            {
+                var category = CharUnicodeInfo.GetUnicodeCategory(source, i);
+                if (category is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)
+                    throw new CompilerError("E_SOURCE", "unsafe template source scalar");
+                value.Append(c).Append(source[i + 1]); i += 2; continue;
+            }
+            if ((char.IsControl(c) && c is not ('\t' or '\r' or '\n')) ||
+                char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.Surrogate or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)
+                throw new CompilerError("E_SOURCE", "unsafe template source scalar");
+            value.Append(c); i++;
+        }
+        throw new CompilerError("E_PIPE_TEMPLATE_UNTERMINATED", "missing exact template closing delimiter");
+    }
+}
+
 internal abstract record Expression;
 internal sealed record Literal(long Number) : Expression;
 internal sealed record BoolLiteral(bool Value) : Expression;
+internal sealed record ValueIf(Expression Condition, Expression Yes, Expression No) : Expression;
+internal sealed record ArmLet(string Name, Expression Init, Expression Body) : Expression;
 internal sealed record BooleanNot(Expression Value) : Expression;
 internal sealed record Sequence(List<Expression> Items) : Expression;
 internal sealed record Arg(string Name) : Expression;
@@ -34,7 +145,9 @@ internal sealed record ValueMatch(Expression Subject, List<ValueArm> Arms) : Exp
 internal abstract record Statement;
 internal sealed record LocalBinding(string Name, Expression Initializer) : Statement;
 internal sealed record PrintLine(Expression Value) : Statement;
-internal sealed record PrintRecord(string Text) : Statement;
+internal enum StdioTarget { Stdout, Stderr, Metadata }
+internal sealed record PrintRecord(string Text, StdioTarget Target = StdioTarget.Stdout) : Statement;
+internal sealed record PrintTemplateRecord(List<string> Segments, List<Expression> Holes, bool Newline) : Statement;
 internal sealed record MutablePointerCall(string Helper, string Storage, Expression? Scalar = null) : Statement;
 internal sealed record ReturnStmt(Expression Value) : Statement;
 internal sealed record ConditionalReturnStmt(Expression Condition, Expression Value) : Statement;
@@ -46,7 +159,7 @@ internal sealed record TypedIfStmt(Expression Condition, List<Statement> Yes, Li
         body.Count != 0 && (body[^1] is ReturnStmt || body[^1] is TypedIfStmt { Terminal: true });
 }
 // Signed i64 guest results; bool is internal to guards.
-internal enum CheckedType { Int, Bool, Void }
+internal enum CheckedType { Int, Bool, Void, Float }
 internal sealed record Function(string Name, List<string> Args,
     CheckedType ReturnType, List<Statement> Body, long? MutableWrite = null, bool MutableScalar = false, bool CompilerGenerated = false, PointPlacement? Placement = null, IReadOnlyList<CheckedType>? ParameterTypes = null)
 {
@@ -215,6 +328,19 @@ internal sealed class Parser
         return name;
     }
     internal IReadOnlyList<string> CountedTokens => _tokens;
+    internal bool OriginalPortableShape(out string subject, out int offset)
+    {
+        subject = ""; offset = 0;
+        if (!_originalTokenStream || _tokens.Count != 13) return false;
+        string[] expected = ["pub", "fnc", "main", "(", ")", ":", "int", "{", "return", "", ";", "}", "<eof>"];
+        for (int i = 0; i < expected.Length; i++)
+            if (i != 9 && _tokens[i] != expected[i]) return false;
+        subject = _tokens[9]; offset = _offsets[9];
+        return (PortableDiagnosticCheck.Identifier(subject) ||
+            (subject.Length > 0 && subject.All(ch => ch is >= '0' and <= '9'))) &&
+            offset >= 0 && offset + subject.Length <= _source.Length &&
+            _source.AsSpan(offset, subject.Length).SequenceEqual(subject.AsSpan());
+    }
     internal Parser(string source, bool countedReady = false, bool typedScalar = false)
     {
         _source = source;
@@ -227,6 +353,13 @@ internal sealed class Parser
         for (int j = 0; j < source.Length; j++)
         {
             char c = source[j];
+            if (!inString && !inComment && PipeTemplateTextV1.HasOpener(source, j))
+            {
+                if (typedScalar || countedReady)
+                    throw new CompilerError("E_PIPE_TEMPLATE_BACKEND_UNSUPPORTED", "template unavailable in selected profile");
+                j = PipeTemplateTextV1.Read(source, j).End - 1;
+                continue;
+            }
             if (char.IsHighSurrogate(c) && j + 1 < source.Length &&
                 char.IsLowSurrogate(source[j + 1]) && inString && !escaped)
             {
@@ -267,7 +400,9 @@ internal sealed class Parser
             if (c > 127 && !(c == '•' && !typedScalar && !countedReady))
                 throw new CompilerError("E_SOURCE", "non-ASCII program token");
             int start = i++;
-            if (c == '"' && !typedScalar && !countedReady)
+            if (!typedScalar && !countedReady && PipeTemplateTextV1.HasOpener(source, start))
+                i = PipeTemplateTextV1.Read(source, start).End;
+            else if (c == '"' && !typedScalar && !countedReady)
             {
                 bool closed = false;
                 while (i < source.Length)
@@ -282,7 +417,7 @@ internal sealed class Parser
             else if (c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or '_')
                 while (i < source.Length && (source[i] is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_')) i++;
             else if (c is >= '0' and <= '9')
-                while (i < source.Length && source[i] is >= '0' and <= '9') i++;
+                while (i < source.Length && (source[i] is >= '0' and <= '9' || (countedReady && source[i] == '_'))) i++;
             else if (c == '-' && i < source.Length && source[i] == '>') i++;
             else if (c is '=' or '>' && i < source.Length && source[i] == '=') i++;
             else if (!typedScalar && !countedReady && _tokens.Count >= 2 && _tokens[0] == "const" && _tokens[1] == "Pattern" &&
@@ -294,7 +429,7 @@ internal sealed class Parser
             else if (c == '<' && i < source.Length && source[i] == '|') i++;
             // Tokenize < so unsupported nominal ADT patterns reach the
             // typed E_UNSUPPORTED_TYPE gate; it is not a scalar operator.
-            else if (!"(){}:;,+-*/^<>=.!".Contains(c) &&
+            else if (!"(){}:;,+-*/^<>=.!".Contains(c) && !(typedScalar && c == '?') &&
                 !(!typedScalar && !countedReady && (c == '|' || c == '•')))
                 throw new CompilerError("E_LEX", $"unsupported source character at {start}");
             // Only the contiguous seq! spelling is a sequence marker.
@@ -303,7 +438,17 @@ internal sealed class Parser
                 && i < source.Length && source[i] == '!'
                 && (i + 1 == source.Length || source[i + 1] != '='))
                 i++;
-            _tokens.Add(source[start..i]);
+            string rawToken = source[start..i];
+            if (countedReady && char.IsAsciiDigit(c))
+            {
+                if (rawToken.Length > 64) throw new CompilerError("E_COUNTED_READY_PROFILE", "integer literal limit");
+                for (int j = 0; j < rawToken.Length; j++)
+                    if (rawToken[j] == '_' && (j == 0 || j + 1 == rawToken.Length ||
+                        !char.IsAsciiDigit(rawToken[j-1]) || !char.IsAsciiDigit(rawToken[j+1])))
+                        throw new CompilerError("E_COUNTED_READY_PROFILE", "invalid integer literal separator");
+                rawToken = rawToken.Replace("_", "", StringComparison.Ordinal);
+            }
+            _tokens.Add(rawToken);
             _offsets.Add(start);
             if (_tokens.Count > 8192) throw new CompilerError("E_LIMIT", "8192 token limit");
         }
@@ -503,24 +648,104 @@ internal sealed class Parser
     // invokes the legacy rewrite adapters nor extends their admission.
     internal List<Function> ParseTypedScalar()
     {
+        // Closed file-local aliases are resolved before constructing any
+        // callable signature. The ordinary typed CIL checker still owns all
+        // argument, condition and return checks.
+        Dictionary<string, string> aliases = new(StringComparer.Ordinal);
+        Dictionary<string, CheckedType> resolved = new(StringComparer.Ordinal);
+        bool AliasName(string name) => name.Length is > 0 and <= 64
+            && name[0] is >= 'A' and <= 'Z'
+            && name.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')
+            && name is not ("Int" or "Integer" or "Bool" or "Boolean" or "String" or "Float"
+                or "Double" or "Array" or "Pair" or "Tuple" or "Record" or "Map" or "Option"
+                or "Result" or "Future" or "Task" or "ActorRef" or "RawPointer" or "Storage" or "Mutex");
+        while (Eat("denote"))
+        {
+            Require("type");
+            if (aliases.Count >= 64) throw new CompilerError("E_DENOTE_LIMIT", "64 aliases");
+            string name = Peek;
+            if (!AliasName(name)) throw new CompilerError("E_DENOTE_NAME", "expected scalar alias name");
+            _position++;
+            Require("=");
+            string target = Peek;
+            if (target != "int" && target != "bool" && !AliasName(target))
+                throw new CompilerError("E_DENOTE_UNKNOWN", "expected scalar target");
+            _position++;
+            Require(";");
+            if (!aliases.TryAdd(name, target))
+                throw new CompilerError("E_DENOTE_DUPLICATE", name);
+        }
+        foreach (string root in aliases.Keys)
+        {
+            HashSet<string> seen = new(StringComparer.Ordinal);
+            string cursor = root;
+            while (cursor != "int" && cursor != "bool")
+            {
+                if (!seen.Add(cursor)) throw new CompilerError("E_DENOTE_CYCLE", root);
+                if (!aliases.TryGetValue(cursor, out string? next))
+                    throw new CompilerError("E_DENOTE_UNKNOWN", cursor);
+                cursor = next;
+            }
+            resolved.Add(root, cursor == "int" ? CheckedType.Int : CheckedType.Bool);
+        }
         CheckedType Type()
         {
             if (Eat("int")) return CheckedType.Int;
             if (Eat("bool")) return CheckedType.Bool;
-            throw new CompilerError("E_TYPE", "expected int or bool");
+            if (resolved.TryGetValue(Peek, out CheckedType type))
+            {
+                _position++;
+                return type;
+            }
+            throw new CompilerError("E_TYPE", "expected int, bool or resolved scalar alias");
         }
         string Identifier()
         {
             string n = Name();
-            if (n is "if" or "then" or "fi" or "else" or "eq" or "neq" or "and" or "or" or "not" or "loop" or "while" or "do" or "done")
+            if (n is "if" or "ifnot" or "unless" or "elif" or "then" or "fi" or "else" or "eq" or "neq" or "and" or "or" or "not" or "loop" or "while" or "do" or "done")
                 throw new CompilerError("E_NAME", "reserved typed scalar token");
             return n;
+        }
+        Expression Arm(int depth)
+        {
+            if (depth > 16) throw new CompilerError("E_LIMIT", "typed arm depth");
+            if (Peek is "else" or "elif" or "fi" or "return" or "do" or "let" or "set")
+                throw new CompilerError("E_VALUE_ARM", "expected a pure tail expression");
+            if (Eat("const"))
+            {
+                Require("int");
+                string key = Identifier();
+                Require("="); var init = Expr(0, depth); Require(";");
+                return new ArmLet(key, init, Arm(depth + 1));
+            }
+            var value = Expr(0, depth);
+            if (Eat(",")) return new Sequence([value, Arm(depth + 1)]);
+            if (Eat(";") && Peek is not ("else" or "elif" or "fi"))
+                return new Sequence([value, Arm(depth + 1)]);
+            return value;
+        }
+        Expression Chain(int depth, bool invert)
+        {
+            if (depth > 16) throw new CompilerError("E_LIMIT", "typed conditional depth");
+            var condition = Expr(0, depth);
+            if (invert) condition = new BooleanNot(condition);
+            Require("then");
+            var yes = Arm(depth);
+            if (Eat("elif")) return new ValueIf(condition, yes, Chain(depth + 1, false));
+            Require("else");
+            return new ValueIf(condition, yes, Arm(depth));
         }
         Expression Expr(int min, int depth)
         {
             if (depth > 16) throw new CompilerError("E_LIMIT", "typed expression nesting");
             Expression left;
-            if (Eat("(")) { left = Expr(0, depth + 1); Require(")"); }
+            if (Peek is "if" or "ifnot" or "unless")
+            {
+                bool invert = Peek != "if"; _position++;
+                left = Chain(depth + 1, invert);
+                Require("fi");
+            }
+            else if (Eat("(")) { left = Expr(0, depth + 1); Require(")"); }
             else if (Eat("!")) left = new BooleanNot(Expr(50, depth + 1));
             else if (Eat("-"))
             {
@@ -559,6 +784,11 @@ internal sealed class Parser
                     "||" => 1, "&&" => 2, "eq" or "==" or "neq" or "!=" => 3,
                     "<" or "<=" or ">" or ">=" => 4, "+" or "-" => 10, "*" or "/" => 20, _ => -1
                 };
+                if (min == 0 && Eat("?"))
+                {
+                    var yes = Expr(0, depth + 1); Require(":");
+                    return new ValueIf(left, yes, Expr(0, depth + 1));
+                }
                 if (precedence < min) return left;
                 string op = Peek; _position++;
                 left = new Binary(op, left, Expr(precedence + 1, depth + 1));
@@ -577,20 +807,49 @@ internal sealed class Parser
                 args.Add(arg);
             } while (Eat(","));
             Require(")"); Require(":"); var ret = Type(); Require("{");
-            int remaining = 64;
-            List<Statement> Block(int depth)
+            int remaining = 64, locals = 0;
+            bool SameLine(int a, int b) => _source.AsSpan(_offsets[a], _offsets[b] - _offsets[a]).IndexOfAny('\r','\n') < 0;
+            bool Prefix() => Peek == "do" && _tokens[_position+1] is ("if" or "ifnot" or "unless")
+                && SameLine(_position, _position+1);
+            TypedIfStmt Keyword(Expression test, bool imperative, int depth)
+            {
+                var yes = Block(depth + 1, true);
+                List<Statement>? no = null;
+                if (Eat("elif"))
+                {
+                    var next = Expr(0, 0);
+                    Require(imperative ? "do" : "then");
+                    no = [Keyword(next, imperative, depth + 1)];
+                }
+                else if (Eat("else"))
+                {
+                    if (imperative && Peek == "do" && SameLine(_position-1, _position) && !Prefix()) _position++;
+                    no = Block(depth + 1, true);
+                }
+                return new TypedIfStmt(test, yes, no);
+            }
+            List<Statement> Block(int depth, bool keyword = false)
             {
                 if (depth > 16) throw new CompilerError("E_LIMIT", "typed statement nesting");
                 List<Statement> statements = [];
-                while (Peek != "}")
+                while (Peek != "}" && !(keyword && Peek is ("elif" or "else" or "fi")))
                 {
                     if (remaining-- <= 0) throw new CompilerError("E_LIMIT", "64 statements");
                     if (TypedIfStmt.Returns(statements))
                         throw new CompilerError("E_PARSE", "statement after terminal return");
-                    if (Eat("if"))
+                    if (depth == 0 && Eat("const"))
                     {
+                        if (++locals > 4) throw new CompilerError("E_LIMIT", "4 local bindings per function");
+                        Require("int"); string key = Identifier(); Require("=");
+                        statements.Add(new LocalBinding(key, Expr(0, 0))); Require(";");
+                    }
+                    else if (Prefix() || Peek is "if" or "ifnot" or "unless")
+                    {
+                        bool prefix = Eat("do");
+                        bool invert = Peek != "if"; _position++;
                         var condition = Expr(0, 0);
-                        if (Eat("{"))
+                        if (invert) condition = new BooleanNot(condition);
+                        if (!prefix && Eat("{"))
                         {
                             var yes = Block(depth + 1);
                             List<Statement>? no = null;
@@ -599,10 +858,15 @@ internal sealed class Parser
                         }
                         else
                         {
-                            // Preserve the existing keyword single-return profile.
-                            Require("then"); Require("return");
-                            var value = Expr(0, 0); Require(";"); Require("fi");
-                            statements.Add(new ConditionalReturnStmt(condition, value));
+                            bool imperative = !prefix && Eat("do");
+                            if (!imperative) Require("then");
+                            var branch = Keyword(condition, imperative, depth);
+                            // Keep the historical single-return guard diagnostic and lowering.
+                            if (!prefix && !imperative && branch.No == null &&
+                                branch.Yes is [ReturnStmt terminal])
+                                statements.Add(new ConditionalReturnStmt(condition, terminal.Value));
+                            else statements.Add(branch);
+                            Require("fi");
                         }
                     }
                     else
@@ -611,7 +875,7 @@ internal sealed class Parser
                         statements.Add(new ReturnStmt(Expr(0, 0))); Require(";");
                     }
                 }
-                Require("}");
+                if (!keyword) Require("}");
                 return statements;
             }
             List<Statement> body = Block(0);
@@ -726,9 +990,9 @@ internal sealed class Parser
             Require(")");
             bool colonReturn = Eat(":");
             if (!colonReturn) Require("->");
-            if (!Eat("int"))
-                throw new CompilerError("E_RETURN_TYPE", "direct CIL requires an int return type");
-            const CheckedType returnType = CheckedType.Int;
+            CheckedType returnType = Eat("int") ? CheckedType.Int :
+                Eat("float") ? CheckedType.Float :
+                throw new CompilerError("E_RETURN_TYPE", "expected int or float return type");
             bool arrow = colonReturn && Eat("->");
             List<Statement> statements = [];
             if (arrow && Peek != "{")
@@ -777,10 +1041,49 @@ internal sealed class Parser
                     statements.Add(new LocalBinding(localName, initializer));
                     continue;
                 }
-                if (Eat("stdio"))
+                if (Peek is "stdio" or "process")
                 {
                     outputStarted = true;
+                    string root = Peek;
+                    _position++;
                     Require(".");
+                    // Closed literal endpoint profile. Keep metadata as a
+                    // distinct checked logical target even when the trusted
+                    // hosted CIL profile physically falls back to stderr.
+                    StdioTarget? endpoint = (root, Peek) switch
+                    {
+                        ("stdio", "out") or ("process", "stdout") => StdioTarget.Stdout,
+                        ("stdio", "err") or ("process", "stderr") => StdioTarget.Stderr,
+                        ("stdio", "meta") or ("process", "stdmeta") => StdioTarget.Metadata,
+                        _ => null
+                    };
+                    if (endpoint is StdioTarget target)
+                    {
+                        _position++;
+                        Require(".");
+                        string op = Peek;
+                        if (op is not ("write" or "write_line"))
+                            throw new CompilerError("E_STDIO", "unsupported direct output endpoint member");
+                        _position++;
+                        Require("(");
+                        if (!Peek.StartsWith('"'))
+                            throw new CompilerError("E_STDIO_LITERAL", "one static string literal required");
+                        string value;
+                        try
+                        {
+                            value = System.Text.Json.JsonSerializer.Deserialize<string>(Peek)
+                                ?? throw new CompilerError("E_STDIO_LITERAL", "invalid string");
+                        }
+                        catch (System.Text.Json.JsonException)
+                        { throw new CompilerError("E_STDIO_LITERAL", "invalid string escape"); }
+                        _position++;
+                        Require(")");
+                        Require(";");
+                        statements.Add(new PrintRecord(value + (op == "write_line" ? "\n" : ""), target));
+                        continue;
+                    }
+                    if (root != "stdio")
+                        throw new CompilerError("E_STDIO", "unsupported direct process endpoint");
                     string mode = Peek;
                     if (mode is not ("print" or "println" or "log"))
                         throw new CompilerError("E_STDIO", "unsupported direct stdio member");
@@ -793,7 +1096,14 @@ internal sealed class Parser
                         do
                         {
                             if (values.Count == 32) throw new CompilerError("E_STDIO_ARITY", "32 argument limit");
-                            if (Peek.StartsWith('"'))
+                            if (PipeTemplateTextV1.HasOpener(Peek, 0))
+                            {
+                                var literal = PipeTemplateTextV1.Read(Peek, 0);
+                                if (literal.End != Peek.Length) throw new CompilerError("E_STDIO_LITERAL", "invalid template token");
+                                values.Add(literal.Holes.Count == 0 ? (object)literal.Text : new PrintTemplateRecord(literal.Segments, literal.Holes, mode != "print"));
+                                _position++;
+                            }
+                            else if (Peek.StartsWith('"'))
                             {
                                 try
                                 {
@@ -829,6 +1139,13 @@ internal sealed class Parser
                     }
                     Require(";");
                     if (legacyDynamic) continue;
+                    if (values.Any(v => v is PrintTemplateRecord))
+                    {
+                        if (values.Count != 1 || values[0] is not PrintTemplateRecord template)
+                            throw new CompilerError("E_PIPE_TEMPLATE_PROFILE", "one direct dynamic template operand required");
+                        statements.Add(template);
+                        continue;
+                    }
                     List<string> parts = [];
                     foreach (object value in values)
                         parts.Add(value switch
@@ -2009,6 +2326,20 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         catch (EncoderFallbackException)
                         { throw new CompilerError("E_STDIO_LITERAL", "invalid Unicode scalar text"); }
                         break;
+                    case PrintTemplateRecord template:
+                        if (!allowStdio)
+                            throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
+                        if (template.Holes.Count is < 1 or > 8 || template.Segments.Count != template.Holes.Count + 1 ||
+                            template.Segments.Sum(v => new UTF8Encoding(false, true).GetByteCount(v)) + 20 * template.Holes.Count > 256)
+                            throw new CompilerError("E_PIPE_TEMPLATE_BUDGET", "dynamic template budget or shape");
+                        foreach (Expression hole in template.Holes)
+                        {
+                            if (hole is not Arg && hole is not Binary("+" or "-", Arg, Literal { Number: >= 0 }))
+                                throw new CompilerError("E_PIPE_TEMPLATE_PROFILE", "invalid checked arithmetic hole");
+                            if (WalkExpr(hole, function, scope, 0) != CheckedType.Int)
+                                throw new CompilerError("E_TYPE", "dynamic template requires bound i64");
+                        }
+                        break;
                     case PrintLine p:
                         if (!allowStdio)
                             throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
@@ -2029,6 +2360,22 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     {
                         string? positive = scope.Count == 0
                             ? PositiveDivisorForReturn(function, statementIndex) : null;
+                        // Only a float-returning helper's outer quotient selects
+                        // binary64. Nested arithmetic retains checked i64 semantics.
+                        if (function.ReturnType == CheckedType.Float)
+                        {
+                            if (function.Body.Count != 1)
+                                throw new CompilerError("E_RETURN_TYPE", "float helper requires one return");
+                            if (r.Value is Binary("/", var lhs, var rhs))
+                            {
+                                if (WalkExpr(lhs, function, scope, 1) != CheckedType.Int ||
+                                    WalkExpr(rhs, function, scope, 1) != CheckedType.Int)
+                                    throw new CompilerError("E_RETURN_TYPE", "float quotient requires integer operands");
+                                break;
+                            }
+                            if (r.Value is not Call)
+                                throw new CompilerError("E_RETURN_TYPE", "expected quotient or float call");
+                        }
                         CheckedType resultType = WalkExpr(r.Value, function,
                             scope, 0, positive);
                         CheckedType declared = _functions[id].ReturnType;
@@ -2092,6 +2439,25 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             {
                 case Literal: return CheckedType.Int;
                 case BoolLiteral when owner.ParameterTypes != null: return CheckedType.Bool;
+                case ValueIf choice when owner.ParameterTypes != null:
+                {
+                    if (WalkExpr(choice.Condition, owner, bound, depth + 1) != CheckedType.Bool)
+                        throw new CompilerError("E_TYPE", "conditional requires bool");
+                    var yes = WalkExpr(choice.Yes, owner, bound, depth + 1);
+                    var no = WalkExpr(choice.No, owner, bound, depth + 1);
+                    if (yes == CheckedType.Void || yes != no)
+                        throw new CompilerError("E_TYPE", "conditional arms require matching scalar types");
+                    return yes;
+                }
+                case ArmLet local when owner.ParameterTypes != null:
+                {
+                    if (WalkExpr(local.Init, owner, bound, depth + 1) != CheckedType.Int)
+                        throw new CompilerError("E_TYPE", "arm local requires int");
+                    var inner = new HashSet<string>(bound, StringComparer.Ordinal);
+                    if (owner.Args.Contains(local.Name) || !inner.Add(local.Name))
+                        throw new CompilerError("E_DUP_LOCAL", local.Name);
+                    return WalkExpr(local.Body, owner, inner, depth + 1);
+                }
                 case BooleanNot n when owner.ParameterTypes != null:
                     if (WalkExpr(n.Value, owner, bound, depth + 1) != CheckedType.Bool)
                         throw new CompilerError("E_TYPE", "boolean negation requires bool");
@@ -2099,7 +2465,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                 case Arg a:
                     int parameterIndex = owner.Args.IndexOf(a.Name);
                     if (bound.Contains(a.Name)) return CheckedType.Int;
-                    if (parameterIndex < 0) throw new CompilerError("E_SYMBOL", a.Name);
+                    if (parameterIndex < 0) throw new CompilerError("E_SYMBOL", a.Name, unresolvedValue: a.Name);
                     return owner.ParameterType(parameterIndex);
                 case Binary b:
                 {
@@ -2142,9 +2508,13 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     if (Reordered(callPlan.Slots) && _functions[target].ParameterTypes?.Contains(CheckedType.Bool) == true)
                         throw new CompilerError("E_TYPE", "reordered bool arguments outside typed profile");
                     for (int argIndex = 0; argIndex < callPlan.Values.Length; argIndex++)
-                        if (WalkExpr(callPlan.Values[argIndex], owner, bound, owner.ParameterTypes is null ? depth : depth + 1)
-                            != _functions[target].ParameterType(callPlan.Slots[argIndex]))
+                    {
+                        var actual = WalkExpr(callPlan.Values[argIndex], owner, bound, owner.ParameterTypes is null ? depth : depth + 1);
+                        if (actual == CheckedType.Float)
+                            throw new CompilerError("E_RETURN_TYPE", "float result cannot bind an integer argument");
+                        if (actual != _functions[target].ParameterType(callPlan.Slots[argIndex]))
                             throw new CompilerError("E_TYPE", owner.ParameterTypes is null ? "function expects int arguments" : "function argument type mismatch");
+                    }
                     if (!(namedStage && owner.Name == NamedStage.Identity && c.Name == NamedStage.Identity))
                         WalkFunction(target);
                     return _functions[target].ReturnType;
@@ -2297,7 +2667,9 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
         // process-global System.Console. This grant is not a TenantVM
         // capability proof; untrusted tenants must use host-owned channels.
         MemberReferenceHandle consoleWriteLine = default, consoleWriteRecord = default;
-        if (_functions.Any(f => f.Body.Any(stmt => stmt is PrintLine or PrintRecord)))
+        MemberReferenceHandle consoleGetError = default, writerWriteRecord = default;
+        MemberReferenceHandle invariantCulture = default, convertInt = default, concatString = default;
+        if (_functions.Any(f => f.Body.Any(stmt => stmt is PrintLine or PrintRecord or PrintTemplateRecord)))
         {
             if (!allowStdio)
                 throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
@@ -2314,13 +2686,53 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                 pars => pars.AddParameter().Type().Int64());
             consoleWriteLine = metadata.AddMemberReference(consoleType,
                 metadata.GetOrAddString("WriteLine"), metadata.GetOrAddBlob(signature));
-            if (_functions.Any(f => f.Body.Any(stmt => stmt is PrintRecord)))
+            if (_functions.Any(f => f.Body.Any(stmt => stmt is PrintRecord or PrintTemplateRecord)))
             {
                 var recordSignature = new BlobBuilder();
                 new BlobEncoder(recordSignature).MethodSignature().Parameters(1,
                     ret => ret.Void(), pars => pars.AddParameter().Type().String());
                 consoleWriteRecord = metadata.AddMemberReference(consoleType,
                     metadata.GetOrAddString("Write"), metadata.GetOrAddBlob(recordSignature));
+            }
+            if (_functions.Any(f => f.Body.Any(stmt => stmt is PrintRecord { Target: not StdioTarget.Stdout })))
+            {
+                // In this restricted process-global profile both logical error
+                // and metadata targets share the same Console.Error writer.
+                // Never probe fd3 or silently discover an unrelated descriptor.
+                var writerType = metadata.AddTypeReference(runtimeRef,
+                    metadata.GetOrAddString("System.IO"), metadata.GetOrAddString("TextWriter"));
+                var getterSig = new BlobBuilder();
+                new BlobEncoder(getterSig).MethodSignature().Parameters(0,
+                    ret => ret.Type().Type(writerType, false), _ => {});
+                consoleGetError = metadata.AddMemberReference(consoleType,
+                    metadata.GetOrAddString("get_Error"), metadata.GetOrAddBlob(getterSig));
+                var writerSig = new BlobBuilder();
+                new BlobEncoder(writerSig).MethodSignature(isInstanceMethod:true).Parameters(1,
+                    ret => ret.Void(), pars => pars.AddParameter().Type().String());
+                writerWriteRecord = metadata.AddMemberReference(writerType,
+                    metadata.GetOrAddString("Write"), metadata.GetOrAddBlob(writerSig));
+            }
+            if (_functions.Any(f => f.Body.Any(stmt => stmt is PrintTemplateRecord)))
+            {
+                TypeReferenceHandle TypeRef(string ns, string name) =>
+                    metadata.AddTypeReference(runtimeRef, metadata.GetOrAddString(ns), metadata.GetOrAddString(name));
+                var culture = TypeRef("System.Globalization", "CultureInfo");
+                var provider = TypeRef("System", "IFormatProvider");
+                var convert = TypeRef("System", "Convert");
+                var str = TypeRef("System", "String");
+                var cultureSig = new BlobBuilder();
+                new BlobEncoder(cultureSig).MethodSignature().Parameters(0,
+                    ret => ret.Type().Type(culture, false), _ => {});
+                invariantCulture = metadata.AddMemberReference(culture, metadata.GetOrAddString("get_InvariantCulture"),
+                    metadata.GetOrAddBlob(cultureSig));
+                var convertSig = new BlobBuilder();
+                new BlobEncoder(convertSig).MethodSignature().Parameters(2, ret => ret.Type().String(),
+                    pars => { pars.AddParameter().Type().Int64(); pars.AddParameter().Type().Type(provider, false); });
+                convertInt = metadata.AddMemberReference(convert, metadata.GetOrAddString("ToString"), metadata.GetOrAddBlob(convertSig));
+                var concatSig = new BlobBuilder();
+                new BlobEncoder(concatSig).MethodSignature().Parameters(2, ret => ret.Type().String(),
+                    pars => { pars.AddParameter().Type().String(); pars.AddParameter().Type().String(); });
+                concatString = metadata.AddMemberReference(str, metadata.GetOrAddString("Concat"), metadata.GetOrAddBlob(concatSig));
             }
         }
 
@@ -2498,9 +2910,35 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     case PrintRecord record:
                         if (record.Text.Length != 0)
                         {
-                            il.LoadString(metadata.GetOrAddUserString(record.Text));
-                            il.Call(consoleWriteRecord);
+                            if (record.Target == StdioTarget.Stdout)
+                            {
+                                il.LoadString(metadata.GetOrAddUserString(record.Text));
+                                il.Call(consoleWriteRecord);
+                            }
+                            else
+                            {
+                                il.Call(consoleGetError);
+                                il.LoadString(metadata.GetOrAddUserString(record.Text));
+                                il.OpCode(ILOpCode.Callvirt);
+                                il.Token(writerWriteRecord);
+                            }
                         }
+                        break;
+                    case PrintTemplateRecord template:
+                        // Build the complete bounded record before a single sink call.
+                        il.LoadString(metadata.GetOrAddUserString(template.Segments[0]));
+                        for (int hole = 0; hole < template.Holes.Count; hole++)
+                        {
+                            Generate(template.Holes[hole], f, il, bindings, 0);
+                            il.Call(invariantCulture);
+                            il.Call(convertInt);
+                            il.Call(concatString);
+                            string tail = template.Segments[hole + 1];
+                            if (hole + 1 == template.Holes.Count && template.Newline) tail += "\n";
+                            il.LoadString(metadata.GetOrAddUserString(tail));
+                            il.Call(concatString);
+                        }
+                        il.Call(consoleWriteRecord);
                         break;
                     case PrintLine p:
                         Generate(p.Value, f, il, bindings, 0);
@@ -2518,8 +2956,17 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         il.MarkLabel(skip);
                         break;
                     case ReturnStmt r:
-                        Generate(r.Value, f, il, bindings, 0, positive: bindings.Count == 0
-                            ? PositiveDivisorForReturn(f, statementIndex) : null);
+                        if (f.ReturnType == CheckedType.Float && r.Value is Binary("/", var numerator, var denominator))
+                        {
+                            Generate(numerator, f, il, bindings, 0);
+                            il.OpCode(ILOpCode.Conv_r8);
+                            Generate(denominator, f, il, bindings, 0);
+                            il.OpCode(ILOpCode.Conv_r8);
+                            il.OpCode(ILOpCode.Div);
+                        }
+                        else
+                            Generate(r.Value, f, il, bindings, 0, positive: bindings.Count == 0
+                                ? PositiveDivisorForReturn(f, statementIndex) : null);
                         il.OpCode(ILOpCode.Ret);
                         break;
                     default:
@@ -2537,7 +2984,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             var signature = new BlobBuilder();
             new BlobEncoder(signature).MethodSignature().Parameters(
                 f.Args.Count + (f.Name == NamedStage.Identity ? 1 : 0),
-                r => { if (f.MutableWrite != null) r.Void(); else if (f.ReturnType == CheckedType.Bool) r.Type().Boolean(); else r.Type().Int64(); },
+                r => { if (f.MutableWrite != null) r.Void(); else if (f.ReturnType == CheckedType.Bool) r.Type().Boolean(); else if (f.ReturnType == CheckedType.Float) r.Type().Double(); else r.Type().Int64(); },
                 p => {
                     for (int argIndex = 0; argIndex < f.Args.Count; argIndex++)
                     {
@@ -2628,6 +3075,30 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
         {
             case Literal c: il.LoadConstantI8(c.Number); return;
             case BoolLiteral b: il.LoadConstantI4(b.Value ? 1 : 0); return;
+            case ValueIf choice:
+            {
+                var otherwise = il.DefineLabel();
+                var join = il.DefineLabel();
+                Generate(choice.Condition, f, il, bindings, matchDepth, callDepth);
+                il.Branch(ILOpCode.Brfalse, otherwise);
+                Generate(choice.Yes, f, il, bindings, matchDepth, callDepth);
+                il.Branch(ILOpCode.Br, join);
+                il.MarkLabel(otherwise);
+                Generate(choice.No, f, il, bindings, matchDepth, callDepth);
+                il.MarkLabel(join);
+                return;
+            }
+            case ArmLet local:
+            {
+                // The typed scalar grammar excludes match. Reuse its lexical scratch slots.
+                if (matchDepth >= 16) throw new CompilerError("E_LIMIT", "conditional local depth");
+                Generate(local.Init, f, il, bindings, matchDepth, callDepth);
+                il.StoreLocal(4 + matchDepth);
+                var inner = new Dictionary<string, int>(bindings, StringComparer.Ordinal)
+                    { [local.Name] = 4 + matchDepth };
+                Generate(local.Body, f, il, inner, matchDepth + 1, callDepth);
+                return;
+            }
             case BooleanNot n:
                 Generate(n.Value, f, il, bindings, matchDepth, callDepth);
                 il.LoadConstantI4(0); il.OpCode(ILOpCode.Ceq); return;
@@ -2794,6 +3265,8 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--diagnostic-format=jsonl")
+            return PortableDiagnosticCheck.Run(args);
         if (args.Contains("--venv-compiler-facts-v1", StringComparer.Ordinal))
         {
             if (args.Length != 1) { Console.Error.WriteLine("--venv-compiler-facts-v1 must be used alone"); return 64; }

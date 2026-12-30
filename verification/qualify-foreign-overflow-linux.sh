@@ -56,7 +56,7 @@ run_case nested-first 'pub fnc main():int{try{return Math.Max(Math.Abs(-92233720
 run_case nested-second 'pub fnc main():int{try{return Math.Max(Math.Abs(-1),Math.Abs(-9223372036854775808));}catch(e){return 42;}finally{}}' 0 $'42\n' ''
 run_case helper-success 'fnc helper(int x):int{return Math.Abs(x);} pub fnc main():int{try{return helper(-7);}catch(e){return 42;}finally{}}' 0 $'7\n' ''
 run_case two-helpers 'fnc inner(int x):int{return Math.Abs(x);} fnc outer(int x):int{return inner(x);} pub fnc main():int{try{return outer(-9223372036854775808);}catch(e){return 42;}finally{}}' 0 $'42\n' ''
-run_case nominal-catch 'pub fnc main():int{try{return Math.Abs(-9223372036854775808);}catch(e){if e is type ArithmeticOverflowError{return 42;}else{return -1;}fi}finally{}}' 0 $'42\n' ''
+run_case nominal-catch 'pub fnc main():int{try{return Math.Abs(-9223372036854775808);}catch(e){if e is type ArithmeticOverflowError{return 42;}else{throw! e;}fi}finally{}}' 0 $'42\n' ''
 run_case negative-recovery 'pub fnc main():int{try{return Math.Abs(-9223372036854775808);}catch(e){return -17;}finally{}}' 0 $'-17\n' ''
 run_case minimum-recovery 'pub fnc main():int{try{return Math.Abs(-9223372036854775808);}catch(e){return -9223372036854775808;}finally{}}' 0 $'-9223372036854775808\n' ''
 run_case uncaught 'pub fnc main():int{return Math.Abs(-9223372036854775808);}' 70 '' $'Oreslang arithmetic overflow\n'

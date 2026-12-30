@@ -402,7 +402,7 @@ internal static class DotnetHostImportTests
             (prefix + "fnc inner(int x):int{return Math.Abs(x);} fnc outer(int x):int{return inner(x);} " +
                 start + "outer(-9223372036854775808)" + end, 42L),
             (prefix + start + "Math.Abs(-9223372036854775808)" +
-                ";}catch(e){if e is type ArithmeticOverflowError{return 42;}else{return -1;}fi}finally{}}", 42L),
+                ";}catch(e){if e is type ArithmeticOverflowError{return 42;}else{throw! e;}fi}finally{}}", 42L),
             (prefix + start + "Math.Abs(-9223372036854775808)" +
                 ";}catch(e){return -17;}finally{}}", -17L),
             (prefix + start + "Math.Abs(-9223372036854775808)" +
@@ -410,7 +410,7 @@ internal static class DotnetHostImportTests
             (prefix + start + "Math.Abs(-9223372036854775808)" +
                 ";}catch(e){return -9223372036854775808;}finally{}}", long.MinValue),
             (prefix + start + "Math.Abs(-9223372036854775808)" +
-                ";}catch(e){if e is type Error{return -17;}else{return -1;}fi}finally{}}", -17L)
+                ";}catch(e){if e is type ArithmeticOverflowError{return -17;}else{throw! e;}fi}finally{}}", -17L)
         })
         {
             var graph = OresStructuredCfgLowering.LowerModule(test.Item1, grant);
@@ -456,10 +456,13 @@ internal static class DotnetHostImportTests
             Reject(() => OresStructuredCfgLowering.LowerModule(prefix + start +
                 "Math.Abs(-9223372036854775808);}catch(e){return " + invalid + ";}finally{}}", grant),
                 "nonliteral or unrepresentable catch return: " + invalid);
-        foreach (string invalidType in new[] { "DivisionByZeroError", "Option", "CustomError" })
+        Reject(() => OresStructuredCfgLowering.LowerModule(prefix + start +
+            "Math.Abs(-7);}catch(e){if e is type ArithmeticOverflowError{return 42;}else{return -1;}fi}finally{}}", grant),
+            "typed mismatch cannot swallow non-overflow errors");
+        foreach (string invalidType in new[] { "Error", "DivisionByZeroError", "Option", "CustomError" })
             Reject(() => OresStructuredCfgLowering.LowerModule(prefix + start +
                 "Math.Abs(-9223372036854775808);}catch(e){if e is type " + invalidType +
-                "{return 42;}else{return -1;}fi}finally{}}", grant),
+                "{return 42;}else{throw! e;}fi}finally{}}", grant),
                 "unsupported nominal overflow catch type: " + invalidType);
         // A distinct CLR arithmetic exception must bypass the overflow-only handler.
         string otherFailure = prefix + "fnc div(int x):int{return 7/x;} " +
