@@ -145,7 +145,7 @@ public static partial class OresStructuredParser
             bool writable, Loan? loan = null, int ordinal = 0, bool responseFuture = false)
         {
             internal string Name { get; } = name;
-            internal string Code { get; } = BindingIdentifier(name) + "_" + ordinal.ToString(CultureInfo.InvariantCulture);
+            internal string Code { get; } = BindingIdentifier(name, ordinal);
             internal NominalType Type { get; } = type;
             internal bool Owns { get; } = owns;
             internal bool Mutable { get; } = mutable;
@@ -206,6 +206,8 @@ public static partial class OresStructuredParser
         private static string FunctionIdentifier(string name) => "Call_" + name;
         private static string FieldIdentifier(string name) => "Field_" + name;
         private static string BindingIdentifier(string name) => "Local_" + name;
+        private static string BindingIdentifier(string name, int ordinal) =>
+            BindingIdentifier(name) + "_" + ordinal.ToString(CultureInfo.InvariantCulture);
 
         private bool Take(string text)
         {
@@ -2873,7 +2875,9 @@ public static partial class OresStructuredParser
             bool parking = parksForOutput.Contains(target);
             string arguments = Arguments(target.Parameters, out bool scopedLoan,
                 receiverValue, target.MutableReceiver, stageArguments,
-                retainsTemporaryLoan: target.Suspend || parking, requireReceiverProof: true);
+                retainsTemporaryLoan: target.Suspend || parking, requireReceiverProof: true,
+                allowNamedArguments: target.Owner is null && target.ActorKey is null &&
+                    !target.Suspend && !target.Routine && !parking);
             string mail = parking ? ContextMailCode() : "null";
             if (parking)
             {
@@ -2928,13 +2932,16 @@ public static partial class OresStructuredParser
 
         private string Arguments(IReadOnlyList<Parameter> formal, out bool scopedLoan,
             Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null,
-            bool retainsTemporaryLoan = false, bool requireReceiverProof = false)
+            bool retainsTemporaryLoan = false, bool requireReceiverProof = false,
+            bool allowNamedArguments = false)
         {
             Expect("(");
             // A temporary loan owns its evaluated value on this call's CLR
             // evaluation stack. No caller place aliases that owner.
             scopedLoan = receiver is { Mode: not Access.Owned };
             var actual = new List<string>();
+            var supplied = new bool[formal.Count];
+            bool sawNamed = false;
             var loans = new List<Loan>();
             var temporaries = new List<Binding>();
             void Borrow(Value? value, bool mutable, bool explicitArgument = false)
@@ -2982,7 +2989,27 @@ public static partial class OresStructuredParser
                     do
                     {
                         if (actual.Count >= formal.Count) throw Error("CALL", "too many arguments");
-                        Parameter parameter = formal[actual.Count];
+                        int slot = actual.Count;
+                        bool named = index + 1 < tokens.Count &&
+                            tokens[index + 1].Text is ":" or "=" &&
+                            (char.IsAsciiLetter(Current.Text.FirstOrDefault()) || Current.Text.StartsWith('_'));
+                        if (named)
+                        {
+                            if (!allowNamedArguments)
+                                throw Error("CALL", "named arguments require a checked ordinary synchronous function");
+                            string name = Name();
+                            index++; // The exact ':' or '=' argument separator.
+                            sawNamed = true;
+                            slot = -1;
+                            for (int i = 0; i < formal.Count; i++)
+                                if (formal[i].Name == name) { slot = i; break; }
+                            if (slot < 0) throw Error("CALL", "unknown named argument " + name);
+                        }
+                        else if (sawNamed)
+                            throw Error("CALL", "positional argument cannot follow a named argument");
+                        Parameter parameter = formal[slot];
+                        if (supplied[slot]) throw Error("CALL", "duplicate argument " + parameter.Name);
+                        supplied[slot] = true;
                         Value value = Expression(expected: parameter.Type, argumentMode: parameter.Mode);
                         value = CheckArgument(value, parameter.Type, parameter.Mode);
                         bool terminalTransfer = parameter.Mode == ParameterMode.TerminalExchange && value.Mode == Access.Owned;
@@ -2993,7 +3020,9 @@ public static partial class OresStructuredParser
                         }
                         if (terminalTransfer || parameter.Mode is ParameterMode.Take or ParameterMode.ImplicitTake)
                             borrowObserver?.DropTemporary(value.ReportOwner, Current.Offset);
-                        actual.Add(value.Code);
+                        // C# evaluates named actuals once in their lexical order
+                        // while binding them to the statically selected formal slots.
+                        actual.Add(named ? BindingIdentifier(parameter.Name, slot) + ": " + value.Code : value.Code);
                     } while (Take(","));
                     Expect(")");
                 }
@@ -3039,8 +3068,13 @@ public static partial class OresStructuredParser
             RequireRetainableValue(value);
             if (mode is ParameterMode.Take or ParameterMode.ImplicitTake && value.Mode != Access.Owned)
                 throw Error("OWNERSHIP", "consuming position requires a fresh value, take! or share!");
-            if (mode == ParameterMode.Borrow && type.Owned && value.Binding is null && !IsProvenBorrowTemporary(value))
-                throw Error("BORROW", "E_BORROW_AMBIGUOUS: borrowed argument requires a proven live place or independently owned temporary");
+            if (mode == ParameterMode.Borrow && type.Owned)
+            {
+                if (value.ExplicitOwnershipTransfer)
+                    throw Error("BORROW", "ownership transfer cannot initialize a readonly loan formal");
+                if (value.Binding is null && !IsProvenBorrowTemporary(value))
+                    throw Error("BORROW", "E_BORROW_AMBIGUOUS: borrowed argument requires a proven live place or independently owned temporary");
+            }
             // The compiler-owned dispatch sink transfers an explicitly owned
             // exchange and also supports its existing exclusive terminal loan.
             // Ordinary mutable formals never participate in this transfer mode.

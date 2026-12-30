@@ -69,8 +69,51 @@ internal static class OwnedNominalLocalAuthorityTests
         RejectAmbiguousTemporary("return read(holder().item);");
         RejectAmbiguousTemporary("return holder().item.inspect();");
         RejectAmbiguousTemporary("return read(borrow! holder().item);");
-        RejectAmbiguousTemporary("val x = new Boxed(); return read(take! x);");
+        Reject("val x = new Boxed(); return read(take! x);", "BORROW");
+        NamedArgumentLoans();
         ExplicitWorkersSelection();
+    }
+
+    private static void NamedArgumentLoans()
+    {
+        const string helpers = """
+            fnc inspect(Boxed first, Boxed second): int { return first.value + second.value; }
+            fnc consume(Boxed first, take! Boxed second): int { return first.value + second.value; }
+            fnc update(Boxed first, mut Boxed second): int { set second.value <- 42; return first.value; }
+            fnc step(mut Boxed counter, int digit): int {
+                set counter.value <- counter.value * 10 + digit;
+                return counter.value;
+            }
+            fnc combine(int first, int second): int { return first * 2 + second; }
+            """;
+        string Compile(string body) => OresStructuredParser.EmitOwnedNominalCSharp(Definitions + helpers +
+            "\npub fnc main(): int { " + body + " }");
+        void Deny(string body, string diagnostic)
+        {
+            try { Compile(body); }
+            catch (FormatException e) when (e.Message.Contains("NET_NOMINAL_" + diagnostic + ":", StringComparison.Ordinal)) { return; }
+            throw new Exception("Expected named argument rejection for " + body);
+        }
+
+        string readers = Compile("val x = new Boxed(); return inspect(second: x, first = borrow! x);");
+        if (!readers.Contains("Local_second_1: Local_x_0, Local_first_0: Local_x_0", StringComparison.Ordinal))
+            throw new Exception("named arguments did not retain source evaluation order and checked slots");
+        Compile("val x = new Boxed(); return inspect(x, second: x);");
+        string effectful = Compile("val c = new Boxed(); return combine(second: step(borrow! c, 2), first = step(borrow! c, 3));");
+        int second = effectful.IndexOf("Local_second_1: NominalProgram.Call_", StringComparison.Ordinal);
+        int first = effectful.IndexOf("Local_first_0: NominalProgram.Call_", StringComparison.Ordinal);
+        if (second < 0 || first <= second)
+            throw new Exception("named nested operations lost labeled source operands");
+
+        Deny("val x = new Boxed(); return inspect(second: take! x, first: x);", "BORROW");
+        Deny("val x = new Boxed(); return consume(second: take! x, first: x);", "MOVED");
+        Deny("val x = new Boxed(); return consume(first: x, second = take! x);", "BORROW");
+        Deny("val x = new Boxed(); return update(first: x, second: borrow! x);", "BORROW");
+        Deny("val x = new Boxed(); return update(second: borrow! x, first = x);", "BORROW");
+        Deny("val x = new Boxed(); return inspect(x, first: x);", "CALL");
+        Deny("val x = new Boxed(); return inspect(first: x, first = x);", "CALL");
+        Deny("val x = new Boxed(); return inspect(second: x, x);", "CALL");
+        Deny("val x = new Boxed(); return inspect(unknown: x, first: x);", "CALL");
     }
 
     private static void RejectAmbiguousTemporary(string body)
