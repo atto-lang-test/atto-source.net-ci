@@ -74,6 +74,11 @@ static class StrictI64ProofTests
         Reject(pre+"fnc f(int x) -> int { if x > 0 { val a=42; } return a; } "+Main("f(1)"),"E_REFINEMENT_NAME");
         Reject(pre+"fnc f(int x) -> int { if x > 0 { return 42; } } "+Main("f(0)"),"E_VERIFY_UNSUPPORTED");
         Reject(pre+"pub fnc main() -> int { while 1 < 2 { val x=42; } return 42; }","E_VERIFY_UNSUPPORTED");
+        Reject(pre+"pub fnc main() -> int { while 1<2 { val x=42; } return 42; }","E_VERIFY_UNSUPPORTED");
+        _ = OresParser.LowerVerifiedStrict(pre+"pub fnc main() -> int { if 1<2 { return 42; } return 0; }");
+        _ = OresParser.LowerVerifiedStrict(pre+"fnc f(int x) -> int { if 1<x { return 42; } return 0; } "+Main("f(2)"));
+        _ = OresParser.LowerVerifiedStrict(pre+Main("42<Second> / 1<Second>"));
+        Reject(pre+Main("1<NotUnit>"), "E_UNIT_NAME");
         Reject(pre+header+" begin return 84/x; end "+Main("f(2)"),"E_SYNTAX");
         // Join must retain a hole only if both continuing arms exclude that value.
         _ = OresParser.LowerVerifiedStrict(pre+"fnc f(int x) -> int { let int d=1; if x>0 { d=-1; } return 42/d; } "+Main("f(0)"));
