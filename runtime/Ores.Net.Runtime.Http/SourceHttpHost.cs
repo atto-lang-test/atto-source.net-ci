@@ -66,6 +66,18 @@ public sealed class SourceHttpEnvironment
         bool outboundHttp, bool tcpNetwork)
     {
         ArgumentNullException.ThrowIfNull(main);
+        try
+        {
+            _ = SourceWorkersPolicy.RequireExplicitSupervisor();
+            _ = SourceWorkersPolicy.ChildLimit();
+        }
+        catch (FormatException failure)
+        {
+            // Launcher configuration is rejected before guest carriers or
+            // source I/O capabilities have been established.
+            Console.Error.WriteLine(failure.Message);
+            return 2;
+        }
         long result = 0;
         bool terminated = await RunCoreAsync(async () =>
         {

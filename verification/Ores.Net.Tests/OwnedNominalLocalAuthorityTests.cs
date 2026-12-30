@@ -94,7 +94,7 @@ internal static class OwnedNominalLocalAuthorityTests
             OresStructuredParser.EmitOwnedNominalCSharp(Source(""));
             Environment.SetEnvironmentVariable(quota, "01");
             try { OresStructuredParser.EmitOwnedNominalCSharp(Source(" under workers")); }
-            catch (InvalidOperationException e) when (e.Message.Contains("E_SPAWN_POLICY", StringComparison.Ordinal)) { return; }
+            catch (FormatException e) when (e.Message.Contains("E_SPAWN_POLICY", StringComparison.Ordinal)) { return; }
             throw new Exception("Expected malformed worker quota rejection");
         }
         finally

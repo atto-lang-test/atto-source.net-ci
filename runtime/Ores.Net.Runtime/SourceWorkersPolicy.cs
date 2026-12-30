@@ -11,7 +11,7 @@ public static class SourceWorkersPolicy
     {
         null or "0" => false,
         "1" => true,
-        _ => throw new InvalidOperationException("E_SPAWN_POLICY: ATTO_REQUIRE_EXPLICIT_SUPERVISOR must be 0 or 1")
+        _ => throw new FormatException("E_SPAWN_POLICY: ATTO_REQUIRE_EXPLICIT_SUPERVISOR must be 0 or 1")
     };
 
     public static int ChildLimit(int ceiling = MaximumChildren)
@@ -21,7 +21,7 @@ public static class SourceWorkersPolicy
         if (value is null) return ceiling;
         if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int limit) || limit < 1 || limit > ceiling ||
             limit.ToString(CultureInfo.InvariantCulture) != value)
-            throw new InvalidOperationException($"E_SPAWN_POLICY: ATTO_WORKERS_MAX_CHILDREN must be in 1..{ceiling}");
+            throw new FormatException($"E_SPAWN_POLICY: ATTO_WORKERS_MAX_CHILDREN must be in 1..{ceiling}");
         return limit;
     }
 }
