@@ -157,7 +157,7 @@ internal sealed record TypedIfStmt(Expression Condition, List<Statement> Yes, Li
         body.Count != 0 && (body[^1] is ReturnStmt || body[^1] is TypedIfStmt { Terminal: true });
 }
 // Signed i64 guest results; bool is internal to guards.
-internal enum CheckedType { Int, Bool, Void }
+internal enum CheckedType { Int, Bool, Void, Float }
 internal sealed record Function(string Name, List<string> Args,
     CheckedType ReturnType, List<Statement> Body, long? MutableWrite = null, bool MutableScalar = false, bool CompilerGenerated = false, PointPlacement? Placement = null, IReadOnlyList<CheckedType>? ParameterTypes = null)
 {
@@ -914,9 +914,9 @@ internal sealed class Parser
             Require(")");
             bool colonReturn = Eat(":");
             if (!colonReturn) Require("->");
-            if (!Eat("int"))
-                throw new CompilerError("E_RETURN_TYPE", "direct CIL requires an int return type");
-            const CheckedType returnType = CheckedType.Int;
+            CheckedType returnType = Eat("int") ? CheckedType.Int :
+                Eat("float") ? CheckedType.Float :
+                throw new CompilerError("E_RETURN_TYPE", "expected int or float return type");
             bool arrow = colonReturn && Eat("->");
             List<Statement> statements = [];
             if (arrow && Peek != "{")
@@ -2284,6 +2284,22 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     {
                         string? positive = scope.Count == 0
                             ? PositiveDivisorForReturn(function, statementIndex) : null;
+                        // Only a float-returning helper's outer quotient selects
+                        // binary64. Nested arithmetic retains checked i64 semantics.
+                        if (function.ReturnType == CheckedType.Float)
+                        {
+                            if (function.Body.Count != 1)
+                                throw new CompilerError("E_RETURN_TYPE", "float helper requires one return");
+                            if (r.Value is Binary("/", var lhs, var rhs))
+                            {
+                                if (WalkExpr(lhs, function, scope, 1) != CheckedType.Int ||
+                                    WalkExpr(rhs, function, scope, 1) != CheckedType.Int)
+                                    throw new CompilerError("E_RETURN_TYPE", "float quotient requires integer operands");
+                                break;
+                            }
+                            if (r.Value is not Call)
+                                throw new CompilerError("E_RETURN_TYPE", "expected quotient or float call");
+                        }
                         CheckedType resultType = WalkExpr(r.Value, function,
                             scope, 0, positive);
                         CheckedType declared = _functions[id].ReturnType;
@@ -2397,9 +2413,13 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     if (Reordered(callPlan.Slots) && _functions[target].ParameterTypes?.Contains(CheckedType.Bool) == true)
                         throw new CompilerError("E_TYPE", "reordered bool arguments outside typed profile");
                     for (int argIndex = 0; argIndex < callPlan.Values.Length; argIndex++)
-                        if (WalkExpr(callPlan.Values[argIndex], owner, bound, owner.ParameterTypes is null ? depth : depth + 1)
-                            != _functions[target].ParameterType(callPlan.Slots[argIndex]))
+                    {
+                        var actual = WalkExpr(callPlan.Values[argIndex], owner, bound, owner.ParameterTypes is null ? depth : depth + 1);
+                        if (actual == CheckedType.Float)
+                            throw new CompilerError("E_RETURN_TYPE", "float result cannot bind an integer argument");
+                        if (actual != _functions[target].ParameterType(callPlan.Slots[argIndex]))
                             throw new CompilerError("E_TYPE", owner.ParameterTypes is null ? "function expects int arguments" : "function argument type mismatch");
+                    }
                     if (!(namedStage && owner.Name == NamedStage.Identity && c.Name == NamedStage.Identity))
                         WalkFunction(target);
                     return _functions[target].ReturnType;
@@ -2841,8 +2861,17 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         il.MarkLabel(skip);
                         break;
                     case ReturnStmt r:
-                        Generate(r.Value, f, il, bindings, 0, positive: bindings.Count == 0
-                            ? PositiveDivisorForReturn(f, statementIndex) : null);
+                        if (f.ReturnType == CheckedType.Float && r.Value is Binary("/", var numerator, var denominator))
+                        {
+                            Generate(numerator, f, il, bindings, 0);
+                            il.OpCode(ILOpCode.Conv_r8);
+                            Generate(denominator, f, il, bindings, 0);
+                            il.OpCode(ILOpCode.Conv_r8);
+                            il.OpCode(ILOpCode.Div);
+                        }
+                        else
+                            Generate(r.Value, f, il, bindings, 0, positive: bindings.Count == 0
+                                ? PositiveDivisorForReturn(f, statementIndex) : null);
                         il.OpCode(ILOpCode.Ret);
                         break;
                     default:
@@ -2860,7 +2889,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             var signature = new BlobBuilder();
             new BlobEncoder(signature).MethodSignature().Parameters(
                 f.Args.Count + (f.Name == NamedStage.Identity ? 1 : 0),
-                r => { if (f.MutableWrite != null) r.Void(); else if (f.ReturnType == CheckedType.Bool) r.Type().Boolean(); else r.Type().Int64(); },
+                r => { if (f.MutableWrite != null) r.Void(); else if (f.ReturnType == CheckedType.Bool) r.Type().Boolean(); else if (f.ReturnType == CheckedType.Float) r.Type().Double(); else r.Type().Int64(); },
                 p => {
                     for (int argIndex = 0; argIndex < f.Args.Count; argIndex++)
                     {
