@@ -7,6 +7,13 @@ static void Expect(string code, Action check)
     throw new Exception("Missing " + code);
 }
 
+foreach (var word in new[] { "lt", "lifetime" })
+{
+    foreach (var gap in new[] { "", " ", "\n" })
+        Expect("E_LIFETIME_CONTEXT",
+            () => ContextualTaskBoundary.CheckBangSeparator(word + "!" + gap + "(x, result);", word, word.Length, 0));
+    ContextualTaskBoundary.CheckBangSeparator(word + "! a", word, word.Length, 0);
+}
 foreach (var token in new[] { "throw!", "raise!", "panic!", "copy!!", "trap!?" })
 {
     int index = token.IndexOf('!');
@@ -22,4 +29,4 @@ foreach (var src in new[] { "trap!=x", "trap!eq x", "trap!eq" })
 foreach (var gap in new[] { " ", " /* gap */ ", "\n" })
     Expect("E_REMOVED_RT_FAIL", () => ContextualTaskBoundary.RejectRemovedRtFail("rt" + gap + "fail;", 2, 0));
 ContextualTaskBoundary.RejectRemovedRtFail("rt failure;", 2, 0);
-Console.WriteLine("57 diagnostic boundary cases passed");
+Console.WriteLine("65 diagnostic boundary cases passed");
