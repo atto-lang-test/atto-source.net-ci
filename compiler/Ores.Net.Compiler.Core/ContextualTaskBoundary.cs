@@ -24,8 +24,18 @@ internal static class ContextualTaskBoundary
         return error;
     }
 
+    internal static void RejectLifetimeCall(string source, string word, int index, int offset)
+    {
+        if (word is not ("lt" or "lifetime") || index >= source.Length || source[index] != '!') return;
+        int next = SkipTrivia(source, index + 1);
+        if (next < source.Length && source[next] == '(')
+            throw Failure("E_LIFETIME_CONTEXT", offset, index + 1,
+                "declare lt! a in the signature and use lt=a on borrowed types");
+    }
+
     internal static void CheckBangSeparator(string source, string word, int index, int offset)
     {
+        RejectLifetimeCall(source, word, index, offset);
         if (index >= source.Length || source[index] != '!' ||
             word is not ("trap" or "throw" or "raise" or "panic" or "copy" or "take" or
                 "move" or "borrow" or "share" or "pin" or "drop" or "pipe" or "rpipe" or
