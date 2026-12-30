@@ -11,10 +11,11 @@ internal sealed class HttpFramingException(int status) : IOException
     internal int Status { get; } = status;
 }
 
-/// <summary>One bounded HTTP/1.1 exchange on a nonblocking socket. Every data
+/// <summary>Bounded sequential HTTP/1.1 exchanges on a nonblocking socket. Every data
 /// plane operation registers with the root actor runtime's readiness service.
 /// The connection owns the framing bytes and never grants the socket to guest
-/// code. Replies close the connection, including protocol and admission errors.</summary>
+/// code. Protocol and admission errors retire the connection; a completed
+/// non-pipelined exchange can admit its next request.</summary>
 internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReactor reactor) : IDisposable
 {
     private const int MaxHeaderBytes = 8192;
@@ -23,11 +24,28 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
     private const int MaxChunkCount = 16384;
     private readonly byte[] _input = new byte[8192];
     private int _begin, _end, _started;
+    private bool _closeAfterResponse = true, _finished;
     private int _headerBytes;
     internal string Method { get; private set; } = "";
     internal string Path { get; private set; } = "/";
     internal string Target { get; private set; } = "/";
     internal bool HasStarted => Volatile.Read(ref _started) != 0;
+    internal bool CanReuse => _finished && !_closeAfterResponse;
+    internal void ForceClose() => _closeAfterResponse = true;
+
+    // No request permits are retained while waiting for a new sequential
+    // request. The socket remains owned by the carrier session.
+    internal async Task WaitForNextRequestAsync(CancellationToken cancellation)
+    {
+        if (!CanReuse) throw new InvalidOperationException("HTTP exchange cannot be reused");
+        Method = ""; Path = "/"; Target = "/";
+        Headers.Clear();
+        _started = 0;
+        _finished = false;
+        _closeAfterResponse = true;
+        await FillAsync(cancellation);
+    }
+
     internal Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     internal async Task<byte[]> ReadRequestAsync(int maximumBody, CancellationToken cancellation)
@@ -88,11 +106,16 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
                 throw new HttpFramingException(417);
             await WriteAllAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), cancellation);
         }
-        if (chunked) return await ReadChunkedAsync(maximumBody, cancellation);
-        byte[] body = new byte[length];
+        byte[] body = chunked ? await ReadChunkedAsync(maximumBody, cancellation) : new byte[length];
         try
         {
-            await ReadExactAsync(body, cancellation);
+            if (!chunked) await ReadExactAsync(body, cancellation);
+            bool explicitClose = Headers.TryGetValue("Connection", out string? connection) &&
+                connection.Split(',').Any(part => part.Trim().Equals("close", StringComparison.OrdinalIgnoreCase));
+            // Pipelined extra bytes in this read are never replayed as an
+            // independent request. The sequential keepalive contract begins
+            // only after an unambiguous complete request and response.
+            _closeAfterResponse = explicitClose || _begin != _end;
             return body;
         }
         catch { CryptographicOperations.ZeroMemory(body); throw; }
@@ -209,7 +232,8 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
             throw new InvalidOperationException("HTTP response already started");
         var head = new StringBuilder();
         head.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture))
-            .Append(' ').Append(Reason(status)).Append("\r\nConnection: close\r\n");
+            .Append(' ').Append(Reason(status)).Append("\r\n");
+        if (_closeAfterResponse) head.Append("Connection: close\r\n");
         if (!string.IsNullOrEmpty(contentType))
             head.Append("Content-Type: ").Append(contentType).Append("\r\n");
         if (status is not (204 or 304))
@@ -220,6 +244,7 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
         await WriteAllAsync(Encoding.ASCII.GetBytes(head.ToString()), cancellation);
         if (Method != "HEAD" && status is not (204 or 205 or 304))
             await WriteAllAsync(body, cancellation);
+        _finished = true;
     }
 
     internal async Task StartChunkedAsync(int status, string contentType,
@@ -229,8 +254,9 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
             throw new InvalidOperationException("HTTP response already started");
         var head = new StringBuilder();
         head.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(' ')
-            .Append(Reason(status)).Append("\r\nConnection: close\r\n")
-            .Append("Content-Type: ").Append(contentType).Append("\r\n");
+            .Append(Reason(status)).Append("\r\n");
+        if (_closeAfterResponse) head.Append("Connection: close\r\n");
+        head.Append("Content-Type: ").Append(contentType).Append("\r\n");
         if (Method != "HEAD" && status is not (204 or 205 or 304))
             head.Append("Transfer-Encoding: chunked\r\n");
         foreach (var (name, value) in headers)
@@ -248,9 +274,12 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
         await WriteAllAsync("\r\n"u8.ToArray(), cancellation);
     }
 
-    internal Task FinishChunkedAsync(int status, CancellationToken cancellation) =>
-        Method == "HEAD" || status is 204 or 205 or 304
-            ? Task.CompletedTask : WriteAllAsync("0\r\n\r\n"u8.ToArray(), cancellation);
+    internal async Task FinishChunkedAsync(int status, CancellationToken cancellation)
+    {
+        if (Method != "HEAD" && status is not (204 or 205 or 304))
+            await WriteAllAsync("0\r\n\r\n"u8.ToArray(), cancellation);
+        _finished = true;
+    }
 
     private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
     {

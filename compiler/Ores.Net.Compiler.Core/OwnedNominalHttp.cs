@@ -332,6 +332,10 @@ public static partial class OresStructuredParser
             {
                 case "port": return new Value(Int, Access.Value, receiver.Code + ".Port");
                 case "active": return new Value(Int, Access.Value, receiver.Code + ".Active");
+                case "accepted": return new Value(Int, Access.Value, receiver.Code + ".Accepted");
+                case "rejected": return new Value(Int, Access.Value, receiver.Code + ".Rejected");
+                case "completed": return new Value(Int, Access.Value, receiver.Code + ".Completed");
+                case "peak_active": return new Value(Int, Access.Value, receiver.Code + ".PeakActive");
                 case "accept":
                     Expect("("); Expect(")");
                     return new Value(new NominalType("Future", HttpExchange), Access.Owned,

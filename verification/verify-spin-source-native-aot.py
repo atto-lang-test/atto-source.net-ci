@@ -2,11 +2,65 @@
 """Publish actual Spin actor examples and server, then run unchanged socket suites."""
 
 import argparse
+import http.client
+import queue
+import threading
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+
+
+def verify_persistent_connection(binary, output):
+    import tempfile
+    with tempfile.TemporaryFile(mode="w+t") as errors:
+        server = subprocess.Popen([str(binary)], stdout=subprocess.PIPE, stderr=errors, text=True)
+        lines = queue.Queue()
+
+        def read_stdout():
+            for line in server.stdout:
+                lines.put(line.strip())
+
+        threading.Thread(target=read_stdout, daemon=True).start()
+        connection = None
+        checks = []
+        try:
+            if lines.get(timeout=20) != "true":
+                raise AssertionError("Spin builder must reject a second build")
+            port = int(lines.get(timeout=10))
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            first = None
+            for path, expected in (
+                ("/shared", b"shared"),
+                ("/private", b"private"),
+                ("/users/a?q=b", b"a|b|"),
+                ("/shared", b"shared"),
+                ("/__stop", b"stopping"),
+            ):
+                connection.request("GET", path)
+                current = connection.sock
+                if first is None:
+                    first = current
+                response = connection.getresponse()
+                if response.status != 200 or response.read() != expected or current is not first:
+                    raise AssertionError(f"persistent same-socket request failed: {path}")
+                checks.append(path)
+            if server.wait(timeout=15) != 0:
+                raise AssertionError("persistent Spin server shutdown failed")
+        finally:
+            if connection is not None:
+                connection.close()
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+        receipt = f"SPIN_NET_PERSISTENT_SAME_SOCKET_PASS exchanges={len(checks)}\n"
+        output.write_text(receipt)
+        print(receipt, end="")
 
 
 def main():
@@ -63,6 +117,7 @@ def main():
         if result.returncode:
             print(result.stderr, file=sys.stderr)
             raise SystemExit(result.returncode)
+    verify_persistent_connection(binaries["tests/server.atto"], out / "persistent-connection.log")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@
     <EmbeddedResource Include="../../stdlib/std/stream_watermarks.atto" LogicalName="Atto.Lib.Std.StreamWatermarks" />
     <EmbeddedResource Include="../../stdlib/core/utf8_width_v1.atto" LogicalName="Atto.Lib.Core.Utf8WidthV1" />
     <EmbeddedResource Include="../../stdlib/core/budget_growth_v2.atto" LogicalName="Atto.Lib.Core.BudgetGrowthV2" />
+    <EmbeddedResource Include="../../stdlib/alloc/string.atto" LogicalName="Atto.Lib.Alloc.String" />
     <EmbeddedResource Include="../../stdlib/core/html_text_width_v1.atto" LogicalName="Atto.Lib.Core.HtmlTextWidthV1" />
   </ItemGroup>
   <!-- The production Native AOT compiler uses System.Reflection.Metadata only.

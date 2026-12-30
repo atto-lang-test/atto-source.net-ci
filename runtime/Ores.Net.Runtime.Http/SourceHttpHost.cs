@@ -97,7 +97,11 @@ public sealed class SourceHttpListener : IAsyncDisposable
     }
 
     public long Port => _server!.Address.Port;
-    public long Active => Volatile.Read(ref _closed) == 0 ? _server!.ActiveRequests : 0;
+    public long Active => _server!.ActiveRequests;
+    public long Accepted => _server!.Accepted;
+    public long Rejected => _server!.Rejected;
+    public long Completed => _server!.Completed;
+    public long PeakActive => _server!.PeakActive;
     public async Task<SourceHttpExchange> AcceptAsync()
     {
         while (true)

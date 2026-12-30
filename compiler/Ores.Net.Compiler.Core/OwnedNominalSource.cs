@@ -24,10 +24,10 @@ public static partial class OresStructuredParser
         IReadOnlyList<SourceUnitIdentity> Sources, string GraphSha256);
 
     public static OwnedNominalModuleCompilation EmitOwnedNominalModules(string entrypoint,
-        IReadOnlyList<string> sourceRoots)
+        IReadOnlyList<string> sourceRoots, bool allowLibrary = false)
     {
         ResolvedSourceGraph graph = OresSourceModuleCompiler.LoadGraph(entrypoint, sourceRoots, ownedNominal: true);
-        return new OwnedNominalModuleCompilation(new NominalSourceReader(graph.Units).Emit(),
+        return new OwnedNominalModuleCompilation(new NominalSourceReader(graph.Units).Emit(allowLibrary),
             graph.Witnesses, graph.GraphSha256);
     }
 
@@ -324,6 +324,13 @@ public static partial class OresStructuredParser
 
         private string FieldDefault(NominalType type)
         {
+            if (type.Array && Take("new"))
+            {
+                NominalType allocated = ReadType();
+                if (allocated != type) throw Error("INIT", "array field initializer type mismatch");
+                Expect("("); Expect(")");
+                return $"new {TypeCode(type)}()";
+            }
             if (type == Text) return ReadTextLiteral();
             if (type.Array)
             {
@@ -515,7 +522,7 @@ public static partial class OresStructuredParser
                 Suspend: suspend, ActorKey: actorKey, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
         }
 
-        private void ReadDeclarations()
+        private void ReadDeclarations(bool allowLibrary)
         {
             foreach (SourceScope scope in sourceScopes)
             {
@@ -629,8 +636,11 @@ public static partial class OresStructuredParser
                 if (actor.OnStart is { } hook) ValidateSignature(hook);
             }
             SwitchScope(entryScope);
-            if (!functions.TryGetValue(entryScope.Canonical("main"), out Method? main) ||
-                main.Result != Int && main.Result != Void || main.Parameters.Count != 0)
+            if (!functions.TryGetValue(entryScope.Canonical("main"), out Method? main))
+            {
+                if (!allowLibrary) throw Error("ENTRY", "expected main(): int or void");
+            }
+            else if (main.Result != Int && main.Result != Void || main.Parameters.Count != 0)
                 throw Error("ENTRY", "expected main(): int or void");
         }
 
@@ -658,9 +668,9 @@ public static partial class OresStructuredParser
         private void Line(int indentation, string text) =>
             output.Append(' ', indentation * 4).AppendLine(text);
 
-        internal string Emit()
+        internal string Emit(bool allowLibrary = false)
         {
-            ReadDeclarations();
+            ReadDeclarations(allowLibrary);
             Line(0, "// Generated from checked Atto nominal ownership and types.");
             Line(0, "#nullable enable");
             Line(0, "using System;");
@@ -692,17 +702,19 @@ public static partial class OresStructuredParser
                 EmitClass(owner);
             Line(0, "internal static class NominalProgram");
             Line(0, "{");
-            Method entry = functions[entryScope.Canonical("main")];
-            string entryCall = FunctionIdentifier(entryScope.Canonical("main")) + "()";
-            if (entry.Suspend)
+            if (functions.TryGetValue(entryScope.Canonical("main"), out Method? entry))
             {
-                if (entry.Result != Void || !usesHttp)
-                    throw Error("ENTRY", "suspended nominal root requires the HTTP supervisor and void result");
-                Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync({CallableCode(entry)}); return 0L; }}");
+                string entryCall = FunctionIdentifier(entryScope.Canonical("main")) + "()";
+                if (entry.Suspend)
+                {
+                    if (entry.Result != Void || !usesHttp)
+                        throw Error("ENTRY", "suspended nominal root requires the HTTP supervisor and void result");
+                    Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync({CallableCode(entry)}); return 0L; }}");
+                }
+                else if (entry.Result == Void)
+                    Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
+                else Line(1, $"public static long Run() => {entryCall};");
             }
-            else if (entry.Result == Void)
-                Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
-            else Line(1, $"public static long Run() => {entryCall};");
             foreach (Method function in functions.Values)
                 EmitMethod(function);
             foreach (HttpActor actor in httpActors.Values)
@@ -718,11 +730,19 @@ public static partial class OresStructuredParser
         private void EmitCoreTypes()
         {
             output.AppendLine("""
+                internal static class GuestShift
+                {
+                    internal static int Count(long value) => value is >= 0 and <= 63
+                        ? (int)value : throw new ArgumentOutOfRangeException(nameof(value));
+                }
+
                 internal sealed class GuestArray<T>
                 {
                     private readonly List<T> items = new();
                     internal long Size => items.Count;
                     internal T Get(long index) => items[checked((int)index)];
+                    internal GuestOption<T> GetCopy(long index) => index >= 0 && index < items.Count
+                        ? GuestOption<T>.Some(items[(int)index]) : GuestOption<T>.None();
                     internal void Add(T value) => items.Add(value);
                     internal GuestOption<T> Pop()
                     {
@@ -754,6 +774,7 @@ public static partial class OresStructuredParser
                     internal static GuestOption<T> None() => new(false, default!);
                     internal bool IsNone() => !present;
                     internal bool IsSome() => present;
+                    internal T UnwrapOr(T fallback) => present ? Unwrap() : fallback;
                     internal T Unwrap()
                     {
                         if (!present) throw new InvalidOperationException("None");
@@ -1075,6 +1096,23 @@ public static partial class OresStructuredParser
                     if (method!.Constructor) RequireCompleteConstructor();
                     ForStatement(indentation);
                 }
+                else if (Take("while"))
+                {
+                    Dictionary<Binding, bool> before = LiveBindings();
+                    Value condition = Expression();
+                    RequireType(condition, Bool);
+                    Expect("do");
+                    Line(indentation, $"while ({condition.Code})");
+                    Line(indentation, "{");
+                    scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+                    Statements(indentation + 1, "done");
+                    Expect("done");
+                    LeaveScope();
+                    Line(indentation, "}");
+                    foreach (var (binding, live) in before)
+                        if (live && !binding.Live)
+                            throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+                }
                 else if (Take("loop"))
                 {
                     if (!method!.Suspend || method.ActorKey is not null && !httpActors[method.ActorKey].GeneralAsync)
@@ -1204,7 +1242,11 @@ public static partial class OresStructuredParser
                 annotation = ReadType();
                 name = Name();
             }
-            else name = Name();
+            else
+            {
+                name = Name();
+                if (Take(":") || Take("as")) annotation = ReadType();
+            }
             Expect("=");
             Value value = Expression(expected: annotation);
             NominalType type = annotation ?? value.Type;
@@ -1233,8 +1275,8 @@ public static partial class OresStructuredParser
         private string Assignment()
         {
             Value place = Prefix();
-            if (!place.Type.Scalar || !place.Rebind)
-                throw Error("OWNERSHIP", "assignment requires a rebindable scalar place");
+            if (!place.Rebind)
+                throw Error("OWNERSHIP", "assignment requires a rebindable place");
             if (HasConflictingLoan(place, mutable: true))
                 throw Error("BORROW", "assignment conflicts with an active loan");
             if (Take("++") || Take("--"))
@@ -1245,7 +1287,13 @@ public static partial class OresStructuredParser
             }
             if (!Take("<-")) Expect("=");
             Value value = Expression(expected: place.Type);
-            RequireType(value, place.Type);
+            value = CheckArgument(value, place.Type,
+                place.Type.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake);
+            if (place.Type.Owned && place.Path.Length == 0 && place.Binding is { } binding)
+            {
+                if (!binding.Owns) throw Error("OWNERSHIP", "replacement requires an owning local");
+                binding.Live = true;
+            }
             return $"{place.Code} = {value.Code}";
         }
 
@@ -1309,10 +1357,10 @@ public static partial class OresStructuredParser
             {
                 Value left = Prefix();
                 EnsureReadable(left);
-                while (OperatorPriority(Current.Text) is int priority && priority > precedence)
+                while (OperatorPriority(NominalOperator()) is int priority && priority > precedence)
                 {
-                    string op = Current.Text;
-                    index++;
+                    string op = NominalOperator();
+                    index += op is "<<<" or ">>>" ? 3 : 1;
                     Dictionary<Binding, bool>? before = op is "&&" or "||" ? LiveBindings() : null;
                     Value right = Expression(priority);
                     if (before is not null) Join(before, LiveBindings());
@@ -1343,14 +1391,29 @@ public static partial class OresStructuredParser
             finally { expectedExpression = previousExpected; depth--; }
         }
 
+        private string NominalOperator()
+        {
+            string token = Current.Text;
+            if (token is "<" or ">" && index + 2 < tokens.Count &&
+                tokens[index + 1].Text == token && tokens[index + 2].Text == token &&
+                tokens[index + 1].Offset == Current.Offset + 1 &&
+                tokens[index + 2].Offset == Current.Offset + 2)
+                return token + token + token;
+            return token;
+        }
+
         private static int? OperatorPriority(string op) => op switch
         {
             "||" => 1,
             "&&" => 2,
-            "is" or "eq" or "neq" or "==" or "!=" or "!eq" => 3,
-            "<" or ">" or "<=" or ">=" => 4,
-            "+" or "-" => 5,
-            "*" or "/" => 6,
+            "|" => 3,
+            "^^" => 4,
+            "&" => 5,
+            "is" or "eq" or "neq" or "==" or "!=" or "!eq" => 6,
+            "<" or ">" or "<=" or ">=" => 7,
+            "<<<" or ">>>" or "ashr" => 8,
+            "+" or "-" => 9,
+            "*" or "/" => 10,
             _ => null
         };
 
@@ -1698,6 +1761,13 @@ public static partial class OresStructuredParser
                 case "get":
                     return ArrayRead(receiver, Arguments([new Parameter("index", Int, ParameterMode.Value)],
                         receiver), projection: false);
+                case "get_copy":
+                    if (!receiver.Type.Argument!.Scalar)
+                        throw Error("COPY", "get_copy requires a Copy element");
+                    EnsureReadable(receiver);
+                    string at = Arguments([new Parameter("index", Int, ParameterMode.Value)], receiver);
+                    return new Value(new NominalType("Option", receiver.Type.Argument), Access.Owned,
+                        $"{receiver.Code}.GetCopy({at})", Writable: true);
                 case "add":
                     EnsureWritable(receiver);
                     NominalType element = receiver.Type.Argument!;
@@ -1737,6 +1807,15 @@ public static partial class OresStructuredParser
 
         private Value TaggedMember(Value receiver, string member)
         {
+            if (member == "unwrap_or" && receiver.Type.Option)
+            {
+                NominalType payload = receiver.Type.Argument!;
+                if (!payload.Scalar)
+                    throw Error("TAGGED", "unwrap_or requires a Copy payload in this profile");
+                string fallback = Arguments([new Parameter("fallback", payload, ParameterMode.Value)]);
+                receiver = ConsumeIntrinsicReceiver(receiver);
+                return new Value(payload, Access.Value, $"{receiver.Code}.UnwrapOr({fallback})");
+            }
             Expect("("); Expect(")");
             string query = member switch
             {
@@ -1869,6 +1948,15 @@ public static partial class OresStructuredParser
             RequireType(left, Int); RequireType(right, Int);
             if (op is "<" or ">" or "<=" or ">=")
                 return new Value(Bool, Access.Value, $"({left.Code} {op} {right.Code})");
+            if (op is "<<<" or ">>>" or "ashr")
+            {
+                string shift = op switch { "<<<" => "<<", ">>>" => ">>>", _ => ">>" };
+                // Checked count conversion and explicit interval reject CLR's
+                // masked shift-distance behavior.
+                return new Value(Int, Access.Value,
+                    $"({left.Code} {shift} GuestShift.Count({right.Code}))");
+            }
+            if (op == "^^") op = "^";
             return new Value(Int, Access.Value, $"checked({left.Code} {op} {right.Code})");
         }
     }

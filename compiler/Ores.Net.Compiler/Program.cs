@@ -253,8 +253,9 @@ bool validStaticFacts = args.Length == 2 &&
     (args[0] == "static-facts" || args[0] == "static-facts-structured");
 // Explicit source-only preview. Never accept actor pipes in normal check/compile.
 bool validActorPipePlan = args.Length == 2 && args[0] == "plan-actor-pipe";
+bool nominalModuleCheck = args.Length >= 1 && args[0] == "check-owned-nominal-modules";
 bool nominalModuleCommand = args.Length >= 1 && args[0] == "emit-owned-nominal-modules-csharp";
-bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-modules" or "emit-owned-nominal-modules-csharp";
+bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-modules" or "emit-owned-nominal-modules-csharp" or "check-owned-nominal-modules";
 if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValue ||
         (!validCheck && !validCompile) || !string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))) ||
     (mathI64Granted && !validCheck && !validCompile) ||
@@ -265,6 +266,7 @@ if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValu
     Console.Error.WriteLine("       oresnet compile-class-scalar-v1 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet emit-http-actors-csharp input.atto --out path/HttpActors.g.cs");
     Console.Error.WriteLine("       oresnet emit-owned-nominal-csharp input.atto --out path/NominalProgram.g.cs");
+    Console.Error.WriteLine("       oresnet check-owned-nominal-modules input.atto --root ROOT");
     Console.Error.WriteLine("       oresnet emit-owned-nominal-modules-csharp input.atto --root ROOT --out path/NominalProgram.g.cs");
     Console.Error.WriteLine("       oresnet emit-actor-await-csharp AwaitCounter.atto --out path/AwaitActor_Counter.g.cs");
     Console.Error.WriteLine("       oresnet check-udp-task-i64 input.atto | oresnet compile-udp-task-i64 input.atto --out path/OresGenerated.dll");
@@ -291,14 +293,15 @@ try
         }
         if (root is null || (args[0] == "compile-modules" || nominalModuleCommand) != (output is not null))
             throw new ArgumentException("Module command requires one --root and an emission command requires --out");
-        if (nominalModuleCommand)
+        if (nominalModuleCheck || nominalModuleCommand)
         {
-            if (Path.GetExtension(output) != ".cs")
+            if (nominalModuleCommand && Path.GetExtension(output) != ".cs")
                 throw new ArgumentException("Nominal module source output must have .cs extension");
             var nominal = OresStructuredParser.EmitOwnedNominalModules(args[1],
-                new[] { root }.Concat(dependencies).ToArray());
-            WriteAtomicSource(output!, nominal.CSharp);
-            WriteModuleReceipt("typed-nominal-static-source", nominal.GraphSha256, nominal.Sources);
+                new[] { root }.Concat(dependencies).ToArray(), allowLibrary: nominalModuleCheck);
+            if (nominalModuleCommand) WriteAtomicSource(output!, nominal.CSharp);
+            WriteModuleReceipt(nominalModuleCheck ? "typed-nominal-source-check" : "typed-nominal-static-source",
+                nominal.GraphSha256, nominal.Sources);
             return 0;
         }
         if (output is not null && Path.GetFileName(output) != "OresGenerated.dll")
