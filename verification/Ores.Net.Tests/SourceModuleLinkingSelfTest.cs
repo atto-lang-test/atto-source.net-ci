@@ -582,6 +582,59 @@ internal static class SourceModuleLinkingSelfTest
                         "Numeric CIL differential checksum disagrees with independent Forge oracle");
                 }
             }
+            string packageApp = Path.Combine(root, "declared-app");
+            string packageProvider = Path.Combine(root, "declared-provider");
+            Directory.CreateDirectory(packageApp);
+            Directory.CreateDirectory(packageProvider);
+            string packageEntry = Path.Combine(packageApp, "main.atto");
+            string providerFile = Path.Combine(packageProvider, "provider.atto");
+            File.WriteAllText(Path.Combine(packageApp, ".atto.pkg.toml"), """
+                [package]
+                name = "@acme.demo.app"
+                version = "1.0.0"
+                [dependencies]
+                "@acme.demo.provider" = { path = "../declared-provider" }
+                """);
+            string providerManifest = """
+                [package]
+                name = "@acme.demo.provider"
+                version = "1.0.0"
+                [namespaces]
+                "routing.api" = "provider.atto"
+                [exports]
+                "public/router" = "routing.api"
+                """;
+            File.WriteAllText(Path.Combine(packageProvider, ".atto.pkg.toml"), providerManifest);
+            const string providerSource = "namespace routing.api; define pub module router as pub fnc twice(int n): int { return n * 2; } fnc hidden(): int { return 1; } end";
+            File.WriteAllText(providerFile, providerSource);
+            const string packageMain = "import module router as route from pkg '@acme.demo.provider/public/router'; pub fnc main(): int { return route.twice(21); }";
+            File.WriteAllText(packageEntry, packageMain);
+            SourceModuleCompilation CompilePackage() => OresSourceModuleCompiler.Compile(packageEntry, new[] { packageApp });
+            var packageCompiled = CompilePackage();
+            Require(packageCompiled.Sources.Count == 4 && packageCompiled.Sources.Any(w => w.Path == "pkg/@acme.demo.provider/.atto.pkg.toml"),
+                "declared path package graph records both source and manifest identities");
+            string packageAssembly = Path.Combine(packageApp, "OresGenerated.dll");
+            CilEmitter.EmitLibrary(packageCompiled.Module, packageAssembly);
+            using (var image = AssemblyDefinition.ReadAssembly(packageAssembly))
+                Require(CfgCilTestInterpreter.Evaluate(image.MainModule.Types.Single(t => t.Name == "OresProgram").Methods.Single(m => m.Name == "Run")) == 42,
+                    "declared package public module alias executes via linked CIL");
+            foreach (var bad in new[] {
+                (source: packageMain.Replace("@acme.demo.provider", "@acme.demo.absent"), diagnostic: "E_PACKAGE_UNDECLARED"),
+                (source: packageMain.Replace("public/router", "provider.atto"), diagnostic: "E_PACKAGE_NAMESPACE"),
+                (source: packageMain.Replace("pkg '@acme.demo.provider/public/router'", "\"../declared-provider/provider.atto\""), diagnostic: "E_PACKAGE_UNDECLARED") })
+            {
+                File.WriteAllText(packageEntry, bad.source);
+                Reject(CompilePackage, "invalid package import", bad.diagnostic);
+            }
+            File.WriteAllText(packageEntry, packageMain);
+            File.WriteAllText(providerFile, providerSource.Replace("pub module", "module"));
+            Reject(CompilePackage, "private package module", "E_PACKAGE_NAMESPACE");
+            File.WriteAllText(providerFile, providerSource.Replace("namespace routing.api", "namespace routing.other"));
+            Reject(CompilePackage, "namespace ownership mismatch", "E_PACKAGE_NAMESPACE");
+            File.WriteAllText(providerFile, providerSource);
+            File.WriteAllText(Path.Combine(packageProvider, ".atto.pkg.toml"), providerManifest + "\n[dependencies]\n\"@acme.demo.app\" = { path = \"../declared-app\" }\n");
+            Reject(CompilePackage, "cyclic declared package graph", "E_PACKAGE_CYCLE");
+            Console.WriteLine("PASS declared path package exports, CIL result and negative graph boundaries");
             Console.WriteLine("PASS compiler-emitted canonical numeric CIL: 30000 parameterized signed-i64 differential results");
             Console.WriteLine("PASS canonical numeric.atto compiler-owned 12 CIL results, six aliases, shadowing and negative imports");
             Console.WriteLine("PASS canonical .atto negative imports, nested package authority, witness and path guards");

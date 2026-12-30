@@ -289,8 +289,13 @@ public static partial class OresStructuredParser
     internal static IReadOnlyList<SourceImport> ReadLinkedImports(string source,
         bool compilerOwnedCoreNamespace = false)
     {
-        var reader = new Reader(LexLinked(source),
-            allowCoreNamespace: compilerOwnedCoreNamespace);
+        var reader = new Reader(LexLinked(source), allowCoreNamespace: compilerOwnedCoreNamespace);
+        return reader.ReadImports();
+    }
+
+    internal static IReadOnlyList<SourceImport> ReadPackageLinkedImports(string source, string expectedNamespace)
+    {
+        var reader = new Reader(LexLinked(source), expectedPackageNamespace: expectedNamespace);
         return reader.ReadImports();
     }
 
@@ -1501,7 +1506,8 @@ public static partial class OresStructuredParser
 
     private sealed partial class Reader(List<Token> tokens, LinkedModuleContext? linking = null,
         bool allowCoreNamespace = false, bool productionGuard = false,
-        bool strictConditionals = false, bool allowDeferredStdout = false, string? sourceText = null)
+        bool strictConditionals = false, bool allowDeferredStdout = false, string? sourceText = null,
+        string? expectedPackageNamespace = null)
     {
         private sealed record LocalBinding(IrValueType Type, StructuredBindingKind Kind,
             long? ConstantValue, string? StorageName = null);
@@ -1650,7 +1656,19 @@ public static partial class OresStructuredParser
             // File-level namespace metadata is not a runtime object or an
             // ambient import. It is admitted here only for SHA-pinned Core
             // source identities; all other namespaces remain fail-closed.
-            if (Take("use"))
+            string? expectedNamespace = linking?.ExpectedPackageNamespace ?? expectedPackageNamespace;
+            if (expectedNamespace is not null)
+            {
+                Take("use");
+                Expect("namespace");
+                string actual = Name();
+                while (Take(".")) actual += "." + Name();
+                Expect(";");
+                if (actual != expectedNamespace)
+                    throw Error("E_PACKAGE_NAMESPACE: exported file declares a different namespace");
+                currentNamespace = actual;
+            }
+            else if (Take("use"))
             {
                 Expect("namespace");
                 if (Name() != "atto") throw Error("Core namespace root must be atto");
@@ -1755,7 +1773,12 @@ public static partial class OresStructuredParser
                     index++;
                     name = Name();
                 }
+                string exportedName = name;
+                if (kind != "builtin_namespace" && Take("as")) name = Name();
                 Expect("from");
+                bool packageImport = Take("pkg");
+                if (packageImport && kind != "module")
+                    throw Error("E_PACKAGE_SELECTOR_UNSUPPORTED: declared package exports support module selectors");
                 string quoted = Current.Text;
                 if (quoted.Length < 3 ||
                     (quoted[0] != '"' && quoted[0] != '\'') ||
@@ -1771,7 +1794,7 @@ public static partial class OresStructuredParser
                 index++;
                 Expect(";");
                 if (imports.Count >= 64) throw Error("Import declaration budget exceeded");
-                imports.Add(new SourceImport(kind, name, quoted[1..^1], offset));
+                imports.Add(new SourceImport(kind, name, quoted[1..^1], offset, exportedName, packageImport));
             }
             RejectUnlinkedAliases();
             return imports.AsReadOnly();
@@ -1887,6 +1910,8 @@ public static partial class OresStructuredParser
             else if (Current.Text == "define" && index + 1 < tokens.Count &&
                      tokens[index + 1].Text == "module")
             {
+                if (linking!.ExpectedPackageNamespace is not null)
+                    throw Error("E_PACKAGE_NAMESPACE: package module must be public");
                 index += 2;
                 declaredModule = Name();
                 Expect("as");
