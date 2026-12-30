@@ -7,6 +7,7 @@ internal static class ActorDispatchDomainsSelfTest
     public static void Run()
     {
         RejectOversizedSchedulerConfiguration();
+        IdleReactorCarrierReentersPollWithoutLaneDelay();
         RealReadinessAndActorDataUseTheSameCarrier();
         RealTcpAcceptReadWriteUseTheSameCarrier();
         var options = new ActorDispatcherOptions
@@ -381,6 +382,62 @@ internal static class ActorDispatchDomainsSelfTest
         {
             QueueCapacityPerDomain = ActorDispatcherOptions.MaxQueueCapacityPerDomain + 1
         }), "unbounded dispatch queue capacity rejected");
+    }
+
+    private sealed class ReadyBatchReactor : SharedReactorPool.IReactor, IDisposable
+    {
+        internal const int ReadyBatches = 256;
+        internal readonly ManualResetEventSlim Drained = new();
+        private readonly AutoResetEvent _wake = new(false);
+        private int _polls;
+
+        internal int Polls => Volatile.Read(ref _polls);
+
+        public void Poll(bool mayWait)
+        {
+            int count = Interlocked.Increment(ref _polls);
+            if (count <= ReadyBatches)
+            {
+                if (count == ReadyBatches) Drained.Set();
+                return;
+            }
+            if (mayWait) _wake.WaitOne(10);
+        }
+
+        public void Wake() => _wake.Set();
+
+        public void Dispose()
+        {
+            Drained.Dispose();
+            _wake.Dispose();
+        }
+    }
+
+    private static void IdleReactorCarrierReentersPollWithoutLaneDelay()
+    {
+        using var reactor = new ReadyBatchReactor();
+        using var domains = new ActorDispatchDomains(new ActorDispatcherOptions
+        {
+            SharedWorkers = 1,
+            SharedReactor = reactor
+        });
+
+        // Each poll immediately retires one synthetic readiness batch. A
+        // lane park between those batches costs >= 2.5 seconds, whereas the
+        // elected carrier should return directly to the poll loop.
+        Require(reactor.Drained.Wait(TimeSpan.FromSeconds(2)),
+            "elected idle carrier drains ready batches without a second lane park");
+
+        // After the batches, the reactor performs its actual bounded wait.
+        // The elected carrier must remain wakeable without busy polling.
+        int before = reactor.Polls;
+        Thread.Sleep(120);
+        Require(reactor.Polls - before < 60, "idle reactor bounded wait prevents busy polling");
+        using var delivered = new ManualResetEventSlim();
+        Require(domains.TryDispatch(ActorKind.Shared, delivered.Set) &&
+            delivered.Wait(TimeSpan.FromSeconds(5)), "idle reactor wake schedules a shared carrier turn");
+        Require(domains.TotalStartedWorkers == 1 && domains.SharedReactorFailure is null,
+            "readiness and shared work use one carrier");
     }
 
     private static void RealReadinessAndActorDataUseTheSameCarrier()

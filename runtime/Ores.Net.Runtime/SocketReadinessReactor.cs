@@ -409,10 +409,19 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         int wait;
         lock (_gate)
         {
-            if (_disposed) return;
-            if (_failure is not null) CompleteAllLocked(SocketReadiness.Failed);
+            if (_disposed) throw new ObjectDisposedException(nameof(SocketReadinessReactor));
+            if (_failure is { } failure)
+            {
+                CompleteAllLocked(SocketReadiness.Failed);
+                // Keep publishing all accepted completions before telling the
+                // carrier loop that this readiness service cannot progress.
+                if (_ready.Count == 0)
+                    throw new InvalidOperationException("Socket readiness service failed", failure);
+            }
             snapshot = _active.Values.Concat(_timers).Concat(_processDescriptors.Values).ToArray();
-            wait = mayWait && !_closed && _ready.Count == 0 ? MaxPollMicroseconds : 0;
+            // A closed but still live reactor can park on its wake descriptor
+            // after retiring pending completions. It admits no new watches.
+            wait = mayWait && _ready.Count == 0 ? MaxPollMicroseconds : 0;
             long now = Stopwatch.GetTimestamp();
             foreach (Watch watch in snapshot)
             {

@@ -468,29 +468,35 @@ public sealed class ActorDispatchDomains : IDisposable
                         }
                         continue;
                     }
-                    PollReactor(true);
+                    bool polledWithWait = PollReactor(true);
                     turns = 0;
-                    // Other idle carriers park. A busy reactor cannot monopolize
-                    // readiness because each poll returns within its time bound.
-                    if (lane.Queue.TryTake(out item, IdleParkMilliseconds))
+                    // The elected idle carrier already parked inside the
+                    // reactor, whose wake descriptor interrupts it for new
+                    // work. Return directly to the queue/poll loop so socket
+                    // readiness never waits for a second, unrelated lane park.
+                    // Other idle carriers may park in their work queue.
+                    if (!polledWithWait && lane.Queue.TryTake(out item, IdleParkMilliseconds))
                         item.Execute(lane);
                 }
             }
             finally { t_currentLane = null; }
         }
 
-        private void PollReactor(bool mayWait)
+        private bool PollReactor(bool mayWait)
         {
             if (_reactor is null || ReactorFailure is not null || Closed ||
                     Interlocked.CompareExchange(ref _pollOwner, 1, 0) != 0)
-                return;
+                return false;
             try
             {
-                _reactor.Poll(mayWait && !Closed && QueuedTurns == 0);
+                bool waiting = mayWait && !Closed && QueuedTurns == 0;
+                _reactor.Poll(waiting);
+                return waiting;
             }
             catch (Exception failure)
             {
                 Interlocked.CompareExchange(ref _reactorFailure, failure, null);
+                return false;
             }
             finally { Volatile.Write(ref _pollOwner, 0); }
         }
