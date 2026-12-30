@@ -285,8 +285,10 @@ public static partial class OresStructuredParser
             { Name: "Error", Argument: null } => "Ores.Net.Runtime.GuestError",
             { Name: "IoError", Argument: null } => "Ores.Net.Runtime.Http.SourceIoError",
             { Name: "RequestError" } => "SourceRequestError",
-            { Name: var name } when name.StartsWith("ActorRef:", StringComparison.Ordinal) => "SourceLocalActorRef",
+            { Name: var name } when name.StartsWith("ActorRef:", StringComparison.Ordinal) =>
+                IsStageActor(name["ActorRef:".Length..]) ? "SourceStageActorRef" : "SourceLocalActorRef",
             { Name: "UnaryRequest", Argument: { } payload } => $"IGuestUnaryRequest<{TypeCode(payload)}>",
+            { Name: "ActorPipeGraph" } => "SourceActorPipeGraph",
             { Name: "Stream", Argument: { } payload } => $"SourcePullStream<{TypeCode(payload)}>",
             { Name: "Observable", Argument: { } payload } => $"SourceObservable<{TypeCode(payload)}>",
             { Name: "Flow", Argument: { } payload } => $"SourceFlow<{TypeCode(payload)}>",
@@ -312,6 +314,7 @@ public static partial class OresStructuredParser
             { Name: "HttpHandler" } => "SourceHttpHandler",
             { Name: "HttpServer" } => "SourceHttpListener",
             { Name: "HttpResponse" } => "ActorHttpResponse",
+            { Name: "ActorMail" } when InStageActor => "SourceStageMail",
             { Name: "ActorMail", Argument: { Name: "HttpRequest" } } => "SourceUnaryHttpMail",
             { Name: "HttpRequest" } => "SourceUnaryHttpRequest",
             { Name: "ActorMail", Argument: { Name: "String" } } or { Name: "HttpTicket" } => "SourceHttpMail",
@@ -321,7 +324,7 @@ public static partial class OresStructuredParser
 
         private void ValidateType(NominalType type, bool allowVoid = false)
         {
-            if (IsStreamType(type)) { ValidateType(type.Argument!); usesProcessIo = true; return; }
+            if (IsStreamType(type)) { if (type.Argument is { } payload) ValidateType(payload); usesProcessIo = true; return; }
             if (type.Channel) { ValidateType(type.Argument!); usesProcessIo = true; return; }
             if (type.Copy || type == ErrorValue || allowVoid && type.Void) return;
             if (type == IoErrorValue)
@@ -804,6 +807,16 @@ public static partial class OresStructuredParser
             foreach (LocalActor actor in localActors.Values)
             {
                 SwitchScope(sourceByIdentity[actor.Receive.Unit]);
+                if (actor.StageInput is { } input)
+                {
+                    ValidateActorTransfer(input);
+                    ValidateActorTransfer(actor.StageOutput!);
+                }
+                foreach (var contract in actor.Contracts)
+                {
+                    ValidateActorTransfer(contract.Key);
+                    ValidateActorTransfer(contract.Value);
+                }
                 ValidateSignature(actor.Receive);
                 if (actor.Init is { } init) ValidateSignature(init);
                 if (actor.TearDown is { } teardown) ValidateSignature(teardown);
@@ -1129,6 +1142,14 @@ public static partial class OresStructuredParser
             foreach (Field field in owner.Fields)
             {
                 string visibility = field.Public ? "internal" : "private";
+                if (field.Default == "default!")
+                {
+                    string storage = FieldIdentifier(field.Name);
+                    Line(1, $"private {TypeCode(field.Type)} storage_{storage} = default!;");
+                    Line(1, $"internal bool IsInitialized_{storage} {{ get; private set; }}");
+                    Line(1, $"{visibility} {TypeCode(field.Type)} {storage} {{ get => IsInitialized_{storage} ? storage_{storage} : throw new InvalidOperationException(\"State read before initialization\"); set {{ storage_{storage} = value; IsInitialized_{storage} = true; }} }}");
+                    continue;
+                }
                 string readOnly = field.Rebind || field.Type.Owned ? "" : "readonly ";
                 string initial = field.Default is null ? ";" : " = " + field.Default + ";";
                 Line(1, $"{visibility} {readOnly}{TypeCode(field.Type)} {FieldIdentifier(field.Name)}{initial}");
@@ -1171,6 +1192,9 @@ public static partial class OresStructuredParser
             selfBinding = declaration.Owner is null || declaration.Static ? null :
                 new Binding("self", new NominalType(declaration.Owner), false, false, declaration.MutableReceiver);
             initializedFields.Clear();
+            stageInitialized.Clear();
+            stageInitConditionalDepth = 0;
+            stageAssigning = false;
             initializingField = false;
             if (declaration.Constructor)
                 foreach (Field field in classes[declaration.Owner!].Fields)
@@ -1183,7 +1207,8 @@ public static partial class OresStructuredParser
                 ? Bind("_actor_mail", localActor ? LocalActorContextType : HttpMail, false, false) : null;
             string staticPart = declaration.Owner is null || declaration.Static ? "static " : "";
             bool parks = parksForOutput.Contains(declaration);
-            bool asyncMethod = declaration.ActorKey is null && (declaration.Suspend || parks) ||
+            bool asyncMethod = localActor && InStageActor && declaration.Suspend ||
+                declaration.ActorKey is null && (declaration.Suspend || parks) ||
                 declaration.ActorKey is not null && !localActor && !declaration.ActorHook &&
                 (!declaration.ActorHelper || declaration.Suspend || parks) && httpActors[declaration.ActorKey].GeneralAsync;
             string resultCode = asyncMethod
@@ -1223,6 +1248,7 @@ public static partial class OresStructuredParser
             }
             else returns = Statements(2, "}");
             if (declaration.Constructor) RequireCompleteConstructor();
+            if (!returns) RequireStageInitialization();
             if (declaration.ActorKey is not null && !localActor && !declaration.ActorHook && !declaration.ActorHelper &&
                 !httpActors[declaration.ActorKey].Unary && !httpActors[declaration.ActorKey].GeneralAsync &&
                 !actorTerminalAwait)
@@ -1300,7 +1326,8 @@ public static partial class OresStructuredParser
                     if (taskCaptureScope >= 0 && i < taskCaptureScope && (!binding.Type.Copy || binding.Mutable))
                         throw Error("OWNERSHIP", "task capture requires a fixed copied value or scoped sendable handle");
                     if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
-                        !(InLocalActor && (guardMoveDepth != 0 || guardReadBorrowDepth != 0)))
+                        !(InLocalActor && (guardMoveDepth != 0 || guardReadBorrowDepth != 0)) &&
+                        !(InStageActor && binding.Type.Name == "ActorMail" && guardMoveDepth == 0))
                         throw Error("STATE", "state guard cannot capture an external owning or borrowed referent");
                     return binding;
                 }
@@ -1384,6 +1411,7 @@ public static partial class OresStructuredParser
                         continue;
                     }
                     if (method!.Constructor) RequireCompleteConstructor();
+                    RequireStageInitialization();
                     if (method.Result.Void)
                     {
                         Expect(";");
@@ -1401,7 +1429,9 @@ public static partial class OresStructuredParser
                 else if (Take("if"))
                 {
                     if (method!.Constructor) RequireCompleteConstructor();
-                    returns = IfStatement(indentation);
+                    stageInitConditionalDepth++;
+                    try { returns = IfStatement(indentation); }
+                    finally { stageInitConditionalDepth--; }
                 }
                 else if (InLocalActor && Take("do"))
                 {
@@ -1509,7 +1539,11 @@ public static partial class OresStructuredParser
                     Line(indentation, actor.Code + ".Stop();");
                 }
                 else if (Take("try"))
-                    returns = TryStatement(indentation);
+                {
+                    stageInitConditionalDepth++;
+                    try { returns = TryStatement(indentation); }
+                    finally { stageInitConditionalDepth--; }
+                }
                 else if (Take("panic") || Take("panic!"))
                 {
                     Expect("new"); Expect("Error"); Expect("(");
@@ -1658,7 +1692,10 @@ public static partial class OresStructuredParser
 
         private string Assignment()
         {
-            Value place = Prefix();
+            Value place;
+            stageAssigning = true;
+            try { place = Prefix(); }
+            finally { stageAssigning = false; }
             if (!place.Rebind)
                 throw Error("OWNERSHIP", "assignment requires a rebindable place");
             if (HasConflictingLoan(place, mutable: true))
@@ -1671,6 +1708,9 @@ public static partial class OresStructuredParser
             }
             if (!Take("<-")) Expect("=");
             Value value = Expression(expected: place.Type);
+            if (InStageInit && inStateGuard && stageInitConditionalDepth == 0 && loopBreaks.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
+                place.Path.StartsWith(".", StringComparison.Ordinal) && !place.Path[1..].Contains('.'))
+                stageInitialized.Add(place.Path[1..]);
             value = CheckArgument(value, place.Type,
                 place.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
             if (place.Type.Owned && place.Path.Length == 0 && place.Binding is { } binding)
@@ -1757,7 +1797,10 @@ public static partial class OresStructuredParser
                     left = Binary(op, left, right);
                 }
                 if (precedence == 0)
+                {
                     while (Take("|>")) left = ReadStreamPipe(left);
+                    if (Take("pipe")) left = ReadActorPipe(left);
+                }
                 if (precedence == 0 && Take("?"))
                 {
                     RequireType(left, Bool);
@@ -1876,7 +1919,7 @@ public static partial class OresStructuredParser
                 Binding? binding = operand.Binding;
                 if (operand.MoveCode is { } move)
                 {
-                    if (binding is null || !(binding.Owns || inStateGuard && binding.Writable) || HasConflictingLoan(operand, mutable: true) ||
+                    if (binding is null || !(binding.Owns || inStateGuard && binding.Writable || InStageActor && !inStateGuard && binding.Type.Name == "ActorMail" && operand.Path == ".value") || HasConflictingLoan(operand, mutable: true) ||
                         binding.MovedProjections.Any(path => Overlaps(path, operand.Path)))
                         throw Error("OWNERSHIP", "projection move requires its live unborrowed owner or exclusive state place");
                     if (binding.Type == SelectResultType && operand.Path == ".value")
@@ -1942,6 +1985,14 @@ public static partial class OresStructuredParser
             if (Current.Text is "Some" or "None" or "Ok" or "Err")
                 return TaggedConstructor();
             if (Take("spawn")) return ReadLocalSpawn();
+            if (Take("emit"))
+            {
+                if (!InStageActor || inStateGuard || !method!.Suspend)
+                    throw Error("ACTOR", "emit requires a suspended streaming actor receive outside a state guard");
+                NominalType outputType = localActors[method.ActorKey!].StageOutput!;
+                string args = Arguments([new Parameter("payload", outputType, outputType.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)]);
+                return new Value(new NominalType("Future", Void), Access.Owned, $"{CurrentActorMail().Code}.Emit<{TypeCode(outputType)}>({args})");
+            }
             if (Take("task")) return ReadSourceTask();
             if (Take("Channel"))
             {
@@ -2014,7 +2065,7 @@ public static partial class OresStructuredParser
                 if (owner.Constructors.Count == 0)
                     parameters = owner.Fields.Where(field => field.Default is null)
                         .Select(field => new Parameter(field.Name, field.Type,
-                            field.Type.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake)).ToArray();
+                            field.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)).ToArray();
                 else
                 {
                     int arity = CallArity();
@@ -2290,6 +2341,9 @@ public static partial class OresStructuredParser
                 Field? field = owner.Fields.Find(field => field.Name == member);
                 if (field is null || !field.Public && !sameOwner)
                     throw Error("VISIBILITY", "unknown or private field " + member);
+                if (InStageInit && !stageAssigning && receiver.Binding?.Type.Name == localActors[method.ActorKey!].State?.Name &&
+                    receiver.Path.Length == 0 && (field.Default is "default!" or "null!") && !stageInitialized.Contains(member))
+                    throw Error("INIT", "actor state field read before initialization: " + member);
                 if (method.Constructor && receiver.Binding == selfBinding && receiver.Path.Length == 0 &&
                     !initializingField && !initializedFields.Contains(member))
                     throw Error("INIT", "field read before initialization: " + member);
@@ -2444,7 +2498,8 @@ public static partial class OresStructuredParser
             ValidateType(target.Result, allowVoid: true);
             if (target.Routine && !method!.Routine)
                 throw Error("EFFECT", "fnc cannot call a blocking routine");
-            string arguments = Arguments(target.Parameters, receiverValue, target.MutableReceiver);
+            List<string>? stageArguments = InStageActor && target.Suspend ? [] : null;
+            string arguments = Arguments(target.Parameters, receiverValue, target.MutableReceiver, stageArguments);
             bool parking = parksForOutput.Contains(target);
             string mail = parking ? ContextMailCode() : "null";
             if (parking)
@@ -2455,6 +2510,22 @@ public static partial class OresStructuredParser
                 arguments += (arguments.Length == 0 ? "" : ", ") + mail;
             }
             string code = receiver + CallableCode(target) + "(" + arguments + ")";
+            if (stageArguments is not null)
+            {
+                if (target.Result.Void || target.Owner is not null || parking || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0 ||
+                    target.Parameters.Any(parameter => parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow))
+                    throw Error("EFFECT", "stage suspended function requires transferred or copied arguments and a typed result");
+                string context = CurrentActorMail().Code;
+                if (stageArguments.Count == 0) code = $"{context}.StartOperation(() => {code})";
+                else if (stageArguments.Count == 1)
+                    code = $"{context}.StartOperation({stageArguments[0]}, static value => {receiver}{CallableCode(target)}(value))";
+                else
+                {
+                    string captures = "(" + string.Join(", ", stageArguments) + ")";
+                    string bound = string.Join(", ", Enumerable.Range(1, stageArguments.Count).Select(i => $"args.Item{i}"));
+                    code = $"{context}.StartOperation({captures}, static args => {receiver}{CallableCode(target)}({bound}))";
+                }
+            }
             if (parking && !target.Suspend)
             {
                 code = $"await SourceHttpEnvironment.Await({code}, {mail})";
@@ -2470,7 +2541,7 @@ public static partial class OresStructuredParser
         private string FutureExpression(NominalType payload, string task) =>
             $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>.FromTask({task})";
 
-        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false)
+        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null)
         {
             Expect("(");
             var actual = new List<string>();
@@ -2502,6 +2573,7 @@ public static partial class OresStructuredParser
                     Expect(")");
                 }
                 if (actual.Count != formal.Count) throw Error("CALL", "wrong argument count");
+                stageArguments?.AddRange(actual);
                 return string.Join(", ", actual);
             }
             finally

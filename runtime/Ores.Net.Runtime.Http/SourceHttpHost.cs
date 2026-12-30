@@ -25,6 +25,7 @@ public sealed class SourceHttpEnvironment
     private readonly List<IDisposable> _processResources = [];
     private readonly Dictionary<(long Site, long Task), SourceSelectPlan> _staticSelections = [];
     private readonly List<SourceLocalActorRef> _localActors = [];
+    private readonly List<SourceStageActorRef> _stageActors = [];
     private readonly List<ISourceChildTask> _childTasks = [];
     internal static readonly AsyncLocal<CancellationToken> TaskCancellation = new();
     internal static readonly AsyncLocal<long> TaskIdentity = new();
@@ -175,9 +176,11 @@ public sealed class SourceHttpEnvironment
         (mail?.Output ?? CurrentEnvironment.Value?._stdout ??
             throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? TaskCancellation.Value);
 
-    public static Task WriteStreamTextAsync(string text) =>
+    public static Task WriteStreamTextAsync(string text) => WriteStreamTextAsync(text, CurrentSourceCancellation());
+
+    internal static Task WriteStreamTextAsync(string text, CancellationToken cancellation) =>
         (CurrentProcess()._stdout ?? throw new InvalidOperationException("stdout requires process context"))
-            .WriteAsync(text, CurrentSourceCancellation());
+            .WriteAsync(text, cancellation);
 
     public static Task FlushStdoutAsync() => CurrentProcess()._stdout.FlushAsync(CurrentSourceCancellation());
 
@@ -315,6 +318,35 @@ public sealed class SourceHttpEnvironment
         throw new OperationCanceledException("Source root stopped during actor admission");
     }
 
+    public static SourceStageActorRef SpawnStageActor(Type input, Type output,
+        Func<SourceLocalActorContext, SourceStageBehavior> factory)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        CurrentSourceCancellation().ThrowIfCancellationRequested();
+        lock (environment._stageActors)
+        {
+            if (Volatile.Read(ref environment._stopping) != 0) throw new OperationCanceledException("Source root stopped");
+            environment._stageActors.RemoveAll(stage => stage.GetDone().IsCompletedSuccessfully);
+            if (environment._stageActors.Count >= 4096) throw new InvalidOperationException("Streaming actor admission quota exhausted");
+            var stage = SourceStageActorRef.Spawn(environment._runtime, environment._scheduler, input, output, context =>
+            {
+                SourceStageBehavior behavior = environment.InProcessContext(() => factory(context));
+                return new SourceStageBehavior(mail => environment.InProcessContext(() => behavior.RunReceive(mail)),
+                    behavior.TearDown is null ? null : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; }));
+            });
+            environment._stageActors.Add(stage);
+            return stage;
+        }
+    }
+
+    public static SourceOperation<SourceActorPipeGraph, SourceIoError> ConnectActorPipe(SourcePullStream<string> input,
+        params SourceStageActorRef[] stages)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        lock (environment._stageActors)
+            return SourceActorPipeGraph.Commit(input, environment._scheduler, CurrentSourceCancellation(), stages);
+    }
+
     private T InProcessContext<T>(Func<T> callback)
     {
         SourceHttpEnvironment? prior = CurrentEnvironment.Value;
@@ -350,11 +382,14 @@ public sealed class SourceHttpEnvironment
     {
         ISourceChildTask[] tasks;
         SourceLocalActorRef[] actors;
+        SourceStageActorRef[] stages;
+        lock (_stageActors) stages = _stageActors.ToArray();
         lock (_childTasks) tasks = _childTasks.ToArray();
         lock (_localActors) actors = _localActors.ToArray();
         foreach (ISourceChildTask task in tasks) task.Cancel();
+        foreach (SourceStageActorRef stage in stages) stage.Stop();
         foreach (SourceLocalActorRef actor in actors) actor.Stop();
-        try { await Task.WhenAll(actors.Select(actor => actor.GetDone())); }
+        try { await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))); }
         finally { await Task.WhenAll(tasks.Select(task => task.RetireAsync())); }
     }
 

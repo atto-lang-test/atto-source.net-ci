@@ -7,8 +7,9 @@ public sealed record SourceActorRequestContract(Type Request, Type Reply);
 /// No reference to the underlying runtime credential is available to source.</summary>
 public class SourceLocalActorContext
 {
-    internal ActorContext Actor { get; }
+    internal ActorContext Actor { get; set; }
     private bool _guarded;
+    protected bool GuardActive => _guarded;
     internal SourceLocalActorContext(ActorContext actor) => Actor = actor;
 
     public TResult HandleState<TState, TResult>(TState state, bool writable, Func<TState, TResult> callback)

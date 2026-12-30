@@ -8,7 +8,8 @@ public static partial class OresStructuredParser
         private const string RxModule = "@atto.std/rx.atto";
         private const string FlowModule = "@atto.std/flow.atto";
         private static bool IsStreamModule(string identity) => identity is StreamModule or RxModule or FlowModule;
-        private static bool IsStreamType(NominalType type) => type.Argument is not null &&
+        private static readonly NominalType PipeGraphType = new("ActorPipeGraph");
+        private static bool IsStreamType(NominalType type) => type == PipeGraphType || type.Argument is not null &&
             type.Name is "Stream" or "Observable" or "Flow" or "FlowSubscription";
         private static NominalType StreamOf(NominalType payload) => new("Stream", payload);
 
@@ -71,10 +72,55 @@ public static partial class OresStructuredParser
             return StreamMember(receiver, Name());
         }
 
+        private Value ReadActorPipe(Value source)
+        {
+            RequireType(source, StreamOf(Text));
+            source = ConsumeIntrinsicReceiver(source);
+            var stages = new List<string>();
+            NominalType payload = Text;
+            bool needBuffer = false;
+            while (true)
+            {
+                if (Take("stdio"))
+                {
+                    Expect("."); Expect("out");
+                    if (stages.Count == 0 || payload != Text || !needBuffer)
+                        throw Error("STREAM", "actor graph requires a typed text terminal edge");
+                    break;
+                }
+                if (needBuffer)
+                {
+                    Expect("Stream"); Expect("."); Expect("buffered"); Expect("<");
+                    NominalType buffer = ReadType(); Expect(">"); Expect("("); Expect("1"); Expect(")"); Expect("pipe");
+                    if (buffer != payload) throw Error("STREAM", "actor pipe buffer payload does not match previous emit type");
+                }
+                Value receiver = Prefix();
+                if (!receiver.Type.ActorReference || !localActors.TryGetValue(receiver.Type.Name["ActorRef:".Length..], out var actor) || actor.StageInput != payload)
+                    throw Error("STREAM", "actor pipe stage does not match previous emitted payload");
+                if (stages.Contains(receiver.Code, StringComparer.Ordinal) || stages.Count >= 32)
+                    throw Error("STREAM", "actor pipe stages must be distinct and bounded");
+                stages.Add(receiver.Code);
+                payload = actor.StageOutput!;
+                needBuffer = true;
+                Expect("pipe");
+            }
+            return ProcessOperation(PipeGraphType, IoErrorValue,
+                $"SourceHttpEnvironment.ConnectActorPipe({source.Code}, {string.Join(", ", stages)})");
+        }
+
         private Value StreamMember(Value receiver, string member)
         {
             if (!method!.Suspend || method.ActorKey is not null || inStateGuard)
                 throw Error("EFFECT", "stream operation requires a suspended root with no actor guard");
+            if (receiver.Type == PipeGraphType)
+            {
+                if (member != "get_done") throw Error("STREAM", "unknown actor graph operation");
+                receiver = ConsumeIntrinsicReceiver(receiver);
+                Expect("("); Expect(")");
+                NominalType terminal = new("Result", Bool, IoErrorValue);
+                return new Value(new NominalType("Future", terminal), Access.Owned,
+                    FutureExpression(terminal, $"GuestStreamIo.GraphDone({receiver.Code})"), Writable: true);
+            }
             NominalType payload = receiver.Type.Argument!;
             if (receiver.Type.Name == "Flow" && member == "subscribe")
             {
@@ -166,6 +212,8 @@ public static partial class OresStructuredParser
             output.AppendLine("""
                 internal static class GuestStreamIo
                 {
+                    internal static async Task<GuestResult<bool, SourceIoError>> GraphDone(SourceActorPipeGraph graph) =>
+                        GuestProcessIo.Wrap(await graph.GetDone());
                     internal static async Task<GuestResult<GuestOption<T>, SourceIoError>> Next<T>(SourceFlowSubscription<T> subscription)
                     {
                         var result = await subscription.NextAsync();

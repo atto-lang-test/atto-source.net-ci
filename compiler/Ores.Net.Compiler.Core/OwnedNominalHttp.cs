@@ -681,6 +681,16 @@ public static partial class OresStructuredParser
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
                     $"(await {future.Code}.JoinAsync())", Writable: result.Owned);
             }
+            if (InStageActor)
+            {
+                if (localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("BORROW", "streaming actor await cannot preserve a scoped active loan");
+                future = ConsumeIntrinsicReceiver(future);
+                string task = result.Void ? future.Code : future.Code + ".TakeAsync()";
+                string expression = $"await {CurrentActorMail().Code}.Await({task})";
+                return new Value(result, result.Owned ? Access.Owned : Access.Value,
+                    result.Void ? expression : $"({expression})", Writable: result.Owned);
+            }
             if (method.ActorKey is not null)
             {
                 if (httpActors[method.ActorKey].GeneralAsync)

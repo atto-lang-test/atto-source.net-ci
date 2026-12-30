@@ -10,7 +10,8 @@ public static partial class OresStructuredParser
         private static readonly NominalType LocalActorContextType = new("LocalActorContext");
         private sealed record LocalActor(string Key, string Unit, bool Public, bool Isolated, bool Unary,
             IReadOnlyDictionary<NominalType, NominalType> Contracts, Class? State, Method? Init,
-            Method Receive, Method? TearDown, IReadOnlyDictionary<string, Method> Helpers);
+            Method Receive, Method? TearDown, IReadOnlyDictionary<string, Method> Helpers,
+            NominalType? StageInput = null, NominalType? StageOutput = null);
         private readonly Dictionary<string, LocalActor> localActors = new(StringComparer.Ordinal);
         private bool usesLocalActors, usesTasks;
         private int taskCaptureScope = -1;
@@ -21,6 +22,21 @@ public static partial class OresStructuredParser
         private static NominalType LocalActorReference(string key) => new("ActorRef:" + key);
         private static string SpawnIdentifier(string key) => "Spawn_" + key;
         private bool InLocalActor => method?.ActorKey is { } key && localActors.ContainsKey(key);
+        private bool InStageActor => method?.ActorKey is { } key && IsStageActor(key);
+        private bool IsStageActor(string key) => localActors.TryGetValue(key, out var actor) && actor.StageInput is not null;
+        private bool InStageInit => InStageActor && method!.ActorHook && localActors[method.ActorKey!].Init == method;
+        private readonly HashSet<string> stageInitialized = new(StringComparer.Ordinal);
+        private int stageInitConditionalDepth;
+        private bool stageAssigning;
+
+        private void RequireStageInitialization()
+        {
+            if (InStageInit && localActors[method!.ActorKey!].State is { } state &&
+                state.Fields.Any(field => (field.Default is "default!" or "null!") && !stageInitialized.Contains(field.Name)))
+                throw Error("INIT", "stream actor init must initialize every required state field before READY");
+        }
+
+
 
         private bool IsLocalActorDeclaration()
         {
@@ -45,18 +61,40 @@ public static partial class OresStructuredParser
             return replies[0].Argument!;
         }
 
+        private void ValidateActorTransfer(NominalType type, HashSet<string>? visited = null)
+        {
+            if (type.Scalar || type.ActorReference || type == ErrorValue) return;
+            if (type.Array || type.Option || type.Result || type.Tuple)
+            {
+                ValidateActorTransfer(type.Argument!, visited);
+                if (type.Result) ValidateActorTransfer(type.Error!, visited);
+                return;
+            }
+            if (!classes.TryGetValue(type.Name, out var owner) || owner.Interface || owner.ActorState)
+                throw Error("ACTOR", "actor transfer requires a recursively owned nominal or Copy payload");
+            visited ??= new HashSet<string>(StringComparer.Ordinal);
+            if (!visited.Add(owner.Name)) throw Error("ACTOR", "recursive actor transfer layout is not admitted");
+            foreach (Field field in owner.Fields) ValidateActorTransfer(field.Type, visited);
+            visited.Remove(owner.Name);
+        }
+
         private void ReadLocalActor(bool isPublic)
         {
             bool unary = Take("unary");
             bool isolated = !unary && Take("isolated");
-            if (!unary && !isolated && !Take("serial")) Take("shared");
+            bool serial = !unary && !isolated && Take("serial");
+            if (!unary && !isolated && !serial) Take("shared");
             Expect("actor");
             string name = Name();
             string key = currentScope.Canonical(name);
             Expect("receives"); NominalType requests = ReadType();
-            Expect("sends"); NominalType replies = ReadType();
+            bool stage = Take("emits");
+            if (!stage) Expect("sends");
+            NominalType replies = ReadType();
+            if (stage && (!serial || requests.Name == "Union" || replies.Name == "Union"))
+                throw Error("ACTOR", "stream stage requires a serial actor and concrete ingress/egress types");
             var contracts = new Dictionary<NominalType, NominalType>();
-            foreach (NominalType request in Alternatives(requests))
+            foreach (NominalType request in stage ? [] : Alternatives(requests))
             {
                 NominalType reply = MailReply(request);
                 if (!Alternatives(replies).Contains(reply) || !contracts.TryAdd(request, reply))
@@ -64,7 +102,7 @@ public static partial class OresStructuredParser
             }
             if (unary && contracts.Count != 1) throw Error("ACTOR", "unary actor requires one nominal request and reply");
             Expect("as");
-            Class? state = Take("state") ? ReadLocalActorState(name) : null;
+            Class? state = Take("state") ? ReadLocalActorState(name, stage) : null;
             Method? init = Current.Text == "init" ? ReadMethod(null, false, actorKey: key, actorHook: true) with
                 { Name = "actor_" + name + "_init" } : null;
             var helpers = new Dictionary<string, Method>(StringComparer.Ordinal);
@@ -81,7 +119,7 @@ public static partial class OresStructuredParser
                 receive.Parameters[0].Type != new NominalType("ActorMail", requests) ||
                 receive.Result != (unary ? contracts.Values.Single() : Void))
                 throw Error("ACTOR", "receive requires its declared nominal request mail and reply contract");
-            if (suspends) throw Error("EFFECT", "generic actor receive continuation is not yet admitted by this profile");
+            if (suspends != stage) throw Error("EFFECT", "stream stages require suspended receive; request actors use a synchronous receive profile");
             receive = receive with { Name = "actor_" + name + "_receive" };
             Method? tearDown = Current.Text == "tear_down" ? ReadMethod(null, false, actorKey: key, actorHook: true) with
                 { Name = "actor_" + name + "_tear_down" } : null;
@@ -89,11 +127,11 @@ public static partial class OresStructuredParser
                 throw Error("ACTOR", "actor lifecycle hook signature is invalid");
             Expect("end");
             if (!localActors.TryAdd(key, new LocalActor(key, currentScope.Unit.Identity, isPublic, isolated, unary,
-                contracts, state, init, receive, tearDown, helpers))) throw Error("DUPLICATE", "local actor " + key);
+                contracts, state, init, receive, tearDown, helpers, stage ? requests : null, stage ? replies : null))) throw Error("DUPLICATE", "local actor " + key);
             usesLocalActors = true;
         }
 
-        private Class ReadLocalActorState(string actor)
+        private Class ReadLocalActorState(string actor, bool stage)
         {
             string name = currentScope.Canonical("state_" + actor);
             var state = new Class(name, currentScope.Unit.Identity, false, actorState: true);
@@ -108,6 +146,7 @@ public static partial class OresStructuredParser
                 if (Take("="))
                     initial = fieldType.Option && Take("None") ? $"{TypeCode(fieldType)}.None()" : FieldDefault(fieldType);
                 else if (fieldType.Owned) initial = "null!";
+                else if (stage && mutable) initial = "default!";
                 else throw Error("STATE", "scalar actor state requires an initializer");
                 Expect(";");
                 if (state.Fields.Any(existing => existing.Name == field)) throw Error("DUPLICATE", "state field " + field);
@@ -125,6 +164,12 @@ public static partial class OresStructuredParser
             if (!localActors.TryGetValue(key, out LocalActor? actor) || actor.Unit != currentScope.Unit.Identity && !actor.Public)
                 throw Error("ACTOR", "unknown or private local actor " + key);
             string args = Arguments(actor.Init?.Parameters ?? []);
+            if (actor.StageInput is not null)
+            {
+                Expect("with"); Expect("{"); Expect("resources"); Expect("{");
+                Expect("mailbox_capacity"); Expect("="); Expect("1"); Expect(";"); Expect("}"); Expect("}");
+                return new Value(LocalActorReference(key), Access.Value, $"NominalProgram.{SpawnIdentifier(key)}({args})");
+            }
             return new Value(new NominalType("Future", LocalActorReference(key)), Access.Owned,
                 FutureExpression(LocalActorReference(key), $"NominalProgram.{SpawnIdentifier(key)}({args})"), Writable: true);
         }
@@ -138,8 +183,17 @@ public static partial class OresStructuredParser
             string contracts = string.Join(", ", actor.Contracts.Select(pair =>
                 $"new SourceActorRequestContract(typeof({TypeCode(pair.Key)}), typeof({TypeCode(pair.Value)}))"));
             string kind = actor.Isolated ? "Private" : "Shared";
-            Line(1, $"internal static Task<SourceLocalActorRef> {SpawnIdentifier(actor.Key)}({signature}) =>");
-            Line(2, $"SourceHttpEnvironment.SpawnLocalActorAsync(ActorKind.{kind}, new SourceActorRequestContract[] {{ {contracts} }}, context =>");
+            bool stage = actor.StageInput is not null;
+            if (stage)
+            {
+                Line(1, $"internal static SourceStageActorRef {SpawnIdentifier(actor.Key)}({signature}) =>");
+                Line(2, $"SourceHttpEnvironment.SpawnStageActor(typeof({TypeCode(actor.StageInput!)}), typeof({TypeCode(actor.StageOutput!)}), context =>");
+            }
+            else
+            {
+                Line(1, $"internal static Task<SourceLocalActorRef> {SpawnIdentifier(actor.Key)}({signature}) =>");
+                Line(2, $"SourceHttpEnvironment.SpawnLocalActorAsync(ActorKind.{kind}, new SourceActorRequestContract[] {{ {contracts} }}, context =>");
+            }
             Line(2, "{");
             string state = "";
             if (actor.State is { } storage)
@@ -155,10 +209,13 @@ public static partial class OresStructuredParser
             if (actor.State is { } initialized)
                 foreach (Field field in initialized.Fields.Where(field => field.Default == "null!"))
                     Line(3, $"if (actorState.{FieldIdentifier(field.Name)} is null) throw new InvalidOperationException(\"Actor state was not initialized\");");
+            if (actor.State is { } stageState)
+                foreach (Field field in stageState.Fields.Where(field => field.Default == "default!"))
+                    Line(3, $"if (!actorState.IsInitialized_{FieldIdentifier(field.Name)}) throw new InvalidOperationException(\"Actor state was not initialized\");");
             string invocation = $"{CallableCode(actor.Receive)}({state}mail)";
             string handler = actor.Unary ? $"mail => mail.ReturnUnary({invocation})" : $"mail => {invocation}";
             string teardown = actor.TearDown is null ? "null" : $"context => {CallableCode(actor.TearDown)}({state}context)";
-            Line(3, $"return new SourceLocalActorBehavior({handler}, {teardown});");
+            Line(3, $"return new {(stage ? "SourceStageBehavior" : "SourceLocalActorBehavior")}({handler}, {teardown});");
             Line(2, "});");
         }
 
@@ -209,11 +266,14 @@ public static partial class OresStructuredParser
                 {
                     NominalType request = receiver.Type.Argument!;
                     if (request.Name == "Union") throw Error("ACTOR", "union mail requires nominal request narrowing");
-                    return new Value(request, Access.Borrow, $"{receiver.Code}.Value<{TypeCode(request)}>()", receiver.Binding);
+                    return new Value(request, request.Copy ? Access.Value : Access.Borrow,
+                        $"{receiver.Code}.Value<{TypeCode(request)}>()", receiver.Binding, Path: ".value",
+                        MoveCode: actor.StageInput is not null && request.Owned
+                            ? $"{receiver.Code}.TakeValue<{TypeCode(request)}>()" : null);
                 }
                 if (member == "respond_with")
                 {
-                    if (actor.Unary || actor.Contracts.Count != 1 && narrowedReply is null)
+                    if (actor.StageInput is not null || actor.Unary || actor.Contracts.Count != 1 && narrowedReply is null)
                         throw Error("ACTOR", "reply requires the narrowed request in an ordinary receive");
                     NominalType reply = narrowedReply ?? actor.Contracts.Values.Single();
                     string args = Arguments([new Parameter("reply", reply, reply.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)]);
