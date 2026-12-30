@@ -15,7 +15,7 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
     private readonly Dictionary<string, Pool> _pools = new(StringComparer.Ordinal);
     private readonly object _gate = new();
     private readonly HashSet<Lease> _active = [];
-    private readonly List<Task> _cancellationCleanup = [];
+    private readonly List<Task> _operations = [];
     private bool _closed;
     private int _opening, _configuredConnections, _configuredWaiters;
     private const int RootConnectionLimit = 256, RootOpeningLimit = 256;
@@ -58,11 +58,11 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
         }
         try
         {
-            return Task.Factory.StartNew(async () =>
+            return Run(async () =>
             {
                 try { return await OpenAsync(method, url, headers, owner, cancellation); }
                 finally { Interlocked.Decrement(ref _opening); }
-            }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, _scheduler).Unwrap();
+            });
         }
         catch
         {
@@ -129,9 +129,30 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
         }
     }
 
-    internal Task<T> Run<T>(Func<Task<T>> operation) => Task.Factory.StartNew(operation,
-        CancellationToken.None, TaskCreationOptions.DenyChildAttach, _scheduler).Unwrap();
-    internal Task Run(Func<Task> operation) => _scheduler.Run(operation);
+    internal Task<T> Run<T>(Func<Task<T>> operation)
+    {
+        lock (_gate)
+        {
+            if (_closed) throw new OperationCanceledException(_root);
+            _operations.RemoveAll(task => task.IsCompleted);
+            Task<T> task = Task.Factory.StartNew(operation, CancellationToken.None,
+                TaskCreationOptions.DenyChildAttach, _scheduler).Unwrap();
+            _operations.Add(task);
+            return task;
+        }
+    }
+
+    internal Task Run(Func<Task> operation)
+    {
+        lock (_gate)
+        {
+            if (_closed) throw new OperationCanceledException(_root);
+            _operations.RemoveAll(task => task.IsCompleted);
+            Task task = _scheduler.Run(operation);
+            _operations.Add(task);
+            return task;
+        }
+    }
     internal static GuestError Error(string kind, string message) => new(kind, message);
     internal static bool Token(char c) => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^_`|~".Contains(c);
 
@@ -140,20 +161,30 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
         lock (_gate)
         {
             if (_closed) return;
-            _cancellationCleanup.RemoveAll(task => task.IsCompleted);
-            _cancellationCleanup.Add(Run(() => lease.CloseAsync(false)));
+            Run(() => lease.CloseAsync(false));
         }
     }
 
     public async ValueTask DisposeAsync()
     {
+        Task[] operations;
+        lock (_gate) { _closed = true; operations = _operations.ToArray(); }
+        // First fence submissions and join scheduler-bound operations, including
+        // opens cancelled before a lease was published. Only then dispose pools.
+        foreach (Task operation in operations)
+        {
+            try { await operation; }
+            catch (OperationCanceledException) when (_root.IsCancellationRequested) { }
+            catch (GuestThrowSignal) { }
+        }
         Lease[] active;
-        Task[] cleanup;
-        lock (_gate) { _closed = true; active = _active.ToArray(); cleanup = _cancellationCleanup.ToArray(); }
+        lock (_gate) active = _active.ToArray();
         foreach (var lease in active) await lease.CloseAsync(false);
-        await Task.WhenAll(cleanup);
         lock (_gate)
+        {
+            _operations.Clear();
             foreach (var pool in _pools.Values) pool.Dispose();
+        }
     }
 
     internal sealed class Connection(Socket socket)
