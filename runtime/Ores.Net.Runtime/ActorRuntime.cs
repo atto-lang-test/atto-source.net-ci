@@ -934,10 +934,10 @@ public sealed class ActorRuntime : IDisposable
 
     internal SocketReadinessReactor TimerReactor(ActorKind kind) => _domains.TimerReactor(kind);
 
-    internal void RecordActorWake(ActorContext context)
+    internal void RecordHttpActorWake(ActorContext context)
     {
         context.ValidateActiveTurn();
-        _domains.RecordActorWake(context.Kind);
+        _domains.RecordHttpActorWake(context.Kind);
     }
 
     public void Dispose()

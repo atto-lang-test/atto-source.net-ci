@@ -15,6 +15,10 @@ dedicated OS threads, with a default of 2 to 10 carriers based on the available
 processors. Set `ATTO_ROOT_CARRIERS` to an integer in that range or to `1` for
 single-carrier debugging. The scheduler reads the setting once at first use.
 The root carriers serve only root work. Actor execution uses its own domains.
+The closed Task-i64 launcher rejects `ATTO_CONTROL_CARRIERS`,
+`ATTO_SHARED_CARRIERS`, `ATTO_ISOLATED_CARRIERS`, and
+`ATTO_SCHEDULER_RECEIPT` before scheduling a guest. These settings require
+the hosted source launcher.
 
 A channel, iterator or UDP pair shares one dispatch claim for its two frames.
 Other root scopes can progress on other carriers. A released pair may migrate
