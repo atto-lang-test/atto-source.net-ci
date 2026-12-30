@@ -75,7 +75,7 @@ public sealed class SourceHttpEnvironment
         {
             // Launcher configuration is rejected before guest carriers or
             // source I/O capabilities have been established.
-            Console.Error.WriteLine(failure.Message);
+            await Console.Error.WriteLineAsync(failure.Message).ConfigureAwait(false);
             return 2;
         }
         long result = 0;
