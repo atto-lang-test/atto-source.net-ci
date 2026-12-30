@@ -47,6 +47,9 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
     private readonly Dictionary<Watch, SocketReadiness> _processReadiness = [];
     private int _delivering;
     private int _polling;
+    // One pending notification is enough to interrupt a readiness snapshot.
+    // The consumer—not the UDP drain—acknowledges it at the next snapshot.
+    private int _wakePending;
     private bool _closed;
     private bool _disposed;
     private Exception? _failure;
@@ -421,6 +424,10 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
 
     public void Wake()
     {
+        // A second notification does not need another datagram until the
+        // polling carrier has acknowledged the first. Keep the latch even
+        // if the nonblocking UDP send fails due to a full socket buffer.
+        if (Interlocked.CompareExchange(ref _wakePending, 1, 0) != 0) return;
         try
         {
             ReadOnlySpan<byte> signal = stackalloc byte[] { 1 };
@@ -469,13 +476,21 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
                 if (_ready.Count == 0)
                     throw new InvalidOperationException("Socket readiness service failed", failure);
             }
+            // An exchange acknowledges notifications preceding this snapshot.
+            // A producer racing after it starts a new epoch and sends again.
+            // Acknowledging at the socket drain could discard a notification
+            // issued while the current snapshot was being delivered. Even
+            // if the UDP datagram was dropped, an outstanding latch prevents
+            // this poll from parking; the bounded wait covers a drop while
+            // a poll is already parked.
+            bool notified = Interlocked.Exchange(ref _wakePending, 0) != 0;
             _pollSnapshot.AddRange(_active.Values);
             _pollSnapshot.AddRange(_timers);
             _pollSnapshot.AddRange(_processDescriptors.Values);
             _pollProcessWatches.AddRange(_processDescriptors.Values);
             // A closed but still live reactor can park on its wake descriptor
             // after retiring pending completions. It admits no new watches.
-            wait = mayWait && _ready.Count == 0 ? MaxPollMicroseconds : 0;
+            wait = mayWait && !notified && _ready.Count == 0 ? MaxPollMicroseconds : 0;
             if (wait > 0)
             {
                 long now = Stopwatch.GetTimestamp();

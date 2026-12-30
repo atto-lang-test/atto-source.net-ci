@@ -8,6 +8,7 @@ internal static class ActorDispatchDomainsSelfTest
     {
         RejectOversizedSchedulerConfiguration();
         IdleReactorCarrierReentersPollWithoutLaneDelay();
+        CoalescedWakeSurvivesDroppedDatagram();
         RealReadinessAndActorDataUseTheSameCarrier();
         RealTcpAcceptReadWriteUseTheSameCarrier();
         SplitControlSharedAndIsolatedCarriers();
@@ -106,6 +107,113 @@ internal static class ActorDispatchDomainsSelfTest
 
         Console.WriteLine(
             "PASS .NET three lazy actor dispatch domains with no per-actor pools");
+    }
+
+    private static void CoalescedWakeSurvivesDroppedDatagram()
+    {
+        using var reactor = new SocketReadinessReactor(8);
+        // Observe the actual private loopback datagrams in this host-only
+        // test. Pulling them without polling models a lost kernel wake.
+        var observation = new WakeSocketObservation(reactor);
+        for (int index = 0; index < 256; ++index) reactor.Wake();
+        Require(SpinWait.SpinUntil(observation.HasDatagram, TimeSpan.FromSeconds(2)),
+            "coalesced burst publishes a physical wake");
+        Require(observation.Drain() == 1, "one datagram per pending wake epoch");
+
+        int cancelled = 0;
+        var timer = reactor.TryTimer(TimeSpan.FromSeconds(5), outcome =>
+        {
+            Require(outcome == SocketReadiness.Cancelled, "dropped-wake cancellation disposition");
+            cancelled++;
+        });
+        Require(timer is not null && reactor.Cancel(timer), "cancel registration after dropped wake");
+        Require(!observation.HasDatagram(), "pending notification coalesced registration and cancellation");
+        reactor.Poll(true);
+        Require(cancelled == 1 && reactor.PendingCount == 0,
+            "dropped datagram cannot strand cancelled publication");
+
+        int ready = 0;
+        Require(reactor.TryTimer(TimeSpan.Zero, outcome =>
+        {
+            Require(outcome == SocketReadiness.Ready, "first timer's deadline won");
+            ready++;
+            // A wake during delivery is for the next snapshot, even when
+            // the datagram is consumed and a second notification coalesces.
+            reactor.Wake();
+            observation.Drain();
+            Require(reactor.TryTimer(TimeSpan.Zero, nested =>
+            {
+                Require(nested == SocketReadiness.Ready, "nested timer's deadline won");
+                ready++;
+            }) is not null, "admit timer while the prior poll delivers");
+        }) is not null, "first timer admitted");
+        reactor.Poll(false);
+        Require(ready == 1 && reactor.PendingCount == 1,
+            "new timer awaits the next poll snapshot");
+        reactor.Poll(true);
+        Require(ready == 2 && reactor.PendingCount == 0,
+            "wake during drain cannot lose the next timer deadline");
+
+        // Fill the real UDP receive queue with old signals. The kernel may
+        // drop a subsequent datagram without reporting an error to its sender.
+        observation.Flood();
+        reactor.Wake();
+        Require(observation.Drain() > 0, "wake socket held queued datagrams");
+        Require(reactor.TryTimer(TimeSpan.Zero, outcome =>
+        {
+            Require(outcome == SocketReadiness.Ready, "full wake socket timer disposition");
+            ready++;
+        }) is not null, "admit timer following full wake buffer");
+        reactor.Poll(true);
+        Require(ready == 3 && reactor.PendingCount == 0 && reactor.Failure is null,
+            "full wake socket cannot strand a ready timer");
+        reactor.Wake();
+        Require(SpinWait.SpinUntil(observation.HasDatagram, TimeSpan.FromSeconds(2)) &&
+            observation.Drain() == 1, "next wake epoch still publishes");
+        reactor.Poll(false);
+        Console.WriteLine("NET_COALESCED_SOCKET_WAKE_PASS burst=256 dropped=1 nested=1 full=1");
+    }
+
+    private sealed class WakeSocketObservation
+    {
+        private readonly Socket _reader;
+        private readonly Socket _writer;
+
+        internal WakeSocketObservation(SocketReadinessReactor reactor)
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            _reader = (Socket)typeof(SocketReadinessReactor).GetField("_wakeReader", flags)!.GetValue(reactor)!;
+            _writer = (Socket)typeof(SocketReadinessReactor).GetField("_wakeWriter", flags)!.GetValue(reactor)!;
+        }
+
+        internal bool HasDatagram() => _reader.Poll(0, SelectMode.SelectRead);
+
+        internal int Drain()
+        {
+            Span<byte> signal = stackalloc byte[1];
+            int count = 0;
+            while (HasDatagram())
+            {
+                int bytes = _reader.Receive(signal, SocketFlags.None, out SocketError error);
+                if (error == SocketError.WouldBlock) break;
+                Require(error == SocketError.Success && bytes == 1, "private wake datagram shape");
+                count++;
+                if (count > 2048) throw new InvalidOperationException("unexpected wake datagram flood");
+            }
+            return count;
+        }
+
+        internal void Flood()
+        {
+            _reader.ReceiveBufferSize = 1024;
+            ReadOnlySpan<byte> signal = stackalloc byte[] {1};
+            for (int index = 0; index < 1024; ++index)
+            {
+                _writer.Send(signal, SocketFlags.None, out SocketError error);
+                if (error is SocketError.WouldBlock or SocketError.NoBufferSpaceAvailable) break;
+                Require(error == SocketError.Success, "fill real loopback wake receive queue");
+            }
+        }
     }
 
     private static void SplitControlSharedAndIsolatedCarriers()
