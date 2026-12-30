@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
 
@@ -15,6 +16,8 @@ public sealed class SourceHttpEnvironment
     private readonly SourceStdout _stdout;
     private readonly HostContinuationScheduler _scheduler;
     private readonly List<SourceHttpListener> _listeners = [];
+    private readonly object _listenerGate = new();
+    private int _stopping;
 
     private SourceHttpEnvironment(ActorRuntime runtime, SourceStdout stdout, HostContinuationScheduler scheduler)
     { _runtime = runtime; _stdout = stdout; _scheduler = scheduler; }
@@ -39,18 +42,48 @@ public sealed class SourceHttpEnvironment
         using var outputScheduler = runtime.CreateHostContinuationScheduler(8192);
         await using var stdout = new SourceStdout(reactor, outputScheduler);
         var environment = new SourceHttpEnvironment(runtime, stdout, scheduler);
-        await scheduler.Run(async () =>
+        var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The OS signal publisher only publishes an event. The root
+        // supervisor's carrier continuation owns listener cancellation and
+        // physical retirement, just as it does for normal source shutdown.
+        using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+        {
+            context.Cancel = true;
+            signal.TrySetResult();
+        });
+        Task mainTask = scheduler.Run(async () =>
         {
             SourceHttpEnvironment? prior = CurrentEnvironment.Value;
             CurrentEnvironment.Value = environment;
             try { await main(); }
+            catch (ChannelClosedException) when (Volatile.Read(ref environment._stopping) != 0) { }
+            catch (OperationCanceledException) when (Volatile.Read(ref environment._stopping) != 0) { }
             finally
             {
-                foreach (SourceHttpListener listener in environment._listeners)
-                    await listener.DisposeAsync();
+                await environment.StopListenersAsync();
                 CurrentEnvironment.Value = prior;
             }
-        }).ConfigureAwait(false);
+        });
+        Task monitor = scheduler.Run(async () =>
+        {
+            Task outcome = await Task.WhenAny(mainTask, signal.Task, stdout.Completion);
+            if (outcome != mainTask)
+                await environment.StopListenersAsync();
+        });
+        try { await mainTask.ConfigureAwait(false); }
+        finally { await monitor.ConfigureAwait(false); }
+    }
+
+    private async Task StopListenersAsync()
+    {
+        SourceHttpListener[] listeners;
+        lock (_listenerGate)
+        {
+            Volatile.Write(ref _stopping, 1);
+            listeners = _listeners.ToArray();
+        }
+        foreach (SourceHttpListener listener in listeners)
+            await listener.DisposeAsync();
     }
 
     // A nested ordinary function receives the active actor invocation from
@@ -79,9 +112,14 @@ public sealed class SourceHttpEnvironment
             MaxRequests = checked((int)backlog), MaxBodyBytes = checked((int)maximumBody),
             RequestTimeout = TimeSpan.FromMilliseconds(requestTimeoutMilliseconds)
         };
-        var listener = SourceHttpListener.Start(environment._runtime, options, environment._stdout, environment._scheduler);
-        environment._listeners.Add(listener);
-        return listener;
+        lock (environment._listenerGate)
+        {
+            if (Volatile.Read(ref environment._stopping) != 0)
+                throw new OperationCanceledException("Source root is stopping");
+            var listener = SourceHttpListener.Start(environment._runtime, options, environment._stdout, environment._scheduler);
+            environment._listeners.Add(listener);
+            return listener;
+        }
     }
 }
 

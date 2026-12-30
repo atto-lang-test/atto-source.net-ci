@@ -21,6 +21,8 @@ internal sealed class SourceStdout : IAsyncDisposable
     private readonly HostContinuationScheduler _scheduler;
     private readonly PosixOutputDescriptor _descriptor;
     private readonly Task _drain;
+    private readonly CancellationTokenSource _drainDeadline = new();
+    internal Task Completion => _drain;
 
     internal SourceStdout(SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
     {
@@ -80,6 +82,7 @@ internal sealed class SourceStdout : IAsyncDisposable
                         var watch = _reactor.TryWriteOutput(_descriptor, remaining,
                             (state, count) => completion.TrySetResult((state, count)));
                         if (watch is null) throw new IOException("Source stdout readiness admission exhausted");
+                        using var deadline = _drainDeadline.Token.Register(() => _reactor.Cancel(watch));
                         var result = await completion.Task;
                         if (result.State == SocketReadiness.Retry) continue;
                         if (result.State != SocketReadiness.Ready || result.Count <= 0)
@@ -102,7 +105,12 @@ internal sealed class SourceStdout : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _records.Writer.TryComplete();
+        _drainDeadline.CancelAfter(TimeSpan.FromSeconds(10));
         try { await _drain; }
-        finally { _descriptor.Dispose(); }
+        finally
+        {
+            _drainDeadline.Dispose();
+            _descriptor.Dispose();
+        }
     }
 }

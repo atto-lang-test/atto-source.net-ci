@@ -17,6 +17,14 @@ TWO = """
     val Shared<Witness> b = share! new Witness();
 """
 POSITIVE = {
+    "homogeneous-tuple-projection": """
+        fnc selector(): int { return 1; }
+        pub fnc main(): int {
+            const product = Tuple.of(7, 42, 9);
+            const alias = copy! product;
+            return alias[selector()];
+        }
+    """,
     "identity": WITNESS + """
         fnc same(borrow! Shared<Witness> a, borrow! Shared<Witness> b): bool {
             return a is b;
@@ -91,6 +99,7 @@ POSITIVE = {
     """,
 }
 NEGATIVE = {
+    "heterogeneous-dynamic-tuple": ("pub fnc main(): int { val product = Tuple.of(1, true); return product[0]; }", "TYPE"),
     "scalar-identity": ("pub fnc main(): int { if 1 is 1 do return 42; fi return 0; }", "IDENTITY"),
     "value-equality": (WITNESS + "pub fnc main(): int {" + TWO +
         "if a eq b do return 42; fi return 0;}", "EQUALITY"),

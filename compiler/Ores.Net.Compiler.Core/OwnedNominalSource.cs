@@ -89,16 +89,18 @@ public static partial class OresStructuredParser
             index = at;
         }
 
-        private sealed record NominalType(string Name, NominalType? Argument = null, NominalType? Error = null)
+        private sealed record NominalType(string Name, NominalType? Argument = null, NominalType? Error = null, int Arity = 0)
         {
             internal bool Shared => Name == "Shared" && Argument is not null;
             internal bool Array => Name == "Array" && Argument is not null;
+            internal bool Tuple => Name == "Tuple" && Argument is not null && Arity > 0;
             internal bool Option => Name == "Option" && Argument is not null;
             internal bool Result => Name == "Result" && Argument is not null && Error is not null;
             internal bool Future => Name == "Future" && Argument is not null;
             internal bool Scalar => Argument is null && Name is "int" or "bool" or "String";
             internal bool Void => Name == "void" && Argument is null;
-            internal bool Owned => !Scalar && !Void;
+            internal bool Copy => Scalar || Tuple && Argument!.Scalar;
+            internal bool Owned => !Copy && !Void;
         }
 
         private static readonly NominalType Int = new("int");
@@ -255,6 +257,8 @@ public static partial class OresStructuredParser
             { Name: "String", Argument: null } => "string",
             { Name: "Shared", Argument: { } target } => $"SharedIdentity<{TypeIdentifier(target.Name)}>",
             { Name: "Array", Argument: { } element } => $"GuestArray<{TypeCode(element)}>",
+            { Name: "Tuple", Argument: { } element, Arity: > 0 } =>
+                $"GuestTuple{type.Arity}<{TypeCode(element)}>",
             { Name: "Option", Argument: { } element } => $"GuestOption<{TypeCode(element)}>",
             { Name: "Result", Argument: { } success, Error: { } failure } =>
                 $"GuestResult<{TypeCode(success)}, {TypeCode(failure)}>",
@@ -272,7 +276,7 @@ public static partial class OresStructuredParser
 
         private void ValidateType(NominalType type, bool allowVoid = false)
         {
-            if (type.Scalar || allowVoid && type.Void) return;
+            if (type.Copy || allowVoid && type.Void) return;
             if (type.Name is "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "HttpRequest" or "HttpTicket")
             {
                 usesHttp = true;
@@ -802,12 +806,15 @@ public static partial class OresStructuredParser
             if (functions.TryGetValue(entryScope.Canonical("main"), out Method? entry))
             {
                 string entryCall = FunctionIdentifier(entryScope.Canonical("main")) + "()";
-                if (entry.Suspend)
+                if (entry.Suspend || parksForOutput.Contains(entry))
                 {
-                    if (entry.Result != Void || !usesHttp)
-                        throw Error("ENTRY", "suspended nominal root requires the HTTP supervisor and void result");
-                    string runnable = parksForOutput.Contains(entry) ? $"() => {CallableCode(entry)}(null)" : CallableCode(entry);
-                    Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync({runnable}); return 0L; }}");
+                    if (!usesHttp)
+                        throw Error("ENTRY", "suspended nominal root requires an admitted source runtime");
+                    string invocation = CallableCode(entry) + (parksForOutput.Contains(entry) ? "(null)" : "()");
+                    if (entry.Result.Void)
+                        Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync(() => {invocation}); return 0L; }}");
+                    else
+                        Line(1, $"public static async Task<long> RunAsync() {{ long result = 0; await SourceHttpEnvironment.RunAsync(async () => {{ result = await {invocation}; }}); return result; }}");
                 }
                 else if (entry.Result == Void)
                     Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
@@ -823,7 +830,38 @@ public static partial class OresStructuredParser
             }
             if (usesHttp) EmitActorBindings();
             Line(0, "}");
+            EmitFixedTuples();
             return output.ToString();
+        }
+
+        private readonly HashSet<int> fixedTupleArities = [];
+
+        // Fixed homogeneous Copy products have statically shaped value
+        // storage. A dynamic projection evaluates its signed index once and
+        // traps on a miss; it never treats the product as a heap Array.
+        private void EmitFixedTuples()
+        {
+            foreach (int arity in fixedTupleArities.Order())
+            {
+                string name = $"GuestTuple{arity}";
+                Line(0, $"internal readonly struct {name}<T>");
+                Line(0, "{");
+                for (int i = 0; i < arity; i++)
+                    Line(1, $"private readonly T slot{i};");
+                string parameters = string.Join(", ", Enumerable.Range(0, arity).Select(i => $"T item{i}"));
+                Line(1, $"internal {name}({parameters})");
+                Line(1, "{");
+                for (int i = 0; i < arity; i++)
+                    Line(2, $"slot{i} = item{i};");
+                Line(1, "}");
+                Line(1, "internal T Get(long index) => index switch");
+                Line(1, "{");
+                for (int i = 0; i < arity; i++)
+                    Line(2, $"{i}L => slot{i},");
+                Line(2, "_ => throw new IndexOutOfRangeException(\"tuple index out of bounds\")");
+                Line(1, "};");
+                Line(0, "}");
+            }
         }
 
         private void EmitCoreTypes()
@@ -1280,7 +1318,7 @@ public static partial class OresStructuredParser
                     Expect("=");
                     Value value = Expression(expected: place.Type);
                     value = CheckArgument(value, place.Type,
-                        place.Type.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                        place.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
                     Expect(";");
                     initializedFields.Add(fieldName);
                     Line(indentation, $"{place.Code} = {value.Code};");
@@ -1403,7 +1441,7 @@ public static partial class OresStructuredParser
             if (!Take("<-")) Expect("=");
             Value value = Expression(expected: place.Type);
             value = CheckArgument(value, place.Type,
-                place.Type.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                place.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
             if (place.Type.Owned && place.Path.Length == 0 && place.Binding is { } binding)
             {
                 if (!binding.Owns) throw Error("OWNERSHIP", "replacement requires an owning local");
@@ -1596,7 +1634,7 @@ public static partial class OresStructuredParser
             {
                 index++;
                 Value operand = Prefix();
-                if (!operand.Type.Scalar)
+                if (!operand.Type.Copy)
                     throw Error("COPY", "copy requires a verified Copy trait; Shared uses share!");
                 EnsureReadable(operand);
                 return new Value(operand.Type, Access.Value, operand.Code);
@@ -1618,6 +1656,17 @@ public static partial class OresStructuredParser
             if (Current.Text.StartsWith('"')) return new Value(Text, Access.Value, ReadTextLiteral());
             if (Current.Text is "Some" or "None" or "Ok" or "Err")
                 return TaggedConstructor();
+            if (Take("Tuple"))
+            {
+                Expect("."); Expect("of");
+                return TupleConstructor();
+            }
+            if (Current.Text == "tuple" && !currentScope.Imports.ContainsKey("tuple") &&
+                !functions.ContainsKey(currentScope.Canonical("tuple")))
+            {
+                index++;
+                return TupleConstructor();
+            }
             if (Take("Array"))
             {
                 Expect("."); Expect("of"); Expect("(");
@@ -1754,7 +1803,7 @@ public static partial class OresStructuredParser
                 return Call(target, "NominalProgram.", null);
             Binding binding = Lookup(identifier);
             return new Value(binding.Type,
-                binding.Type.Scalar ? Access.Value : binding.Owns ? Access.Place : Access.Borrow,
+                binding.Type.Copy ? Access.Value : binding.Owns ? Access.Place : Access.Borrow,
                 binding.Code, binding, binding.Writable, binding.Mutable, ResponseFuture: binding.ResponseFuture);
         }
 
@@ -1767,6 +1816,27 @@ public static partial class OresStructuredParser
             if (target is null || !target.Public && method!.Owner != owner.Name)
                 throw Error("VISIBILITY", "no visible static method " + member);
             return Call(target, TypeIdentifier(owner.Name) + ".", null);
+        }
+
+        private Value TupleConstructor()
+        {
+            Expect("(");
+            var elements = new List<string>();
+            NominalType? elementType = null;
+            do
+            {
+                if (elements.Count == 64) throw Error("LIMIT", "fixed tuple arity budget");
+                Value element = Expression(expected: elementType);
+                if (!element.Type.Scalar)
+                    throw Error("TYPE", "fixed homogeneous tuple supports Copy scalar elements");
+                elementType ??= element.Type;
+                RequireType(element, elementType);
+                elements.Add(element.Code);
+            } while (Take(","));
+            Expect(")");
+            var type = new NominalType("Tuple", elementType, Arity: elements.Count);
+            fixedTupleArities.Add(elements.Count);
+            return new Value(type, Access.Value, $"new {TypeCode(type)}({string.Join(", ", elements)})");
         }
 
         private Value TaggedConstructor()
@@ -1799,11 +1869,18 @@ public static partial class OresStructuredParser
             {
                 if (Take("["))
                 {
-                    if (!receiver.Type.Array) throw Error("TYPE", "checked projection requires Array");
+                    if (!receiver.Type.Array && !receiver.Type.Tuple)
+                        throw Error("TYPE", "checked projection requires Array or homogeneous Tuple");
                     Value indexValue = Expression(expected: Int);
                     RequireType(indexValue, Int);
                     Expect("]");
-                    receiver = ArrayRead(receiver, indexValue.Code, projection: true);
+                    if (receiver.Type.Tuple)
+                    {
+                        EnsureReadable(receiver);
+                        receiver = new Value(receiver.Type.Argument!, Access.Value,
+                            $"{receiver.Code}.Get({indexValue.Code})");
+                    }
+                    else receiver = ArrayRead(receiver, indexValue.Code, projection: true);
                     continue;
                 }
                 Expect(".");

@@ -7,6 +7,7 @@ package root. Executable cache entries are bound to the exact compiler tree,
 source graph, target RID, and independently verified binary digest.
 """
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -66,23 +67,32 @@ def main():
     target = cache / key
     binary = target / ("AttoGuest.exe" if rid.startswith("win-") else "AttoGuest")
     build_receipt = target / "build-receipt.json"
-    usable = False
-    if binary.is_file() and build_receipt.is_file():
-        prior = json.loads(build_receipt.read_text())
-        usable = (clean and prior.get("compiler_worktree_clean") and
-                  prior.get("compiler_commit") == commit and prior.get("compiler_tree") == tree and
-                  prior.get("graph_sha256") == graph and prior.get("rid") == rid and
-                  prior.get("native_binary_sha256") == hashlib.sha256(binary.read_bytes()).hexdigest())
-    if not usable:
-        subprocess.run([sys.executable, str(repo / "verification/build-native-source.py"),
-                        rid, str(entry), "--root", str(root), "--out", str(target),
-                        "--dotnet", dotnet], check=True, stdout=sys.stderr)
-        published = json.loads(build_receipt.read_text())
-        if published.get("graph_sha256") != graph:
-            raise SystemExit("source graph changed during build")
-        if clean and (not published.get("compiler_worktree_clean") or
-                      published.get("compiler_commit") != commit or published.get("compiler_tree") != tree):
-            raise SystemExit("compiler revision changed during native build")
+    # A repeated or concurrent invocation can safely reuse a completed
+    # exact-tree binary rather than observing half of an in-progress publish.
+    locks = cache / ".locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / (key + ".lock")).open("a+") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        usable = False
+        if binary.is_file() and build_receipt.is_file():
+            try:
+                prior = json.loads(build_receipt.read_text())
+            except (OSError, ValueError):
+                prior = {}
+            usable = (clean and prior.get("compiler_worktree_clean") and
+                      prior.get("compiler_commit") == commit and prior.get("compiler_tree") == tree and
+                      prior.get("graph_sha256") == graph and prior.get("rid") == rid and
+                      prior.get("native_binary_sha256") == hashlib.sha256(binary.read_bytes()).hexdigest())
+        if not usable:
+            subprocess.run([sys.executable, str(repo / "verification/build-native-source.py"),
+                            rid, str(entry), "--root", str(root), "--out", str(target),
+                            "--dotnet", dotnet], check=True, stdout=sys.stderr)
+            published = json.loads(build_receipt.read_text())
+            if published.get("graph_sha256") != graph:
+                raise SystemExit("source graph changed during build")
+            if clean and (not published.get("compiler_worktree_clean") or
+                          published.get("compiler_commit") != commit or published.get("compiler_tree") != tree):
+                raise SystemExit("compiler revision changed during native build")
     os.execv(binary, [str(binary)])
 
 

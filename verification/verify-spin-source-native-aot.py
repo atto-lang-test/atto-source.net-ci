@@ -4,6 +4,7 @@
 import argparse
 import http.client
 import queue
+import signal
 import threading
 import os
 from pathlib import Path
@@ -59,6 +60,43 @@ def verify_persistent_connection(binary, output):
                     server.kill()
                     server.wait(timeout=5)
         receipt = f"SPIN_NET_PERSISTENT_SAME_SOCKET_PASS exchanges={len(checks)}\n"
+        output.write_text(receipt)
+        print(receipt, end="")
+
+
+def verify_signal_shutdown(binary, path, output, readiness=None):
+    import tempfile
+    with tempfile.TemporaryFile(mode="w+t") as errors:
+        server = subprocess.Popen([str(binary)], stdout=subprocess.PIPE, stderr=errors, text=True)
+        lines = queue.Queue()
+
+        def read_stdout():
+            for line in server.stdout:
+                lines.put(line.strip())
+
+        threading.Thread(target=read_stdout, daemon=True).start()
+        try:
+            if readiness and lines.get(timeout=20) != readiness:
+                raise AssertionError("Spin readiness marker missing")
+            port = int(lines.get(timeout=10))
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                connection.request("GET", path)
+                response = connection.getresponse()
+                response.read()
+                if response.status != 200:
+                    raise AssertionError("Spin signal probe request failed")
+            finally:
+                connection.close()
+            server.send_signal(signal.SIGTERM)
+            if server.wait(timeout=10) != 0:
+                errors.seek(0)
+                raise AssertionError("source SIGTERM retirement failed: " + errors.read())
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait(timeout=5)
+        receipt = "SPIN_NET_ROOT_SIGTERM_RETIREMENT_PASS\n"
         output.write_text(receipt)
         print(receipt, end="")
 
@@ -121,6 +159,9 @@ def main():
             print(result.stderr, file=sys.stderr)
             raise SystemExit(result.returncode)
     verify_persistent_connection(binaries["tests/server.atto"], out / "persistent-connection.log")
+    verify_signal_shutdown(binaries["examples/mixed.atto"], "/hello", out / "mixed-sigterm.log")
+    verify_signal_shutdown(binaries["examples/render.atto"], "/page?name=signal",
+                           out / "render-sigterm.log", "SPIN_RENDER_READY")
 
 
 if __name__ == "__main__":

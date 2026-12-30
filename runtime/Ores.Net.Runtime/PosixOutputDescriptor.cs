@@ -20,9 +20,14 @@ internal sealed unsafe partial class PosixOutputDescriptor : IDisposable
         _descriptor = descriptor;
         _nonblocking = OperatingSystem.IsMacOS() ? 0x0004 : 0x0800;
         _originalFlags = Fcntl(descriptor, GetFlags, 0);
-        if (_originalFlags < 0 || Fcntl(descriptor, SetFlags, _originalFlags | _nonblocking) != 0 ||
-            (Fcntl(descriptor, GetFlags, 0) & _nonblocking) == 0)
+        if (_originalFlags < 0 || Fcntl(descriptor, SetFlags, _originalFlags | _nonblocking) != 0)
             throw new IOException("Unable to configure process output descriptor for readiness");
+        int configured = Fcntl(descriptor, GetFlags, 0);
+        if (configured < 0 || (configured & _nonblocking) == 0)
+        {
+            Fcntl(descriptor, SetFlags, _originalFlags);
+            throw new IOException("Unable to verify process output descriptor mode");
+        }
     }
 
     internal SocketReadiness ProbeWrite()
