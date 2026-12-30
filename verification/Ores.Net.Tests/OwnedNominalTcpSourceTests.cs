@@ -115,6 +115,15 @@ internal static class OwnedNominalTcpSourceTests
                 return 0;
             }
             """, "NET_NOMINAL_MOVED");
-        Console.WriteLine("ATTO_NET_AFFINE_TCP_SOURCE_CHECK_PASS positives=2 negatives=7");
+        const string body = "pub fnc main() -> int { return 42; }";
+        string unnamed = OresStructuredParser.EmitOwnedNominalCSharp(body);
+        string named = OresStructuredParser.EmitOwnedNominalCSharp("use namespace example.server; " + body);
+        if (named != unnamed) throw new Exception("Named source header unexpectedly changed single-file generated code");
+        Reject("use namespace atto.core.math; " + body, "E_PACKAGE_NAMESPACE");
+        Reject("use namespace std.http; " + body, "E_PACKAGE_NAMESPACE");
+        Reject("use namespace example; use namespace another; " + body, "NET_NOMINAL");
+        Reject("use namespace example..server; " + body, "Invalid identifier");
+        Reject(body + " use namespace misplaced;", "NET_NOMINAL");
+        Console.WriteLine("ATTO_NET_AFFINE_TCP_SOURCE_CHECK_PASS positives=2 negatives=7 namespace_positive=1 namespace_negative=5");
     }
 }

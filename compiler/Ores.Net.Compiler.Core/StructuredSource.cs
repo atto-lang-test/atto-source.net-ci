@@ -317,7 +317,8 @@ public static partial class OresStructuredParser
             ReadHeaderDeclaration();
         header.Add(new Token("", current.Offset));
         return new Reader(header, expectedPackageNamespace: expectedNamespace,
-            allowCoreNamespace: compilerOwnedCoreNamespace).ReadImports();
+            allowCoreNamespace: compilerOwnedCoreNamespace,
+            allowNominalNamedNamespace: !compilerOwnedCoreNamespace).ReadImports();
 
         void ReadHeaderDeclaration()
         {
@@ -1531,7 +1532,7 @@ public static partial class OresStructuredParser
     private sealed partial class Reader(List<Token> tokens, LinkedModuleContext? linking = null,
         bool allowCoreNamespace = false, bool productionGuard = false,
         bool strictConditionals = false, bool allowDeferredStdout = false, string? sourceText = null,
-        string? expectedPackageNamespace = null)
+        string? expectedPackageNamespace = null, bool allowNominalNamedNamespace = false)
     {
         private sealed record LocalBinding(IrValueType Type, StructuredBindingKind Kind,
             long? ConstantValue, string? StorageName = null);
@@ -1677,9 +1678,10 @@ public static partial class OresStructuredParser
         internal IReadOnlyList<SourceImport> ReadImports()
         {
             string? currentNamespace = null;
-            // File-level namespace metadata is not a runtime object or an
-            // ambient import. It is admitted here only for SHA-pinned Core
-            // source identities; all other namespaces remain fail-closed.
+            // File-level namespace metadata does not grant runtime objects
+            // or ambient imports. The nominal package header admits a named
+            // user scope while compiler-owned Core and exported file names
+            // retain their authenticated identity checks.
             string? expectedNamespace = linking?.ExpectedPackageNamespace ?? expectedPackageNamespace;
             if (expectedNamespace is not null)
             {
@@ -1691,6 +1693,21 @@ public static partial class OresStructuredParser
                 if (actual != expectedNamespace)
                     throw Error("E_PACKAGE_NAMESPACE: exported file declares a different namespace");
                 currentNamespace = actual;
+            }
+            else if (allowNominalNamedNamespace && Take("use"))
+            {
+                Expect("namespace");
+                string root = Name();
+                if (root is "atto" or "core" or "alloc" or "std")
+                    throw Error("E_PACKAGE_NAMESPACE: compiler-owned namespace requires authenticated source provenance");
+                currentNamespace = root;
+                int components = 1;
+                while (Take("."))
+                {
+                    if (++components > 8) throw Error("E_PACKAGE_NAMESPACE: named scope exceeds component budget");
+                    currentNamespace += "." + Name();
+                }
+                Expect(";");
             }
             else if (Take("use"))
             {
