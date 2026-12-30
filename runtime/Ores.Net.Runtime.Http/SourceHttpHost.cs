@@ -54,7 +54,16 @@ public sealed class SourceHttpEnvironment
 
     public static Task RunAsync(Func<Task> main, bool processIo) => RunCoreAsync(main, processIo);
 
-    public static async Task<long> RunProcessAsync(Func<Task<long>> main, bool outboundHttp = false, bool tcpNetwork = false)
+    public static Task<long> RunProcessAsync(Func<Task<long>> main, bool outboundHttp = false, bool tcpNetwork = false) =>
+        RunGuestMainAsync(main, processIo: true, outboundHttp, tcpNetwork);
+
+    // Supervisor admission may fail even in a source using no stdio API. Keep
+    // the ordinary smaller stdout quota but report checked guest errors.
+    public static Task<long> RunActorProgramAsync(Func<Task<long>> main) =>
+        RunGuestMainAsync(main, processIo: false, outboundHttp: false, tcpNetwork: false);
+
+    private static async Task<long> RunGuestMainAsync(Func<Task<long>> main, bool processIo,
+        bool outboundHttp, bool tcpNetwork)
     {
         ArgumentNullException.ThrowIfNull(main);
         long result = 0;
@@ -66,11 +75,12 @@ public sealed class SourceHttpEnvironment
                 await ErrorLineAsync(failure.Error.Message);
                 result = 2;
             }
-        }, processIo: true, outboundHttp: outboundHttp, tcpNetwork: tcpNetwork);
+        }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
         return terminated ? 143L : result;
     }
 
-    private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false, bool tcpNetwork = false)
+    private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false,
+        bool tcpNetwork = false, bool sourceErrors = false)
     {
         ArgumentNullException.ThrowIfNull(main);
         var defaults = new ActorDispatcherOptions();
@@ -134,7 +144,7 @@ public sealed class SourceHttpEnvironment
                     await SourceSchedulerReceipt.ReportFailureAsync("startup capture", failure).ConfigureAwait(false);
                 }
             }
-            terminated = await RunHostedAsync(main, processIo, outboundHttp, tcpNetwork, runtime, reactor).ConfigureAwait(false);
+            terminated = await RunHostedAsync(main, processIo, outboundHttp, tcpNetwork, sourceErrors, runtime, reactor).ConfigureAwait(false);
             completed = true;
         }
         catch (Exception failure) { guestFailure = ExceptionDispatchInfo.Capture(failure); }
@@ -187,13 +197,13 @@ public sealed class SourceHttpEnvironment
     }
 
     private static async Task<bool> RunHostedAsync(Func<Task> main, bool processIo, bool outboundHttp,
-        bool tcpNetwork, ActorRuntime runtime, SocketReadinessReactor reactor)
+        bool tcpNetwork, bool sourceErrors, ActorRuntime runtime, SocketReadinessReactor reactor)
     {
         using var scheduler = runtime.CreateHostContinuationScheduler(tcpNetwork ? 1024 : 32);
         using var outputScheduler = runtime.CreateHostContinuationScheduler(8192);
         await using var stdout = new SourceStdout(reactor, outputScheduler,
             maximumRecordBytes: processIo ? 1_048_577 : 65_536);
-        await using var stderr = processIo ? new SourceStdout(reactor, outputScheduler, 2) : null;
+        await using var stderr = processIo || sourceErrors ? new SourceStdout(reactor, outputScheduler, 2) : null;
         using var rootCancellation = new CancellationTokenSource();
         using var clientScheduler = outboundHttp ? runtime.CreateHostContinuationScheduler(1024) : null;
         var client = clientScheduler is null ? null : new SourceHttpClientHost(reactor, clientScheduler, rootCancellation.Token);

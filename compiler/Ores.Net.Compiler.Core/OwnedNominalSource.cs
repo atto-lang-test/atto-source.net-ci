@@ -988,6 +988,12 @@ public static partial class OresStructuredParser
                             ? $"async () => {{ await {invocation}; return 0L; }}" : $"() => {invocation}";
                         Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")}{(usesNetwork ? ", tcpNetwork: true" : "")});");
                     }
+                    else if (usesLocalActors)
+                    {
+                        string actorEntry = entry.Result.Void
+                            ? $"async () => {{ await {invocation}; return 0L; }}" : $"() => {invocation}";
+                        Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunActorProgramAsync({actorEntry});");
+                    }
                     else if (entry.Result.Void)
                         Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync(() => {invocation}); return 0L; }}");
                     else
