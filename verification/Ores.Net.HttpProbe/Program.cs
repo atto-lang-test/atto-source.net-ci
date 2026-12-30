@@ -299,6 +299,47 @@ await using (var bounded = await ActorHttpServer.StartAsync(actors, Resolve,
     await Until(() => bounded.ActiveRequests == 0);
     Require(await boundedClient.GetStringAsync("/private") == "private", "admission recovers after deadline");
 }
+// Hold the physical retirement of an already-responded private actor while
+// the shared carrier admits a second connection. The test barrier is confined
+// to this probe: the runtime must wait through its reactor without borrowing
+// the occupied admission or parking another carrier.
+var retirementEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using var retirementRelease = new ManualResetEventSlim();
+await using (var retirementServer = await ActorHttpServer.StartAsync(actors,
+    (method, path) => path == "/retire-after-response"
+        ? new ActorHttpEndpoint(ActorKind.Private, (actor, exchange) =>
+            exchange.Respond(actor, 200, "text/plain", "first"))
+        {
+            AfterResponse = (actor, runtime) =>
+            {
+                retirementEntered.TrySetResult();
+                if (!retirementRelease.Wait(TimeSpan.FromSeconds(3)))
+                    throw new InvalidOperationException("Retirement regression barrier did not open");
+                runtime.Stop(actor.Self);
+            }
+        }
+        : Resolve(method, path),
+    new ActorHttpServerOptions { MaxRequests = 1, RequestTimeout = TimeSpan.FromSeconds(3) }))
+{
+    using var retirementClient = new HttpClient { BaseAddress = retirementServer.Address };
+    try
+    {
+        Require(await retirementClient.GetStringAsync("/retire-after-response") == "first", "first physical response");
+        await retirementEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Task<HttpResponseMessage> next = retirementClient.GetAsync("/shared");
+        await Until(() => retirementServer.RetirementAdmissionWaits == 1);
+        Require(retirementServer.ActiveRequests == 1 && !next.IsCompleted,
+            "transient admission waits for the occupied physical retirement");
+        retirementRelease.Set();
+        using HttpResponseMessage admitted = await next;
+        Require(admitted.IsSuccessStatusCode && await admitted.Content.ReadAsStringAsync() == "shared",
+            "retired permit resumes the next real request");
+        Require(retirementServer.PeakActive == 1 && retirementServer.Rejected == 0,
+            "retirement wait never exceeds the actor admission bound");
+    }
+    finally { retirementRelease.Set(); }
+}
+Console.WriteLine("ATTO_NET_HTTP_RETIREMENT_ADMISSION_WAIT_PASS");
 await Until(() => actors.LiveActors == 0 && actors.NativeReservedBytes == 0);
 var shutdown = await ActorHttpServer.StartAsync(actors, Resolve,
     new ActorHttpServerOptions { MaxRequests = 1, RequestTimeout = TimeSpan.FromSeconds(30) });
