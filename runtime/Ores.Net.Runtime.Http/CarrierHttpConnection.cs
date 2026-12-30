@@ -211,12 +211,12 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
         if (!string.IsNullOrEmpty(contentType))
             head.Append("Content-Type: ").Append(contentType).Append("\r\n");
         if (status is not (204 or 304))
-            head.Append("Content-Length: ").Append(body.Length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+            head.Append("Content-Length: ").Append((status == 205 ? 0 : body.Length).ToString(CultureInfo.InvariantCulture)).Append("\r\n");
         foreach (var (name, value) in headers)
             head.Append(name).Append(": ").Append(value).Append("\r\n");
         head.Append("\r\n");
         await WriteAllAsync(Encoding.ASCII.GetBytes(head.ToString()), cancellation);
-        if (Method != "HEAD" && status is not (204 or 304))
+        if (Method != "HEAD" && status is not (204 or 205 or 304))
             await WriteAllAsync(body, cancellation);
     }
 
@@ -285,7 +285,7 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
 
     private static string Reason(int status) => status switch
     {
-        200 => "OK", 201 => "Created", 204 => "No Content", 301 => "Moved Permanently",
+        200 => "OK", 201 => "Created", 204 => "No Content", 205 => "Reset Content", 301 => "Moved Permanently",
         302 => "Found", 304 => "Not Modified", 307 => "Temporary Redirect",
         308 => "Permanent Redirect", 400 => "Bad Request", 401 => "Unauthorized",
         403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",

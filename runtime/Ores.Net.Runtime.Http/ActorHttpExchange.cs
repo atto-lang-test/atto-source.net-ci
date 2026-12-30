@@ -14,6 +14,22 @@ public sealed class HttpExchangeTicket
     internal bool Consumed { get; set; }
 }
 
+/// <summary>Nominal request view for typed unary HTTP receives. The
+/// underlying lease still checks the exact actor turn on every read.</summary>
+public sealed class ActorHttpRequest
+{
+    private readonly ActorHttpExchange _exchange;
+    internal ActorHttpRequest(ActorHttpExchange exchange) => _exchange = exchange;
+    public string Method(ActorContext actor) => _exchange.Method(actor);
+    public string Path(ActorContext actor) => _exchange.Path(actor);
+    public string Header(ActorContext actor, string name) => _exchange.Header(actor, name);
+    public string ReadBodyText(ActorContext actor) => _exchange.ReadBodyText(actor);
+}
+
+/// <summary>The compiler-visible unary response payload. It carries values,
+/// never the private correlation slot or socket authority.</summary>
+public sealed record ActorHttpResponse(int Status, string ContentType, string Body);
+
 /// <summary>
 /// Actor-visible authority over one exchange. The connection and HTTP framing
 /// remain transport-owned. Every operation requires a live physical actor turn.
@@ -56,6 +72,9 @@ public sealed class ActorHttpExchange
     /// <summary>Starts native async response I/O; never blocks the actor carrier.</summary>
     public void Respond(ActorContext actor, int status, string contentType, string body) =>
         _lease.Respond(actor, _generation, status, contentType, body);
+
+    internal void StageUnaryResponse(ActorContext actor, ActorHttpResponse response) =>
+        _lease.StageUnaryResponse(actor, _generation, response);
 }
 
 internal sealed class HttpExchangeLease
@@ -201,11 +220,7 @@ internal sealed class HttpExchangeLease
         {
             RequireOwner(actor, generation);
             if (_pending) throw new InvalidOperationException("HTTP response already started");
-            if (status is < 200 or > 599 || string.IsNullOrWhiteSpace(contentType) ||
-                contentType.Any(c => c < ' ' || c > '~'))
-                throw new ArgumentException("Invalid HTTP response metadata");
-            if (Encoding.UTF8.GetByteCount(body) > _maxResponseBytes)
-                throw new ArgumentOutOfRangeException(nameof(body), "HTTP response body limit exceeded");
+            ValidateResponse(status, contentType, body);
             // Admit the lifetime pin before copying the response or committing
             // the exchange. A quota denial leaves the response retryable.
             var pin = actor.PinLifetime();
@@ -214,6 +229,57 @@ internal sealed class HttpExchangeLease
             {
                 bytes = Encoding.UTF8.GetBytes(body);
                 _physicalOperation = _scheduler.Run(() => WritePinnedResponseAsync(status, contentType, bytes, pin));
+                _pending = true;
+            }
+            catch
+            {
+                if (bytes is not null) CryptographicOperations.ZeroMemory(bytes);
+                pin.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private void ValidateResponse(int status, string contentType, string body)
+    {
+        if (status is < 200 or > 599 || string.IsNullOrWhiteSpace(contentType) ||
+            contentType.Any(c => c < ' ' || c > '~'))
+            throw new ArgumentException("Invalid HTTP response metadata");
+        if (Encoding.UTF8.GetByteCount(body) > _maxResponseBytes)
+            throw new ArgumentOutOfRangeException(nameof(body), "HTTP response body limit exceeded");
+    }
+
+    internal void StageUnaryResponse(ActorContext actor, ulong generation, ActorHttpResponse response)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            if (_pending) throw new InvalidOperationException("HTTP response already started");
+            ValidateResponse(response.Status, response.ContentType, response.Body);
+            var pin = actor.PinLifetime();
+            byte[]? bytes = null;
+            try
+            {
+                bytes = Encoding.UTF8.GetBytes(response.Body);
+                byte[] ownedBody = bytes;
+                actor.StageHostReply(
+                    commit: () =>
+                    {
+                        lock (_gate)
+                        {
+                            if (_closed || _generation != generation || _owner != actor.Self)
+                                throw new InvalidOperationException("Unary reply owner retired");
+                            _cancellation.ThrowIfCancellationRequested();
+                            _physicalOperation = _scheduler.Run(() =>
+                                WritePinnedResponseAsync(response.Status, response.ContentType, ownedBody, pin));
+                        }
+                    },
+                    discard: () =>
+                    {
+                        CryptographicOperations.ZeroMemory(ownedBody);
+                        pin.Dispose();
+                        _completion.TrySetException(new InvalidOperationException("Unary receive did not complete successfully"));
+                    });
                 _pending = true;
             }
             catch

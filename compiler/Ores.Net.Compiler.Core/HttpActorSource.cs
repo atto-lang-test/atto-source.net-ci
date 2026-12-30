@@ -96,10 +96,74 @@ public static partial class OresParser
             }
         }
 
+        int ResponseStatus()
+        {
+            if (!int.TryParse(Peek().Text, NumberStyles.None, CultureInfo.InvariantCulture, out int status) ||
+                status is < 200 or > 599)
+                throw Deny("HTTP status must be a literal in 200..599");
+            position++;
+            return status;
+        }
+
+        string ContentType()
+        {
+            string contentType = StringLiteral();
+            if (contentType.Length > 256 || contentType.Any(char.IsControl) ||
+                !MediaTypeHeaderValue.TryParse(contentType, out _))
+                throw Deny("invalid response content type");
+            return contentType;
+        }
+
+        string? ReadResponseBody(string? body)
+        {
+            if (body is not null)
+            {
+                Expect(body);
+                return null;
+            }
+            string response = StringLiteral();
+            if (Encoding.UTF8.GetByteCount(response) > 65_536)
+                throw Deny("response literal exceeds 64 KiB");
+            return response;
+        }
+
+        HttpHandler ReadUnaryHandler(string name)
+        {
+            Sequence("receives", "HttpRequest", "sends", "HttpResponse", "as");
+            if (!Take("susp") && !Take("suspends")) Expect("async");
+            Sequence("receive", "(", "ActorMail", "<", "HttpRequest", ">");
+            string mail = Identifier();
+            Sequence(")", ":", "HttpResponse", "{");
+            string? body = null;
+            if (Take("val"))
+            {
+                body = Identifier();
+                if (body == mail) throw Deny("body must have a distinct binding");
+                Sequence("=", "await", mail, ".", "value", ".", "body_text", "(", ")", ";");
+            }
+            Sequence("return", "http", ".", "response", "(");
+            int status = ResponseStatus();
+            Expect(",");
+            string contentType = ContentType();
+            Expect(",");
+            string? response = ReadResponseBody(body);
+            Sequence(")", ";", "}", "end");
+            return new HttpHandler(name, false, [], body is null ? null : 0,
+                status, contentType, response, Unary: true);
+        }
+
         while (Peek().Text.Length != 0)
         {
             if (handlers.Count == 64) throw Deny("at most 64 handlers per source file");
             Expect("define");
+            if (Take("unary"))
+            {
+                Sequence("http", "actor");
+                string unaryName = Identifier();
+                if (!names.Add(unaryName)) throw Deny("duplicate HTTP actor '" + unaryName + "'");
+                handlers.Add(ReadUnaryHandler(unaryName));
+                continue;
+            }
             bool isolated = Take("isolated");
             if (isolated) Expect("actor");
             else if (Take("isoactor")) isolated = true;
@@ -132,23 +196,11 @@ public static partial class OresParser
                 ReadHeaders(exchange, headers);
             }
             Sequence("await", exchange, ".", "respond", "(");
-            if (!int.TryParse(Peek().Text, NumberStyles.None, CultureInfo.InvariantCulture, out int status) ||
-                status is < 200 or > 599)
-                throw Deny("HTTP status must be a literal in 200..599");
-            position++;
+            int status = ResponseStatus();
             Expect(",");
-            string contentType = StringLiteral();
-            if (contentType.Length > 256 || contentType.Any(char.IsControl) ||
-                !MediaTypeHeaderValue.TryParse(contentType, out _))
-                throw Deny("invalid response content type");
+            string contentType = ContentType();
             Expect(",");
-            string? response = null;
-            if (body is null)
-            {
-                response = StringLiteral();
-                if (Encoding.UTF8.GetByteCount(response) > 65_536) throw Deny("response literal exceeds 64 KiB");
-            }
-            else Expect(body);
+            string? response = ReadResponseBody(body);
             Sequence(")", ";", "self", ".", "end", "(", ")", ";", "return", ";", "}", "end");
             handlers.Add(new HttpHandler(name, isolated, headers, readBodyBeforeHeader, status, contentType, response));
         }
@@ -168,6 +220,21 @@ public static partial class OresParser
             """).AppendLine();
         foreach (var handler in handlers)
         {
+            if (handler.Unary)
+            {
+                output.Append("        ").Append(HttpCSharpLiteral(handler.Name))
+                    .AppendLine(" => ActorHttpEndpoint.Unary(ActorKind.Shared, static (actor, request) =>")
+                    .AppendLine("        {");
+                if (handler.ReadBodyBeforeHeader is not null)
+                    output.AppendLine("            string body = request.ReadBodyText(actor);");
+                output.Append("            return new ActorHttpResponse(")
+                    .Append(handler.Status.ToString(CultureInfo.InvariantCulture)).Append(", ")
+                    .Append(HttpCSharpLiteral(handler.ContentType)).Append(", ")
+                    .Append(handler.Response is null ? "body" : HttpCSharpLiteral(handler.Response))
+                    .AppendLine(");")
+                    .AppendLine("        }),");
+                continue;
+            }
             output.Append("        ").Append(HttpCSharpLiteral(handler.Name)).Append(" => new(ActorKind.")
                 .Append(handler.Isolated ? "Private" : "Shared")
                 .AppendLine(", static (actor, exchange) =>")
@@ -196,7 +263,7 @@ public static partial class OresParser
 
     private sealed record HttpHeader(string Name, string? Value);
     private sealed record HttpHandler(string Name, bool Isolated, List<HttpHeader> Headers, int? ReadBodyBeforeHeader,
-        int Status, string ContentType, string? Response);
+        int Status, string ContentType, string? Response, bool Unary = false);
 
     // JSON string escaping emits a subset of the C# ordinary string literal grammar.
     private static string HttpCSharpLiteral(string value) => "\"" + JsonEncodedText.Encode(value) + "\"";

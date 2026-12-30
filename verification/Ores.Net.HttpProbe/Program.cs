@@ -43,6 +43,19 @@ ActorHttpEndpoint Resolve(string method, string path)
 {
     Require(ActorDispatchDomains.CurrentLane >= 0 &&
         TaskScheduler.Current is HostContinuationScheduler, "HTTP routing admitted on shared carrier");
+    if (path is "/unary" or "/unary-fault" or "/unary-invalid-turn" or "/unary-stop")
+    {
+        return ActorHttpEndpoint.Unary(ActorKind.Shared, (context, request) =>
+        {
+            Require(ids.TryAdd(context.Self.Id, true), "fresh unary actor per request");
+            if (path == "/unary-fault") throw new Exception("deliberate unary receive fault");
+            // Stage a typed return, then let the runtime catch the unresolved
+            // guest frame at physical turn exit. The 200 must never reach TCP.
+            if (path == "/unary-invalid-turn") _ = context.GuestPushStackFrame(8);
+            if (path == "/unary-stop") actors.Stop(context.Self);
+            return new ActorHttpResponse(200, "text/plain", request.ReadBodyText(context));
+        });
+    }
     return new(
     path == "/private" ? ActorKind.Private : ActorKind.Shared,
     (context, exchange) =>
@@ -225,6 +238,17 @@ using (var metadata = await client.GetAsync("/metadata"))
         "bounded staged headers commit with the response");
 using (var head = await client.SendAsync(new HttpRequestMessage(HttpMethod.Head, "/shared")))
     Require((await head.Content.ReadAsByteArrayAsync()).Length == 0 && head.Content.Headers.ContentLength == 6, "HEAD body suppression");
+using (var unary = await client.PostAsync("/unary", new StringContent("typed-reply")))
+    Require(unary.IsSuccessStatusCode && await unary.Content.ReadAsStringAsync() == "typed-reply",
+        "successful unary return commits one typed response");
+foreach (string path in new[] { "/unary-fault", "/unary-invalid-turn", "/unary-stop" })
+{
+    using var unaryFailure = await client.PostAsync(path, new StringContent("must-not-publish"));
+    Require(unaryFailure.StatusCode is HttpStatusCode.InternalServerError or HttpStatusCode.GatewayTimeout &&
+        !(await unaryFailure.Content.ReadAsStringAsync()).Contains("must-not-publish", StringComparison.Ordinal),
+        "failed unary receive discards staged result");
+}
+Console.WriteLine("ATTO_NET_HTTP_UNARY_COMMIT_PASS");
 using (var tooLarge = await client.PostAsync("/echo", new ByteArrayContent(new byte[1025])))
     Require(tooLarge.StatusCode == HttpStatusCode.RequestEntityTooLarge, "body admission limit");
 using (var fault = await client.GetAsync("/fault")) Require(fault.StatusCode == HttpStatusCode.InternalServerError, "handler fault containment");

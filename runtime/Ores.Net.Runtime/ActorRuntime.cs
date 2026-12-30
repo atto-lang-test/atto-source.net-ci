@@ -113,6 +113,8 @@ public sealed class ActorContext
     private readonly object _guestFrameGate = new();
     private readonly List<ActorStackFrameHandle> _guestFrames = new();
     private bool _guestFrameFaulted;
+    private Action? _commitHostReply;
+    private Action? _discardHostReply;
     private readonly ActorIoEnvelope _io;
     private int _ioInputRecordsRead;
 
@@ -171,6 +173,37 @@ public sealed class ActorContext
     // Host capability providers must enforce the same physical-turn authority
     // as actor memory access. A retained context is not a reusable credential.
     internal void ValidateActiveTurn() => _arena.ValidateActiveTurn(_turn);
+
+    // A trusted typed unary transport stages a private reply during the
+    // current receive. Validation and physical turn exit happen before the
+    // runtime chooses the commit or discard callback.
+    internal void StageHostReply(Action commit, Action discard)
+    {
+        ArgumentNullException.ThrowIfNull(commit);
+        ArgumentNullException.ThrowIfNull(discard);
+        ValidateActiveTurn();
+        if (_commitHostReply is not null)
+            throw new InvalidOperationException("Unary reply already staged");
+        _commitHostReply = commit;
+        _discardHostReply = discard;
+    }
+
+    internal bool HasStagedHostReply => _commitHostReply is not null;
+
+    internal void CommitHostReply()
+    {
+        _commitHostReply?.Invoke();
+        _commitHostReply = null;
+        _discardHostReply = null;
+    }
+
+    internal void DiscardHostReply()
+    {
+        Action? discard = _discardHostReply;
+        _commitHostReply = null;
+        _discardHostReply = null;
+        discard?.Invoke();
+    }
 
     public ActorArenaHandle AllocatePersistent(int bytes, int alignment = 8) =>
         _arena.AllocatePersistent(_turn, bytes, alignment);
@@ -1070,6 +1103,7 @@ public sealed class ActorRuntime : IDisposable
 
                 bool succeeded = false;
                 int inputRecordsRead = 0;
+                ActorContext? context = null;
                 try
                 {
                     using (turn)
@@ -1079,7 +1113,7 @@ public sealed class ActorRuntime : IDisposable
                         var execution = new ActorExecutionContext(
                             cell.Reference, ++cell.NextExecutionSequence, cell.FrameStorage);
                         execution.Stack.Begin(turn);
-                        var context = new ActorContext(
+                        context = new ActorContext(
                             cell.Reference, cell.Kind, cell.Arena, turn, execution,
                             cell.Io);
                         try
@@ -1102,10 +1136,21 @@ public sealed class ActorRuntime : IDisposable
                         }
                         finally { execution.Stack.Complete(turn); }
                     }
+                    if (context.HasStagedHostReply)
+                    {
+                        // The cell gate arbitrates STOP versus logical commit,
+                        // then the transport action runs outside the cell lock.
+                        // The action may not access the now-disposed actor turn.
+                        bool commit;
+                        lock (cell.Gate) commit = !cell.Stopping;
+                        if (commit) context.CommitHostReply();
+                        else context.DiscardHostReply();
+                    }
                     succeeded = true;
                 }
                 catch (Exception)
                 {
+                    context?.DiscardHostReply();
                     Interlocked.Increment(ref _faultedTurns);
                     lock (cell.Gate)
                     {

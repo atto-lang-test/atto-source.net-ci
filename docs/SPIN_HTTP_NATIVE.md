@@ -45,6 +45,15 @@ and owns message framing. The emitted source binds statically to the HTTP
 provider and actor runtime. Response completion enters the same actor generation
 as a fresh scheduler turn after the physical write releases its arena pin.
 
+The additional `define unary http actor` profile checks the nominal
+`receives HttpRequest sends HttpResponse` signature. The request grants only
+read authority; returning the typed response stages a correlation-bound
+payload. Successful frame validation and turn exit commit it on the carrier
+scheduler. STOP or failed turn validation discards the staged bytes and pin.
+The Native AOT guest probe includes the `UnaryEcho` declaration from Spin's
+unary example. Reusable actors and general suspended receives still require
+the full logical receive-permit and continuation implementation.
+
 Run `bash verification/verify-http-actors-native-aot.sh osx-arm64` with a
 compatible .NET 10 SDK. The probe publishes the generated handler code into
 a Native AOT executable, drives concurrent real HTTP requests and checks

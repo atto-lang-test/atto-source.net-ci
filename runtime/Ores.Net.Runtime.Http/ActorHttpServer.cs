@@ -9,6 +9,23 @@ public sealed record ActorHttpEndpoint(ActorKind Kind, Action<ActorContext, Acto
 {
     /// <summary>Optional continuation after a successful response from the initial owner.</summary>
     public Action<ActorContext, ActorRuntime>? AfterResponse { get; init; }
+
+    /// <summary>A typed unary receive exposes request reads but no explicit
+    /// reply or claim operation. The return is staged for successful turn exit.</summary>
+    public static ActorHttpEndpoint Unary(ActorKind kind,
+        Func<ActorContext, ActorHttpRequest, ActorHttpResponse> receive)
+    {
+        ArgumentNullException.ThrowIfNull(receive);
+        return new ActorHttpEndpoint(kind, (actor, exchange) =>
+        {
+            ActorHttpResponse response = receive(actor, new ActorHttpRequest(exchange));
+            ArgumentNullException.ThrowIfNull(response);
+            exchange.StageUnaryResponse(actor, response);
+        })
+        {
+            AfterResponse = static (actor, runtime) => runtime.Stop(actor.Self)
+        };
+    }
 }
 
 public sealed class ActorHttpServerOptions

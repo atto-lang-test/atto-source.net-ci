@@ -32,6 +32,7 @@ ActorHttpEndpoint Resolve(string method, string path)
     {
         ("GET", "/hello") => "SharedHello",
         ("POST", "/echo") => "IsolatedEcho",
+        ("POST", "/unary") => "UnaryEcho",
         _ => throw new InvalidOperationException("Unexpected verification route")
     });
     return endpoint with
@@ -71,10 +72,18 @@ await Task.WhenAll(Enumerable.Range(0, 32).Select(async index =>
     }
 }));
 
+await Task.WhenAll(Enumerable.Range(0, 8).Select(async index =>
+{
+    string body = $"unary payload {index}";
+    using var response = await client.PostAsync("/unary", new StringContent(body));
+    if (response.StatusCode != HttpStatusCode.OK || await response.Content.ReadAsStringAsync() != body)
+        throw new InvalidOperationException("Compiled unary typed response mismatch");
+}));
+
 using var quiescence = new CancellationTokenSource(TimeSpan.FromSeconds(6));
 while (server.ActiveRequests != 0 || actors.LiveActors != 0 || actors.NativeReservedBytes != 0)
     await Task.Delay(10, quiescence.Token);
-if (resumed.Values.Count(kind => kind == ActorKind.Shared) != 16 ||
+if (resumed.Values.Count(kind => kind == ActorKind.Shared) != 24 ||
     resumed.Values.Count(kind => kind == ActorKind.Private) != 16)
     throw new InvalidOperationException("Every request must resume once on an actor of the original kind");
-Console.WriteLine("PASS .NET compiled Atto HTTP handlers: 32 responses and scheduler continuations, zero live exchanges or actor allocations");
+Console.WriteLine("PASS .NET compiled Atto HTTP handlers: 40 responses (including 8 unary returns) and scheduler continuations, zero live exchanges or actor allocations");
