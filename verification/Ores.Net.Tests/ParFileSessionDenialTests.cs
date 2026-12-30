@@ -1,6 +1,6 @@
 using Ores.Net.Compiler;
 
-// Source denial only: no claim about validating a protocol's graph or executing guests.
+// Both parser entry points must agree before any guest lowering.
 internal static class ParFileSessionDenialTests
 {
     internal static void Run()
@@ -14,7 +14,23 @@ internal static class ParFileSessionDenialTests
         {
             string source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory,
                 "actor-protocol-typestate-v1", name + ".atto"));
-            RejectBoth(source, source.IndexOf("protocol", StringComparison.Ordinal));
+            string code = name switch
+            {
+                "file-session-header-mismatch" => "HEADER_MISMATCH",
+                "file-session-terminal-outgoing" or "file-session-foreign-target" => "STATE",
+                "file-session-consumed-handle" => "AFFINE_HANDLE",
+                "file-session-read-after-close" or "file-session-read-before-open" => "ILLEGAL_MESSAGE_STATE",
+                _ => "RUNTIME_UNSUPPORTED"
+            };
+            int offset = source.IndexOf("protocol", StringComparison.Ordinal);
+            RejectBoth(source, offset, code);
+            if (name == "file-session-static-valid")
+            {
+                RejectBoth(source.Replace("await opening?", "await opening"), offset, "REPLY_REQUIRED");
+                RejectBoth(source.Replace("opened_result: OpenResult", "opened_result: ReadResult"), offset, "REPLY_MISMATCH");
+                RejectBoth(source.Replace("closed.complete_protocol();", ""), offset, "TERMINAL_INCOMPLETE");
+                RejectBoth(source.Replace("return 0;", "spawn FileServer(); return 0;"), offset, "CFG_UNSUPPORTED");
+            }
             RecoverScalar();
         }
         foreach (string source in new[] {
@@ -36,7 +52,7 @@ internal static class ParFileSessionDenialTests
         _ = OresStructuredParser.Parse(source);
     }
 
-    private static void RejectBoth(string source, int offset)
+    private static void RejectBoth(string source, int offset, string code = "RUNTIME_UNSUPPORTED")
     {
         if (offset < 0) throw new Exception("Missing protocol keyword");
         foreach (Action parse in new Action[] {
@@ -46,7 +62,7 @@ internal static class ParFileSessionDenialTests
         {
             try { parse(); }
             catch (FormatException ex) when (
-                ex.Message.StartsWith("E_PROTOCOL_RUNTIME_UNSUPPORTED:", StringComparison.Ordinal) &&
+                ex.Message.StartsWith("E_PROTOCOL_" + code + ":", StringComparison.Ordinal) &&
                 ex.Message.EndsWith("offset " + offset, StringComparison.Ordinal))
             { continue; }
             throw new Exception("Expected explicit protocol denial at offset " + offset);
