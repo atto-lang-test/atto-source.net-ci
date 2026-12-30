@@ -488,13 +488,15 @@ public sealed class SourceHttpEnvironment
         CancellationToken cancellation = CurrentSourceCancellation();
         cancellation.ThrowIfCancellationRequested();
         var completion = new TaskCompletionSource<SocketReadiness>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var timer = environment._reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
+        var reactor = TaskScheduler.Current is SourceStageActorRef.OperationScheduler helper
+            ? helper.TimerReactor : environment._reactor;
+        var timer = reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
             state => completion.TrySetResult(state)) ??
             throw GuestResults.Throw(new GuestError("ResourceLimitError", "Source timer admission exhausted"));
-        using var registration = cancellation.Register(() => environment._reactor.Cancel(timer));
+        using var registration = cancellation.Register(() => reactor.Cancel(timer));
         SocketReadiness outcome = await completion.Task;
         cancellation.ThrowIfCancellationRequested();
-        if (outcome != SocketReadiness.TimedOut)
+        if (outcome != SocketReadiness.Ready)
             throw GuestResults.Throw(new GuestError("IoError", "Source timer revoked"));
     }
 

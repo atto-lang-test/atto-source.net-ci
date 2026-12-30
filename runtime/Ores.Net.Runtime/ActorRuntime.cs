@@ -932,6 +932,8 @@ public sealed class ActorRuntime : IDisposable
     internal void PostHostMessage(ActorRef actor, ReadOnlySpan<byte> payload = default) =>
         Send(actor, payload);
 
+    internal SocketReadinessReactor TimerReactor(ActorKind kind) => _domains.TimerReactor(kind);
+
     internal void RecordActorWake(ActorContext context)
     {
         context.ValidateActiveTurn();

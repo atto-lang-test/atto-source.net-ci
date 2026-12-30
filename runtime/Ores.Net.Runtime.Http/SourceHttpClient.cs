@@ -327,7 +327,7 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
         private async Task AcquireAsync(string endpoint)
         {
             _timer = _host._reactor.TryTimer(TimeSpan.FromMilliseconds(_pool.TimeoutMilliseconds),
-                state => { if (state == SocketReadiness.TimedOut) try { _stop.Cancel(); } catch (ObjectDisposedException) { } });
+                state => { if (state == SocketReadiness.Ready) try { _stop.Cancel(); } catch (ObjectDisposedException) { } });
             if (_timer is null) throw GuestResults.Throw(Error("ResourceLimitError", "HTTP timeout admission exhausted"));
             if (!await _pool.Slots.WaitAsync(0))
             {

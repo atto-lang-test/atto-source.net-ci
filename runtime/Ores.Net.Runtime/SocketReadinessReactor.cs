@@ -130,7 +130,9 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
     }
 
     /// <summary>Admit a one-shot monotonic timer on the same poll lease
-    /// as socket readiness. The publisher may enqueue an authenticated
+    /// as socket readiness. Expiry publishes Ready. TimedOut is reserved
+    /// for socket watches whose readiness deadline elapsed.
+    /// The publisher may enqueue an authenticated
     /// continuation token, but never execute guest code inline.</summary>
     public Watch? TryTimer(TimeSpan delay, Action<SocketReadiness> publish)
     {

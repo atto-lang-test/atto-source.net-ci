@@ -162,6 +162,19 @@ public sealed class ActorDispatchDomains : IDisposable
     public ActorDispatchTopology CaptureTopology() => new(
         _control?.Snapshot(), _shared.Snapshot(), _private.Snapshot(), _untrusted.Snapshot());
 
+    internal SocketReadinessReactor TimerReactor(ActorKind kind)
+    {
+        if (kind == ActorKind.Untrusted)
+            throw new InvalidOperationException("Untrusted timers require tenant authority");
+        ActorDispatchPool owner = Pool(kind);
+        if (!owner.IsCurrentWorker)
+            throw new InvalidOperationException("Actor timer requires a carrier in the owning domain");
+        if (_control is null)
+            return _shared.Reactor as SocketReadinessReactor ??
+                throw new InvalidOperationException("Legacy actor timer requires a host reactor");
+        return owner.EnsureTimerReactor();
+    }
+
     internal void RecordActorWake(ActorKind kind) => Pool(kind).RecordActorWake();
 
     public bool TryDispatch(ActorKind kind, Action work) =>
@@ -271,7 +284,8 @@ public sealed class ActorDispatchDomains : IDisposable
         private readonly int _capacity;
         private readonly string _threadPrefix;
         private readonly long _stealGraceTicks; // Stopwatch ticks; negative disables
-        private readonly SharedReactorPool.IReactor? _reactor;
+        private volatile SharedReactorPool.IReactor? _reactor;
+        private SocketReadinessReactor? _ownedTimerReactor;
         private Exception? _reactorFailure;
         private int _pollOwner;
 
@@ -350,6 +364,22 @@ public sealed class ActorDispatchDomains : IDisposable
 
         internal SharedReactorPool.IReactor? Reactor => _reactor;
         internal Exception? ReactorFailure => Volatile.Read(ref _reactorFailure);
+
+        // The first timer activates the pool's own poll lease. An actor
+        // carrier is already executing, so no worker is started here.
+        internal SocketReadinessReactor EnsureTimerReactor()
+        {
+            if (_reactor is SocketReadinessReactor existing) return existing;
+            lock (_gate)
+            {
+                if (_closed) throw new ObjectDisposedException(nameof(ActorDispatchPool));
+                if (_reactor is SocketReadinessReactor current) return current;
+                if (_reactor is not null) throw new InvalidOperationException("Pool already has a reactor");
+                _ownedTimerReactor = new SocketReadinessReactor(4096);
+                _reactor = _ownedTimerReactor;
+                return _ownedTimerReactor;
+            }
+        }
 
         internal void StartReactor()
         {
@@ -494,6 +524,7 @@ public sealed class ActorDispatchDomains : IDisposable
             foreach (Thread? worker in workers)
                 worker?.Join();
 
+            _ownedTimerReactor?.Dispose();
             foreach (Lane lane in _lanes)
                 lane.Queue.Dispose();
         }
@@ -518,11 +549,13 @@ public sealed class ActorDispatchDomains : IDisposable
             t_currentLane = lane;
             try
             {
-                if (_reactor is null)
+                // Before an actor timer is admitted these lanes park on
+                // their queues. The admitting turn switches its own carrier
+                // to bounded queue/poll dispatch as soon as it returns.
+                while (_reactor is null)
                 {
-                    foreach (WorkItem item in lane.Queue.GetConsumingEnumerable())
-                        item.Execute(lane);
-                    return;
+                    if (!lane.Queue.TryTake(out var first, Timeout.Infinite)) return;
+                    first.Execute(lane);
                 }
                 int turns = 0;
                 while (!lane.Queue.IsCompleted)

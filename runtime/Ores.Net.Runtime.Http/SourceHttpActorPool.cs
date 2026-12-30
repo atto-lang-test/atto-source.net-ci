@@ -67,8 +67,9 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
             pool.ScheduleTimer(this, actor, milliseconds, continuation);
     }
 
-    private sealed class TimerSuspension(Action<ActorContext> continuation)
+    private sealed class TimerSuspension(Action<ActorContext> continuation, SocketReadinessReactor reactor)
     {
+        internal SocketReadinessReactor Reactor { get; } = reactor;
         internal Guid Token { get; } = Guid.NewGuid();
         internal Action<ActorContext> Continuation { get; } = continuation;
         internal SocketReadinessReactor.Watch? Watch;
@@ -84,7 +85,6 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
 
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
-    private readonly SocketReadinessReactor _reactor;
     private readonly HostContinuationScheduler _scheduler;
     private readonly SourceHttpHandler _handler;
     private readonly bool _ephemeral;
@@ -101,7 +101,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         _runtime = runtime;
         _scheduler = scheduler;
         _ephemeral = ephemeral;
-        _reactor = runtime.SharedSocketReactor ??
+        _ = runtime.SharedSocketReactor ??
             throw new InvalidOperationException("Pooled source HTTP requires the shared scheduler reactor");
         _handler = handler;
         _size = size;
@@ -377,9 +377,9 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         {
             if (invocation.Revoked || invocation.Slot.Actor != actor.Self || invocation.Timer is not null)
                 throw new InvalidOperationException("Timer is outside the admitted single-suspension receive frame");
-            var timer = new TimerSuspension(continuation);
+            var timer = new TimerSuspension(continuation, _runtime.TimerReactor(actor.Kind));
             invocation.Timer = timer;
-            timer.Watch = _reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
+            timer.Watch = timer.Reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
                 outcome => PublishTimer(invocation, timer, outcome));
             if (timer.Watch is null)
             {
@@ -429,7 +429,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         TimerSuspension? timer = invocation.Timer;
         if (timer?.Watch is { } watch)
         {
-            _reactor.Cancel(watch);
+            timer.Reactor.Cancel(watch);
             await timer.Retired.Task;
         }
         AwaitSuspension[] awaiters;
