@@ -126,6 +126,25 @@ POSITIVE = {
     """,
 }
 NEGATIVE = {
+    "borrowed-http-response-future-return": ("""
+        fnc escape(mut HttpExchange exchange): Future<void> {
+            return exchange.respond(200, "text/plain", "payload");
+        }
+        pub fnc main(): int { return 42; }
+    """, "BORROW"),
+    "borrowed-http-response-future-local": ("""
+        fnc escape(mut HttpExchange exchange): Future<void> {
+            val pending = exchange.respond(200, "text/plain", "payload");
+            return take! pending;
+        }
+        pub fnc main(): int { return 42; }
+    """, "BORROW"),
+    "borrowed-http-response-future-conditional": ("""
+        fnc escape(mut HttpExchange exchange): Future<void> {
+            return true ? exchange.respond(200, "text/plain", "payload") : exchange.finish();
+        }
+        pub fnc main(): int { return 42; }
+    """, "BORROW"),
     "directed-borrow-suspended-escape-denied": ("""
         define class Cell as pub let int value = 0; end
         susp fnc delayed(mut Cell cell): int { return cell.value; }

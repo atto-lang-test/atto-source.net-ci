@@ -156,7 +156,7 @@ public static partial class OresStructuredParser
 
         private sealed record Value(NominalType Type, Access Mode, string Code, Binding? Binding = null,
             bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
-            bool ResponseFuture = false, string? MoveCode = null);
+            bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false);
 
         private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
@@ -584,11 +584,10 @@ public static partial class OresStructuredParser
                 if (!Take(":")) Expect("->");
                 result = ReadType();
             }
-            // This nominal profile has no retained exclusive-loan proof for
-            // an asynchronous invocation or a returned continuation. A plain
-            // borrow! at the callsite cannot grant either lifetime.
-            if ((suspend || result.Future) && parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow))
-                throw Error("BORROW", "suspended or Future-returning callable cannot retain an exclusive formal loan");
+            // A suspended invocation needs a retained exclusive-loan proof.
+            // Synchronous callables can still return independent owned futures.
+            if (suspend && parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow))
+                throw Error("BORROW", "suspended callable cannot retain an exclusive formal loan");
             bool stateRead = false, stateWrite = false;
             if (Take("using"))
             {
@@ -1750,6 +1749,7 @@ public static partial class OresStructuredParser
             }
             Expect("=");
             Value value = Expression(expected: annotation);
+            RequireRetainableValue(value);
             NominalType type = annotation ?? value.Type;
             ValidateType(type);
             RequireType(value, type);
@@ -1911,7 +1911,8 @@ public static partial class OresStructuredParser
                     Join(afterYes, LiveBindings());
                     return new Value(yes.Type, yes.Mode, $"({left.Code} ? {yes.Code} : {no.Code})",
                         yes.Type.Owned && yes.Mode != Access.Owned ? yes.Binding : null,
-                        yes.Writable && no.Writable, Path: yes.Path);
+                        yes.Writable && no.Writable, Path: yes.Path,
+                        BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture);
                 }
                 return left;
             }
@@ -2714,8 +2715,15 @@ public static partial class OresStructuredParser
             }
         }
 
+        private void RequireRetainableValue(Value value)
+        {
+            if (value.BorrowedResponseFuture)
+                throw Error("BORROW", "HTTP response future from a borrowed exchange cannot escape the call-scoped loan");
+        }
+
         private Value ConsumeIntrinsicReceiver(Value value)
         {
+            RequireRetainableValue(value);
             if (value.Mode == Access.Owned) return value;
             if (value.Mode != Access.Place || value.Binding is not { Owns: true } binding ||
                 HasConflictingLoan(value, mutable: true))
@@ -2728,6 +2736,7 @@ public static partial class OresStructuredParser
         private Value CheckArgument(Value value, NominalType type, ParameterMode mode)
         {
             RequireType(value, type);
+            RequireRetainableValue(value);
             if (mode is ParameterMode.Take or ParameterMode.ImplicitTake && value.Mode != Access.Owned)
                 throw Error("OWNERSHIP", "consuming position requires a fresh value, take! or share!");
             if (mode == ParameterMode.MutBorrow) EnsureWritable(value);
