@@ -4,10 +4,12 @@ public static partial class OresStructuredParser
 {
     private sealed partial class NominalSourceReader
     {
-        // The source borrow contract survives signature resolution. The CLR
-        // reference is only used for an immediate, checked scalar projection.
+        // The named borrow contract survives source signature resolution.
+        // Generic selectors bind exactly one ordinary nominal type variable
+        // at each closed, checked call site.
+        private static readonly NominalType LifetimeTypeParameter = new("@lifetime-type");
         private sealed record LifetimeSelector(IReadOnlyList<string> Binders, string ResultLifetime,
-            string? Condition, string? TrueOrigin, string FinalOrigin);
+            string? Condition, string? TrueOrigin, string FinalOrigin, string? TypeParameter = null);
 
         private Method ReadLifetimeSelector(string name, string? owner, bool isPublic, bool routine,
             bool constructor, bool staticMethod, bool suspend, string? actorKey, bool signatureOnly)
@@ -18,6 +20,13 @@ public static partial class OresStructuredParser
                 throw Error("LIFETIME", "named lifetime selectors require a private synchronous top-level function in a single source unit");
 
             Expect("<");
+            string? typeParameter = null;
+            if (Current.Text is not ("lt" or "lifetime"))
+            {
+                typeParameter = Name();
+                if (!Take(",") || typeParameter is "int" or "bool" or "void" or "String" or "static")
+                    throw Error("LIFETIME", "expected a named lifetime binder or one generic referent followed by a lifetime binder");
+            }
             var binders = new HashSet<string>(StringComparer.Ordinal);
             do
             {
@@ -30,7 +39,7 @@ public static partial class OresStructuredParser
                     currentScope.Unit.Source[bang.Offset + 1] is not (' ' or '\t' or '\r' or '\n' or '\v' or '\f'))
                     throw Error("LIFETIME", "lt! must be contiguous and followed by whitespace");
                 string lifetime = Name();
-                if (lifetime is "static" or "lt" or "lifetime" || binders.Count == 2 || !binders.Add(lifetime))
+                if (lifetime is "static" or "lt" or "lifetime" || lifetime == typeParameter || binders.Count == 2 || !binders.Add(lifetime))
                     throw Error("LIFETIME", "invalid, duplicate or excessive lifetime binder");
             } while (Take(","));
             Expect(">");
@@ -42,7 +51,7 @@ public static partial class OresStructuredParser
                 NominalType type;
                 string? lifetime = null;
                 if (Take("bool")) type = Bool;
-                else (type, lifetime) = ReadNamedBorrow(binders);
+                else (type, lifetime) = ReadNamedBorrow(binders, typeParameter);
                 string parameterName = Name();
                 if (parameters.Any(parameter => parameter.Name == parameterName))
                     throw Error("DUPLICATE", "parameter " + parameterName);
@@ -50,8 +59,8 @@ public static partial class OresStructuredParser
                     lifetime is null ? ParameterMode.Value : ParameterMode.Borrow, lifetime));
             } while (Take(","));
             Expect(")");
-            Expect("->");
-            (NominalType result, string resultLifetime) = ReadNamedBorrow(binders);
+            if (!Take(":")) Expect("->");
+            (NominalType result, string resultLifetime) = ReadNamedBorrow(binders, typeParameter);
 
             string Origin()
             {
@@ -69,10 +78,11 @@ public static partial class OresStructuredParser
             if (Take("if"))
             {
                 condition = Name();
-                Expect("do");
+                bool braces = Take("{");
+                if (!braces) Expect("do");
                 Expect("return");
                 trueOrigin = Origin();
-                Expect("fi");
+                Expect(braces ? "}" : "fi");
             }
             Expect("return");
             string finalOrigin = Origin();
@@ -80,14 +90,15 @@ public static partial class OresStructuredParser
             Expect("}");
             return new Method(name, currentScope.Unit.Identity, null, false, false, false,
                 result, parameters, start, end,
-                NamedLifetime: new LifetimeSelector(binders.ToArray(), resultLifetime, condition, trueOrigin, finalOrigin));
+                NamedLifetime: new LifetimeSelector(binders.ToArray(), resultLifetime, condition, trueOrigin, finalOrigin, typeParameter));
         }
 
-        private (NominalType Type, string Lifetime) ReadNamedBorrow(HashSet<string> binders)
+        private (NominalType Type, string Lifetime) ReadNamedBorrow(HashSet<string> binders, string? typeParameter)
         {
             Expect("Borrow");
             Expect("<");
-            var type = new NominalType(currentScope.Canonical(Name()));
+            string name = Name();
+            var type = name == typeParameter ? LifetimeTypeParameter : new NominalType(currentScope.Canonical(name));
             Expect(",");
             if (!Take("lt") || !Take("="))
                 throw Error("LIFETIME", "lifetime type argument must use lt=name");
@@ -114,9 +125,12 @@ public static partial class OresStructuredParser
             }
             if (selector.TrueOrigin is { } trueOrigin) CheckOrigin(trueOrigin);
             CheckOrigin(selector.FinalOrigin);
+            if (selector.TypeParameter is not null && !declaration.Parameters.Any(parameter => parameter.Type == LifetimeTypeParameter))
+                throw Error("LIFETIME", "generic referent must be instantiated by a borrowed input");
             foreach (NominalType type in declaration.Parameters.Where(parameter => parameter.NamedLifetime is not null)
                 .Select(parameter => parameter.Type).Append(declaration.Result))
             {
+                if (type == LifetimeTypeParameter && selector.TypeParameter is not null) continue;
                 if (!classes.TryGetValue(type.Name, out Class? owner) || owner.Interface || owner.ActorState ||
                     owner.Unit != declaration.Unit)
                     throw Error("LIFETIME", "borrowed lifetime referent must be a local ordinary class");
@@ -145,12 +159,14 @@ public static partial class OresStructuredParser
 
         private Value CallLifetimeProjection(Method target)
         {
-            if (method!.Unit != target.Unit || method.ActorKey is not null || inStateGuard)
+            if (method!.Unit != target.Unit || method.ActorKey is not null || inStateGuard || taskCaptureScope >= 0)
                 throw Error("LIFETIME", "named lifetime selector cannot cross a unit or actor boundary");
             Expect("(");
             var actual = new List<string>();
             var loans = new List<Loan>();
             var origins = new Dictionary<string, Loan>(StringComparer.Ordinal);
+            LifetimeSelector selector = target.NamedLifetime!;
+            NominalType? instantiated = null;
             try
             {
                 foreach (Parameter parameter in target.Parameters)
@@ -164,9 +180,18 @@ public static partial class OresStructuredParser
                     }
                     // Argument evaluation is bounded to named places or boolean
                     // copies. No expression here can move, modify or suspend.
+                    if (parameter.NamedLifetime is not null) Take("borrow!");
                     Binding binding = Lookup(Name());
                     Value value = BindingPlace(binding);
-                    RequireType(value, parameter.Type);
+                    if (parameter.Type == LifetimeTypeParameter)
+                    {
+                        if (!classes.TryGetValue(value.Type.Name, out Class? actualType) || actualType.Interface ||
+                            actualType.ActorState || actualType.Unit != target.Unit ||
+                            instantiated is not null && instantiated != value.Type)
+                            throw Error("LIFETIME", "generic lifetime selector requires one consistent local nominal class type");
+                        instantiated = value.Type;
+                    }
+                    else RequireType(value, parameter.Type);
                     EnsureReadable(value);
                     if (parameter.NamedLifetime is not null)
                     {
@@ -181,22 +206,38 @@ public static partial class OresStructuredParser
                     actual.Add(value.Code);
                 }
                 Expect(")");
-                // There is no general source borrow result that a caller could
-                // store, move, return, or use across await.
+                NominalType result = target.Result == LifetimeTypeParameter
+                    ? instantiated ?? throw Error("LIFETIME", "generic return referent is unbound") : target.Result;
+                string typeArgument = instantiated is null ? "" : $"<{TypeCode(instantiated)}>";
+                string call = $"NominalProgram.{CallableCode(target)}{typeArgument}({string.Join(", ", actual)})";
+                if (selector.TypeParameter is not null)
+                    borrowObserver?.Unavailable("generic returned loan requires its checked substitution graph");
+
+                // A unique declared return origin supports the same tracked
+                // readonly local-result loan as the inferred field selector.
+                // Multiple unresolved return origins still require the
+                // existing immediate checked projection profile.
                 if (!Take("."))
                 {
+                    if (selector.TrueOrigin is null || selector.TrueOrigin == selector.FinalOrigin)
+                    {
+                        borrowObserver?.Unavailable("retained named result requires its checked result lifetime graph");
+                        return new Value(result, Access.Borrow, call, origins[selector.FinalOrigin].Root,
+                            ReturnedReadBorrow: true);
+                    }
                     borrowObserver?.Unavailable("named borrow result rejected by the immediate projection source contract");
-                    throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
+                    throw Error("LIFETIME", "multiple possible return origins require an immediate readonly int field read");
                 }
                 string member = Name();
-                Class owner = classes[target.Result.Name];
+                Class owner = classes[result.Name];
                 Field? field = owner.Fields.Find(candidate => candidate.Name == member);
-                if (field is null || !field.Public || field.Type != Int || field.Rebind || field.Writable || Current.Text == "(")
+                if (field is null || !field.Public || field.Type != Int || Current.Text == "(")
                 {
-                    borrowObserver?.Unavailable("named borrow result rejected by the immutable projection source contract");
-                    throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
+                    borrowObserver?.Unavailable("named borrow result rejected by the scalar projection source contract");
+                    throw Error("LIFETIME", "named borrow result requires an immediate readonly int field read");
                 }
-                LifetimeSelector selector = target.NamedLifetime!;
+                if (field.Rebind || field.Writable)
+                    borrowObserver?.Unavailable("mutable field read requires the projected result ownership report profile");
                 if (selector.TrueOrigin is { } first && first != selector.FinalOrigin)
                 {
                     borrowObserver?.IfStart();
@@ -206,8 +247,7 @@ public static partial class OresStructuredParser
                     borrowObserver?.IfEnd();
                 }
                 else borrowObserver?.ReadThrough(origins[selector.FinalOrigin], Current.Offset);
-                return new Value(Int, Access.Value,
-                    $"NominalProgram.{CallableCode(target)}({string.Join(", ", actual)}).{FieldIdentifier(member)}");
+                return new Value(Int, Access.Value, $"{call}.{FieldIdentifier(member)}");
             }
             finally
             {

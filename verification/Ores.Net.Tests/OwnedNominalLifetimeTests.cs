@@ -46,9 +46,43 @@ internal static class OwnedNominalLifetimeTests
         Reject(One, "val borrowed = borrow! x; return pick(flag, borrowed, y).value;");
         Reject(One, "val moved = take! x; return pick(flag, x, y).value;", "MOVED");
         Reject(One, "val alias = borrow! mut x; return pick(flag, x, y).value;", "BORROW");
-        Reject(One, "return pick(flag, x, y).value;", definition: Class.Replace("val int", "let int", StringComparison.Ordinal));
+        Emit(One, "return pick(flag, x, y).value;", definition: Class.Replace("val int", "let int", StringComparison.Ordinal));
         Reject(One, "set pick(flag, x, y).value <- 1; return 42;", "OWNERSHIP");
         ReturnedFieldLoans();
+        GenericAndUniqueOriginResults();
+    }
+
+    private static void GenericAndUniqueOriginResults()
+    {
+        const string definitions = """
+            define class Left as pub let int value = 20; end
+            define class Right as pub let int value = 22; end
+            fnc identity<T, lt! a>(Borrow<T, lt=a> x): Borrow<T, lt=a> { return x; }
+            fnc select<T, lifetime! a>(bool first, Borrow<T, lt=a> x, Borrow<T, lt=a> y): Borrow<T, lt=a> {
+                if first { return x; }
+                return y;
+            }
+            fnc update(mut Left item): void { set item.value <- 42; return; }
+            """;
+        string EmitGeneric(string body) => OresStructuredParser.EmitOwnedNominalCSharp(definitions +
+            "\npub fnc main(): int { val x = new Left(); val y = new Right(); " + body + " }");
+        void RejectGeneric(string body, string expected)
+        {
+            try { EmitGeneric(body); }
+            catch (FormatException e) when (e.Message.Contains("NET_NOMINAL_" + expected + ":", StringComparison.Ordinal)) { return; }
+            throw new Exception("Expected named generic lifetime rejection for " + body);
+        }
+        string source = EmitGeneric("val first = identity(x); val second = identity(y); return first.value + second.value;");
+        if (!source.Contains("where __LifetimeType : class", StringComparison.Ordinal) ||
+            !source.Contains("<Class_u0_Left>", StringComparison.Ordinal) ||
+            !source.Contains("<Class_u0_Right>", StringComparison.Ordinal))
+            throw new Exception("Generic borrowed selector did not emit closed checked instantiations");
+        EmitGeneric("val first = identity(borrow! x); val old = first.value; update(borrow! x); return old + y.value;");
+        EmitGeneric("val z = new Left(); return select(false, x, z).value + y.value;");
+        RejectGeneric("return select(true, x, y).value;", "LIFETIME");
+        RejectGeneric("val z = new Left(); val v = select(true, x, z); return v.value;", "LIFETIME");
+        RejectGeneric("val v = identity(x); update(borrow! x); return v.value;", "BORROW");
+        RejectGeneric("val v = identity(x); val q = take! v; return q.value;", "OWNERSHIP");
     }
 
     private static void ReturnedFieldLoans()

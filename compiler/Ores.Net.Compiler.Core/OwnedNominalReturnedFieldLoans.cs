@@ -7,7 +7,7 @@ public static partial class OresStructuredParser
         // A private synchronous selector returns a read loan into one input.
         // Its nominal CLR return type alone never grants owning authority.
         private sealed record ReturnedFieldLoan(string Parameter, string Field);
-        private Dictionary<string, int>? returnedFieldLastMention;
+        private Dictionary<string, int>? returnedReadLastMention;
 
         private Method ReadReturnedFieldLoan(string name, NominalType referent, IReadOnlyList<Parameter> parameters,
             string? owner, bool isPublic, bool routine, bool constructor, bool staticMethod,
@@ -74,19 +74,19 @@ public static partial class OresStructuredParser
             borrowObserver?.Unavailable("returned field loan requires a checked projected result graph");
             return new Value(target.Result, Access.Borrow,
                 $"NominalProgram.{CallableCode(target)}({input.Code})", root,
-                Writable: false, Path: "." + loan.Field, ReturnedFieldBorrow: true);
+                Writable: false, Path: "." + loan.Field, ReturnedReadBorrow: true);
         }
 
         private static Loan ReturnedOrLexicalLoan(Value value, Binding root, bool writable)
         {
             // A reborrow of an existing returned view must keep the original
             // parent root, even if the first alias reaches its last use.
-            if (root.Loan is { ReturnedField: true } inherited)
-                return new Loan(inherited.Root, inherited.Path + value.Path, false, returnedField: true);
-            return new Loan(root, value.Path, writable, returnedField: value.ReturnedFieldBorrow);
+            if (root.Loan is { ReturnedRead: true } inherited)
+                return new Loan(inherited.Root, inherited.Path + value.Path, false, returnedRead: true);
+            return new Loan(root, value.Path, writable, returnedRead: value.ReturnedReadBorrow);
         }
 
-        private void EndUnusedReturnedFieldLoans()
+        private void EndUnusedReturnedReadLoans()
         {
             // Only retire at a root lexical statement boundary. Loops, try
             // regions, nested scopes and actor/task bodies retain the checked
@@ -96,19 +96,19 @@ public static partial class OresStructuredParser
             if (scopes.Count != 1 || nonRetiringFlowDepth != 0 || inStateGuard ||
                 method!.ActorKey is not null || taskCaptureScope >= 0 || callLoans.Count != 0)
                 return;
-            Loan[] active = ActiveLocalLoans.Where(loan => loan.ReturnedField && !loan.Mutable &&
+            Loan[] active = ActiveLocalLoans.Where(loan => loan.ReturnedRead && !loan.Mutable &&
                 loan.Borrower is not null).ToArray();
             if (active.Length == 0) return;
-            if (returnedFieldLastMention is null)
+            if (returnedReadLastMention is null)
             {
-                returnedFieldLastMention = new(StringComparer.Ordinal);
+                returnedReadLastMention = new(StringComparer.Ordinal);
                 for (int at = method.BodyStart; at < method.BodyEnd; at++)
-                    returnedFieldLastMention[tokens[at].Text] = at;
+                    returnedReadLastMention[tokens[at].Text] = at;
             }
             foreach (Loan loan in active)
             {
                 Binding borrower = loan.Borrower!;
-                if (returnedFieldLastMention.TryGetValue(borrower.Name, out int last) && last >= index)
+                if (returnedReadLastMention.TryGetValue(borrower.Name, out int last) && last >= index)
                     continue;
                 borrowObserver?.EndLoan(loan, Current.Offset);
                 borrower.Live = false;

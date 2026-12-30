@@ -156,12 +156,12 @@ public static partial class OresStructuredParser
             internal HashSet<string> MovedProjections { get; } = new(StringComparer.Ordinal);
         }
 
-        internal sealed class Loan(Binding root, string path, bool mutable, bool returnedField = false)
+        internal sealed class Loan(Binding root, string path, bool mutable, bool returnedRead = false)
         {
             internal Binding Root { get; } = root;
             internal string Path { get; } = path;
             internal bool Mutable { get; } = mutable;
-            internal bool ReturnedField { get; } = returnedField;
+            internal bool ReturnedRead { get; } = returnedRead;
             // Synthetic iteration and temporary call loans have no lexical
             // borrower. Their authority cannot expire via local liveness.
             internal Binding? Borrower { get; set; }
@@ -172,7 +172,7 @@ public static partial class OresStructuredParser
             bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
             bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false,
             bool RequiresImmediateAwait = false, bool IndependentScalarTimer = false, int ReportOwner = 0,
-            bool ExplicitBorrow = false, bool ReturnedFieldBorrow = false, bool ReadonlyIntermediate = false,
+            bool ExplicitBorrow = false, bool ReturnedReadBorrow = false, bool ReadonlyIntermediate = false,
             bool ExplicitOwnershipTransfer = false);
 
         private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
@@ -320,6 +320,7 @@ public static partial class OresStructuredParser
 
         private string TypeCode(NominalType type) => type switch
         {
+            { Name: "@lifetime-type", Argument: null } => "__LifetimeType",
             { Name: "int", Argument: null } => "long",
             { Name: "bool", Argument: null } => "bool",
             { Name: "void", Argument: null } => "void",
@@ -925,9 +926,9 @@ public static partial class OresStructuredParser
 
         private void ValidateSignature(Method declaration)
         {
-            ValidateType(declaration.Result, allowVoid: true);
+            if (declaration.Result != LifetimeTypeParameter) ValidateType(declaration.Result, allowVoid: true);
             foreach (Parameter parameter in declaration.Parameters)
-                ValidateType(parameter.Type);
+                if (parameter.Type != LifetimeTypeParameter) ValidateType(parameter.Type);
             ValidateLifetimeSelector(declaration);
             ValidateReturnedFieldLoan(declaration);
         }
@@ -1298,7 +1299,7 @@ public static partial class OresStructuredParser
             scopes.Clear();
             nextBinding = 0;
             localLoans.Clear();
-            returnedFieldLastMention = null;
+            returnedReadLastMention = null;
             callLoans.Clear();
             loops.Clear();
             exceptionalFlows.Clear();
@@ -1348,9 +1349,12 @@ public static partial class OresStructuredParser
                 arguments += (arguments.Length == 0 ? "" : ", ") + $"{(localActor ? "SourceLocalActorContext" : "SourceHttpMail")} {hookMail.Code}";
             if (parks && declaration.ActorKey is null)
                 arguments += (arguments.Length == 0 ? "" : ", ") + "SourceHttpMail? __source_mail";
+            bool genericLifetime = declaration.NamedLifetime?.TypeParameter is not null;
+            string generic = genericLifetime ? "<__LifetimeType>" : "";
+            string constraint = genericLifetime ? " where __LifetimeType : class" : "";
             string declarationText = declaration.Constructor
                 ? $"{visibility} {TypeIdentifier(declaration.Owner!)}({arguments})"
-                : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}({arguments})";
+                : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}{generic}({arguments}){constraint}";
             Line(1, declarationText);
             Line(1, "{");
             if (declaration.Suspend && declaration.ActorKey is null && Enumerable.Range(declaration.BodyStart,
@@ -1577,7 +1581,7 @@ public static partial class OresStructuredParser
                 if (Current.Text.Length == 0) throw Error("SYNTAX", "unterminated statement block");
                 if (returns) throw Error("FLOW", "unreachable statement");
                 if (++emittedStatements > 32768) throw Error("LIMIT", "statement budget");
-                EndUnusedReturnedFieldLoans();
+                EndUnusedReturnedReadLoans();
                 if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
                     throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
                 if (method.ActorKey is not null && Current.Text == "self" &&
@@ -2087,7 +2091,7 @@ public static partial class OresStructuredParser
                         BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture,
                         RequiresImmediateAwait: yes.RequiresImmediateAwait || no.RequiresImmediateAwait,
                         ExplicitBorrow: yes.ExplicitBorrow && no.ExplicitBorrow,
-                        ReturnedFieldBorrow: yes.ReturnedFieldBorrow || no.ReturnedFieldBorrow,
+                        ReturnedReadBorrow: yes.ReturnedReadBorrow || no.ReturnedReadBorrow,
                         ExplicitOwnershipTransfer: yes.ExplicitOwnershipTransfer || no.ExplicitOwnershipTransfer);
                 }
                 return left;
@@ -2245,7 +2249,7 @@ public static partial class OresStructuredParser
                 if (writable) EnsureWritable(operand);
                 if (!writable) EnsureReadable(operand);
                 return new Value(operand.Type, Access.Borrow, operand.Code, operand.Binding, writable,
-                    Path: operand.Path, ExplicitBorrow: true, ReturnedFieldBorrow: operand.ReturnedFieldBorrow);
+                    Path: operand.Path, ExplicitBorrow: true, ReturnedReadBorrow: operand.ReturnedReadBorrow);
             }
             if (Current.Text is "copy!" or "copy!!")
             {
@@ -2701,7 +2705,7 @@ public static partial class OresStructuredParser
                     MoveCode: field.Type.Owned && receiver.Path.Length == 0 &&
                         (receiver.Binding is { Owns: true } || inStateGuard && receiver.Binding is { Writable: true })
                             ? $"OwnedMove.Take(ref {code}{FieldIdentifier(member)})" : null,
-                    ReturnedFieldBorrow: receiver.ReturnedFieldBorrow,
+                    ReturnedReadBorrow: receiver.ReturnedReadBorrow,
                     ReadonlyIntermediate: field.Rebind && receiver.Path.Length != 0 && !receiver.Writable &&
                         receiver.Binding is { Writable: true });
             }
@@ -2733,7 +2737,7 @@ public static partial class OresStructuredParser
             return new Value(element, element.Copy ? Access.Value : Access.Borrow,
                 $"{receiver.Code}.Get({indexCode})", receiver.Binding,
                 !element.Scalar && projection && receiver.Writable, Path: receiver.Path + "[]",
-                ReturnedFieldBorrow: receiver.ReturnedFieldBorrow);
+                ReturnedReadBorrow: receiver.ReturnedReadBorrow);
         }
 
         private Value ArrayMember(Value receiver, string member)
