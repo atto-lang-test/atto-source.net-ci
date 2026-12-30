@@ -38,7 +38,7 @@ public static partial class OresParser
             if (name is "self" or "stdio" or "await" or "spawn" or "val" or "const" or "let"
                 or "actor" or "serial" or "define" or "as" or "end" or "return" or "receive"
                 or "fnc" or "type" or "private" or "pub" or "async" or "routine" or "main" or "int" or "void" or "ActorMail"
-                or "true" or "false" or "null" or "handle_state" or "suspends" or "_")
+                or "cpu" or "gpu" or "quantum" or "true" or "false" or "null" or "handle_state" or "suspends" or "_")
                 throw new FormatException("E_ACTOR_LIFECYCLE: reserved binding");
             return name;
         }
@@ -66,6 +66,13 @@ public static partial class OresParser
         Expect("stdio", ".", "stdout", ".", "write", "(", reply, ".", "value", ")", ";");
         Expect("await", worker, ".", "get_done", "(", ")", ";", "return", ";", "}");
         r.Done();
+        // Both operands are known in this profile. Preserve the checked add
+        // in the emitted handler and reject impossible replies before spawn.
+        try { _ = checked(input + delta); }
+        catch (OverflowException e)
+        {
+            throw new FormatException("E_ACTOR_LIFECYCLE: checked i64 reply overflow", e);
+        }
 
         static string Literal(long n) => n == long.MinValue ? "long.MinValue" :
             n.ToString(CultureInfo.InvariantCulture) + "L";

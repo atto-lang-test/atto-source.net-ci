@@ -46,6 +46,7 @@ def verify(compiler, mode, native, extra):
         trial = work / "trial.atto"
         for before, after in [
             ("spawn A1()", "spawn Other()"),
+            ("worker.send(41);", "worker.send(9223372036854775807);"),
             ("await worker.get_ready();", ""),
             ("mail.value", "other.value"),
             ("ActorMail<int>", "ActorMail<bool>"),
@@ -61,6 +62,17 @@ def verify(compiler, mode, native, extra):
             rejected = run([*compiler, "emit-csharp", trial, "--out", cs], False)
             if rejected.returncode != 1 or b"oresnet:" not in rejected.stderr or cs.exists():
                 raise RuntimeError((before, rejected))
+        for before, after in [("mail", "cpu"), ("worker", "gpu"), ("reply", "quantum"),
+                              ("A1", "cpu")]:
+            trial.write_text(original.replace(before, after))
+            rejected = run([*compiler, "emit-csharp", trial, "--out", cs], False)
+            if rejected.returncode != 1 or not any(why in rejected.stderr for why in (b"reserved binding", b"execution region")) or cs.exists():
+                raise RuntimeError((before, rejected))
+        underflow = original.replace("41", "-9223372036854775808").replace("+ 1", "+ -1")
+        trial.write_text(underflow)
+        rejected = run([*compiler, "check", trial], False)
+        if b"reply overflow" not in rejected.stderr:
+            raise RuntimeError(rejected)
         for path, expected in [(source, b"42"), (trial, b"-5")]:
             if path == trial:
                 # Prove both the input and checked receive operand affect guest output.
