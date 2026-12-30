@@ -567,6 +567,8 @@ public static partial class OresStructuredParser
             string name = Name();
             Expect("|"); Expect("->");
             StringBuilder priorOutput = output;
+            int priorLoopFloor = loopBreakFloor;
+            loopBreakFloor = loopBreaks.Count;
             output = new StringBuilder();
             inStateGuard = true;
             guardResult = null;
@@ -605,6 +607,7 @@ public static partial class OresStructuredParser
                 output = priorOutput;
                 inStateGuard = false;
                 guardResult = null;
+                loopBreakFloor = priorLoopFloor;
             }
             string lambda = $"({TypeCode(stateType)} {parameter.Code}) => {{\n{body}}}";
             string code = $"{CurrentActorMail().Code}.HandleState(actorState, {writable.ToString().ToLowerInvariant()}, {lambda})";

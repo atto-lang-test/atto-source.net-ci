@@ -12,7 +12,8 @@ internal sealed class SourceStdout : IAsyncDisposable
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly int _maximumRecordBytes;
-    private readonly Channel<byte[]> _records = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
+    private sealed record Record(byte[] Bytes, TaskCompletionSource? Flushed = null);
+    private readonly Channel<Record> _records = Channel.CreateBounded<Record>(new BoundedChannelOptions(64)
     {
         FullMode = BoundedChannelFullMode.Wait,
         SingleReader = true,
@@ -37,18 +38,20 @@ internal sealed class SourceStdout : IAsyncDisposable
         catch { _descriptor.Dispose(); throw; }
     }
 
-    internal Task WriteLineAsync(string text, CancellationToken cancellation)
+    internal Task WriteLineAsync(string text, CancellationToken cancellation) => WriteAsync(text + "\n", cancellation);
+
+    internal Task WriteAsync(string text, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(text);
-        if (StrictUtf8.GetByteCount(text) >= _maximumRecordBytes)
+        if (StrictUtf8.GetByteCount(text) > _maximumRecordBytes)
             throw new IOException("Source output record exceeds bounded admission");
-        byte[] record = StrictUtf8.GetBytes(text + "\n");
+        byte[] record = StrictUtf8.GetBytes(text);
         // Register admission before leaving the caller's turn. The channel
         // holds the pending record until its exact admission or cancellation.
         // No new physical thread or continuation is needed for immediate
         // admission; pending cleanup is reserved on the same carrier pool.
         ValueTask admission;
-        try { admission = _records.Writer.WriteAsync(record, cancellation); }
+        try { admission = _records.Writer.WriteAsync(new Record(record), cancellation); }
         catch { CryptographicOperations.ZeroMemory(record); throw; }
         if (admission.IsCompletedSuccessfully) return Task.CompletedTask;
         Task pending = admission.AsTask();
@@ -70,15 +73,24 @@ internal sealed class SourceStdout : IAsyncDisposable
         }
     }
 
+    internal async Task FlushAsync(CancellationToken cancellation)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await _records.Writer.WriteAsync(new Record([], completion), cancellation);
+        // Once the marker is admitted it belongs to the physical writer.
+        // Cancellation of the waiter does not revoke preceding records.
+        await completion.Task.WaitAsync(cancellation);
+    }
+
     private async Task DrainAsync()
     {
         try
         {
-            await foreach (byte[] record in _records.Reader.ReadAllAsync())
+            await foreach (Record record in _records.Reader.ReadAllAsync())
             {
                 try
                 {
-                    ReadOnlyMemory<byte> remaining = record;
+                    ReadOnlyMemory<byte> remaining = record.Bytes;
                     while (!remaining.IsEmpty)
                     {
                         var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(
@@ -94,14 +106,18 @@ internal sealed class SourceStdout : IAsyncDisposable
                         remaining = remaining[result.Count..];
                     }
                 }
-                finally { CryptographicOperations.ZeroMemory(record); }
+                finally { CryptographicOperations.ZeroMemory(record.Bytes); }
+                record.Flushed?.TrySetResult();
             }
         }
         catch (Exception failure)
         {
             _records.Writer.TryComplete(failure);
-            while (_records.Reader.TryRead(out byte[]? pending))
-                CryptographicOperations.ZeroMemory(pending);
+            while (_records.Reader.TryRead(out Record? pending))
+            {
+                CryptographicOperations.ZeroMemory(pending.Bytes);
+                pending.Flushed?.TrySetException(failure);
+            }
             throw;
         }
     }

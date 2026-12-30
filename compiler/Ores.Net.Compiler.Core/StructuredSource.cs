@@ -1480,7 +1480,7 @@ public static partial class OresStructuredParser
             // Prefix logical not already has typed boolean lowering in Unary.
             // Preserve the earlier != / !eq recognition and the separate
             // fail-closed macro and ownership admission gates.
-            else if (ch is '!' or '¬') index++;
+            else if (ch is '!' or '¬' || ownedNominal && ch == '#') index++;
             else if (ch is '⧖' or '∂') index++;
             else if (conditionalSelectorBracket || patternBracket || booleanPackBracket || "()+-*/{}:;=<>.,?~&".IndexOf(ch) >= 0 ||
                 (ch == '|' && (precededByString || ownedUnwind || scalarAliasLexicalCandidate)) ||

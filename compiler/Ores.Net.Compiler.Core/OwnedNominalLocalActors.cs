@@ -286,9 +286,13 @@ public static partial class OresStructuredParser
             Method priorMethod = method;
             StringBuilder priorOutput = output;
             int priorCapture = taskCaptureScope;
+            int priorLoopFloor = loopBreakFloor;
+            loopBreakFloor = loopBreaks.Count;
             output = new StringBuilder();
             taskCaptureScope = scopes.Count;
             method = method with { Result = payload, Owner = null, Constructor = false };
+            Method taskMethod = method;
+            bool inheritedParking = parksForOutput.Contains(priorMethod) && parksForOutput.Add(taskMethod);
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
             string body;
             try
@@ -300,7 +304,9 @@ public static partial class OresStructuredParser
             }
             finally
             {
+                if (inheritedParking) parksForOutput.Remove(taskMethod);
                 LeaveScope(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
+                loopBreakFloor = priorLoopFloor;
             }
             return new Value(new NominalType("TaskFuture", payload), Access.Owned,
                 $"SourceHttpEnvironment.StartTask<{TypeCode(payload)}>(async () => {{\nawait using var __child_scope = SourceHttpEnvironment.OpenTaskScope();\n{body}}})", Writable: true);

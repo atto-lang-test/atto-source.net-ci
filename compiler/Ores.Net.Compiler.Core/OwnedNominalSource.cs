@@ -163,6 +163,8 @@ public static partial class OresStructuredParser
         private readonly List<Dictionary<string, Binding>> scopes = [];
         private readonly List<Loan> callLoans = [];
         private readonly List<Loan> localLoans = [];
+        private readonly List<bool> loopBreaks = [];
+        private int loopBreakFloor;
         private NominalType? expectedExpression;
         private Binding? selfBinding;
         private readonly HashSet<string> initializedFields = new(StringComparer.Ordinal);
@@ -285,6 +287,10 @@ public static partial class OresStructuredParser
             { Name: "RequestError" } => "SourceRequestError",
             { Name: var name } when name.StartsWith("ActorRef:", StringComparison.Ordinal) => "SourceLocalActorRef",
             { Name: "UnaryRequest", Argument: { } payload } => $"IGuestUnaryRequest<{TypeCode(payload)}>",
+            { Name: "Stream", Argument: { } payload } => $"SourcePullStream<{TypeCode(payload)}>",
+            { Name: "Observable", Argument: { } payload } => $"SourceObservable<{TypeCode(payload)}>",
+            { Name: "Flow", Argument: { } payload } => $"SourceFlow<{TypeCode(payload)}>",
+            { Name: "FlowSubscription", Argument: { } payload } => $"SourceFlowSubscription<{TypeCode(payload)}>",
             { Name: "SourceTextTail" } => "SourceTextTail",
             { Name: "SourceSqliteConnection" } => "SourceSqliteConnection",
             { Name: "SourceSqliteStatement" } => "SourceSqliteStatement",
@@ -315,6 +321,7 @@ public static partial class OresStructuredParser
 
         private void ValidateType(NominalType type, bool allowVoid = false)
         {
+            if (IsStreamType(type)) { ValidateType(type.Argument!); usesProcessIo = true; return; }
             if (type.Channel) { ValidateType(type.Argument!); usesProcessIo = true; return; }
             if (type.Copy || type == ErrorValue || allowVoid && type.Void) return;
             if (type == IoErrorValue)
@@ -842,7 +849,7 @@ public static partial class OresStructuredParser
             usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "readch") ||
                 Enumerable.Range(0, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "stdio" &&
                     scope.Tokens[at + 1].Text == "." && scope.Tokens[at + 2].Text is "in" or "out" or "err" or "meta") ||
-                scope.Imports.Values.Any(imported => IsProcessModule(imported.TargetIdentity)));
+                scope.Imports.Values.Any(imported => IsProcessModule(imported.TargetIdentity) || IsStreamModule(imported.TargetIdentity)));
             DiscoverOutputParking();
             Line(0, "// Generated from checked Atto nominal ownership and types.");
             Line(0, "#nullable enable");
@@ -1092,7 +1099,10 @@ public static partial class OresStructuredParser
                     }
                     """);
             if (usesProcessIo)
+            {
                 EmitProcessCoreTypes();
+                EmitStreamCoreTypes();
+            }
             if (usesLocalActors || usesTasks) EmitLocalActorCoreTypes();
             if (sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "trap!"))) EmitTrapCoreTypes();
         }
@@ -1155,6 +1165,8 @@ public static partial class OresStructuredParser
             nextBinding = 0;
             localLoans.Clear();
             callLoans.Clear();
+            loopBreaks.Clear();
+            loopBreakFloor = 0;
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
             selfBinding = declaration.Owner is null || declaration.Static ? null :
                 new Binding("self", new NominalType(declaration.Owner), false, false, declaration.MutableReceiver);
@@ -1439,7 +1451,9 @@ public static partial class OresStructuredParser
                     Line(indentation, $"while ({condition.Code})");
                     Line(indentation, "{");
                     scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+                    loopBreaks.Add(false);
                     Statements(indentation + 1, "done");
+                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
                     Expect("done");
                     LeaveScope();
                     Line(indentation, "}");
@@ -1449,7 +1463,7 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("loop"))
                 {
-                    if (method!.ActorKey is not null && !httpActors[method.ActorKey].GeneralAsync)
+                    if (method!.ActorKey is not null && (InLocalActor || !httpActors[method.ActorKey].GeneralAsync))
                         throw Error("EFFECT", "actor loop requires a general actor receive frame");
                     if (method.Constructor) RequireCompleteConstructor();
                     Dictionary<Binding, BindingLiveness> before = LiveBindings();
@@ -1457,8 +1471,14 @@ public static partial class OresStructuredParser
                     Line(indentation, "while (true)");
                     Line(indentation, "{");
                     scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+                    loopBreaks.Add(false);
                     Statements(indentation + 1, "}");
+                    bool hasBreak = loopBreaks[^1];
+                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
                     Expect("}");
+                    // Preserve checked trailing code in the historical loop profile,
+                    // while a final non-breaking loop has no callable fallthrough.
+                    returns = !hasBreak && terminators.Contains(Current.Text, StringComparer.Ordinal);
                     LeaveScope();
                     Line(indentation, "}");
                     foreach (var (binding, live) in before)
@@ -1467,12 +1487,15 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("break"))
                 {
+                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "break requires a local loop");
+                    loopBreaks[^1] = true;
                     Expect(";");
                     Line(indentation, "break;");
                     returns = true;
                 }
                 else if (Take("continue"))
                 {
+                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "continue requires a local loop");
                     Expect(";");
                     Line(indentation, "continue;");
                     returns = true;
@@ -1702,7 +1725,9 @@ public static partial class OresStructuredParser
             }
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            loopBreaks.Add(false);
             Statements(indentation + 1, "}");
+            loopBreaks.RemoveAt(loopBreaks.Count - 1);
             Expect("}");
             LeaveScope();
             Line(indentation, "}");
@@ -1731,6 +1756,8 @@ public static partial class OresStructuredParser
                     if (before is not null) Join(before, LiveBindings());
                     left = Binary(op, left, right);
                 }
+                if (precedence == 0)
+                    while (Take("|>")) left = ReadStreamPipe(left);
                 if (precedence == 0 && Take("?"))
                 {
                     RequireType(left, Bool);
@@ -2048,6 +2075,7 @@ public static partial class OresStructuredParser
                 if (inStateGuard) throw Error("EFFECT", "stdio cannot enter a state guard");
                 Expect(".");
                 string operation = Name();
+                if (operation == "in") { Expect("."); Expect("stream"); return StdinStream(); }
                 bool directEndpoint = operation is "out" or "err" or "meta";
                 if (directEndpoint) { Expect("."); Expect("write_line"); }
                 else if (operation is not ("println" or "log"))
@@ -2073,6 +2101,11 @@ public static partial class OresStructuredParser
             }
             if (currentScope.Imports.TryGetValue(identifier, out ResolvedSourceImport? imported))
             {
+                if (IsStreamModule(imported.TargetIdentity))
+                {
+                    Expect(".");
+                    return StreamModuleCall(imported.TargetIdentity, Name());
+                }
                 if (IsProcessModule(imported.TargetIdentity))
                 {
                     Expect(".");
@@ -2194,6 +2227,11 @@ public static partial class OresStructuredParser
                 if (IsLocalActorNativeType(receiver.Type))
                 {
                     receiver = LocalActorMember(receiver, member);
+                    continue;
+                }
+                if (IsStreamType(receiver.Type))
+                {
+                    receiver = StreamMember(receiver, member);
                     continue;
                 }
                 if (IsProcessNativeType(receiver.Type))

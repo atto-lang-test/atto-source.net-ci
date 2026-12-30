@@ -175,6 +175,19 @@ public sealed class SourceHttpEnvironment
         (mail?.Output ?? CurrentEnvironment.Value?._stdout ??
             throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? TaskCancellation.Value);
 
+    public static Task WriteStreamTextAsync(string text) =>
+        (CurrentProcess()._stdout ?? throw new InvalidOperationException("stdout requires process context"))
+            .WriteAsync(text, CurrentSourceCancellation());
+
+    public static Task FlushStdoutAsync() => CurrentProcess()._stdout.FlushAsync(CurrentSourceCancellation());
+
+    public static SourcePullStream<string> StdinStream() => new(async () =>
+    {
+        SourceLineOutcome result = await ReadLineAsync();
+        if (result.Error is { } error) throw GuestResults.Throw(GuestResults.CreateError(error.Message));
+        return result.Line is { } line ? SourcePullItem<string>.Item(line) : SourcePullItem<string>.End;
+    });
+
     public static Task ErrorLineAsync(string text) =>
         (CurrentEnvironment.Value?._stderr ?? throw new InvalidOperationException("stderr requires process I/O authority"))
             .WriteLineAsync(text, default);

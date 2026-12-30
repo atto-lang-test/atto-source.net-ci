@@ -27,6 +27,9 @@
     <EmbeddedResource Include="../../stdlib/alloc/string.atto" LogicalName="Atto.Lib.Alloc.String" />
     <EmbeddedResource Include="../../stdlib/core/html_text_width_v1.atto" LogicalName="Atto.Lib.Core.HtmlTextWidthV1" />
     <EmbeddedResource Include="../../stdlib/std/json_text_object.atto" LogicalName="Atto.Lib.Std.JsonTextObject" />
+    <EmbeddedResource Include="../../library/std/stream.atto" LogicalName="Atto.Lib.Std.NativeStream" />
+    <EmbeddedResource Include="../../library/std/rx.atto" LogicalName="Atto.Lib.Std.NativeRx" />
+    <EmbeddedResource Include="../../library/std/flow.atto" LogicalName="Atto.Lib.Std.NativeFlow" />
     <EmbeddedResource Include="../../library/std/fs.atto" LogicalName="Atto.Lib.Std.NativeFs" />
     <EmbeddedResource Include="../../library/std/db/sqlite.atto" LogicalName="Atto.Lib.Std.NativeSqlite" />
   </ItemGroup>
