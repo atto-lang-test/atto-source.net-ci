@@ -97,6 +97,7 @@ public sealed class SourceHttpListener : IAsyncDisposable
     }
 
     public long Port => _server!.Address.Port;
+    public long Active => Volatile.Read(ref _closed) == 0 ? _server!.ActiveRequests : 0;
     public async Task<SourceHttpExchange> AcceptAsync()
     {
         while (true)
@@ -251,6 +252,35 @@ public sealed class SourceHttpExchange
     public string PathAt(long index) => Read(() => _metadata.Segments[checked((int)index)]);
     public string Header(string name) => Read(() => _metadata.RequestHeader(name));
     public string Query(string name) => Read(() => _metadata.Query(name));
+    public string Cookie(string name) => Read(() =>
+    {
+        foreach (string pair in _metadata.RequestHeader("Cookie").Split(';'))
+        {
+            int separator = pair.IndexOf('=');
+            if (separator >= 0 && pair[..separator].Trim() == name)
+                return pair[(separator + 1)..].Trim();
+        }
+        return "";
+    });
+    public string ParamAt(string name, long index) => Read(() =>
+        _metadata.Parameters.TryGetValue(name, out var values) && index >= 0 && index < values.Count
+            ? values[checked((int)index)] : "");
+    public string RequestId
+    {
+        get
+        {
+            RequireLive();
+            return _actorExchange?.RequestId(Actor) ?? "";
+        }
+    }
+    public string ServerTiming
+    {
+        get
+        {
+            RequireLive();
+            return _actorExchange?.SourceTiming(Actor) ?? "";
+        }
+    }
     public long ParamSize(string name) => Read(() => _metadata.Parameters.TryGetValue(name, out var values) ? values.Count : 0);
     public string Param(string name) => Read(() => _metadata.Parameters.TryGetValue(name, out var values) && values.Count != 0 ? values[0] : "");
 
@@ -280,6 +310,55 @@ public sealed class SourceHttpExchange
         RequireLive();
         if (_actorExchange is null) throw new InvalidOperationException("Body text requires the receiving actor");
         return _actorExchange.ReadBodyText(Actor);
+    }
+
+    public long[] ReadChunk(long maximum)
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Chunk read requires receiving actor");
+        return _actorExchange.ReadChunk(Actor, checked((int)maximum));
+    }
+
+    public Task Start(long status, string contentType)
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Stream requires receiving actor");
+        return _actorExchange.StartStream(Actor, checked((int)status), contentType);
+    }
+
+    public Task Write(string text)
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Stream requires receiving actor");
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        try { return _actorExchange.WriteChunk(Actor, bytes); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    public Task WriteBytes(IEnumerable<long> values)
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Stream requires receiving actor");
+        byte[] bytes = values.Select(value => checked((byte)value)).ToArray();
+        try { return _actorExchange.WriteChunk(Actor, bytes); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    public Task Finish()
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Stream requires receiving actor");
+        Task finished = _actorExchange.FinishStream(Actor);
+        Interlocked.Exchange(ref _consumed, 1);
+        return finished;
+    }
+
+    public void Abort()
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Abort requires receiving actor");
+        _actorExchange.Abort(Actor);
+        Interlocked.Exchange(ref _consumed, 1);
     }
 
     public Task Respond(long status, string contentType, string body)
@@ -372,14 +451,14 @@ public sealed class SourceHttpHandler
 
     public void Dispatch(SourceHttpExchange exchange) => exchange.Dispatch(this);
 
-    internal SourceHttpActorPool GetPool(ActorRuntime runtime, ActorHttpServer owner)
+    internal SourceHttpActorPool GetPool(ActorRuntime runtime, HostContinuationScheduler scheduler, ActorHttpServer owner)
     {
         lock (_poolGate)
         {
             if (_poolOwner is not null && !ReferenceEquals(owner, _poolOwner))
                 throw new InvalidOperationException("HTTP handler pool cannot be assigned to two listeners");
             _poolOwner = owner;
-            return _pool ??= new SourceHttpActorPool(runtime, this, PoolSize);
+            return _pool ??= new SourceHttpActorPool(runtime, scheduler, this, PoolSize);
         }
     }
 
@@ -405,6 +484,7 @@ public sealed class SourceHttpMail
     private bool _awaited;
     private bool _stateGuard;
     private bool _paused;
+    internal bool EndRequested { get; private set; }
     internal ActorContext CurrentContext => _actor;
 
 
@@ -424,6 +504,39 @@ public sealed class SourceHttpMail
         _claimed = exchange;
         return new SourceHttpExchange(this, exchange);
     }
+    public void BeginLogicalReceive(Func<Task> receive)
+    {
+        _actor.ValidateActiveTurn();
+        ActorHttpExchange exchange = _exchange ?? _claimed ??
+            throw new InvalidOperationException("HTTP logical receive has no exchange");
+        Task task = receive();
+        exchange.BindSourceTask(_actor, task, this);
+    }
+
+    public SourceActorAwait Await(Task task) => new(this, task);
+    public SourceActorAwait<T> Await<T>(Task<T> task) => new(this, task);
+
+    internal void ScheduleAwait(Task task, Action resume)
+    {
+        _actor.ValidateActiveTurn();
+        if (_stateGuard) throw new InvalidOperationException("Actor state guard cannot suspend");
+        ActorHttpExchange exchange = _claimed ?? _exchange ??
+            throw new InvalidOperationException("HTTP await has no exchange");
+        exchange.ScheduleSourceAwait(_actor, task, next =>
+        {
+            if (next.Self != _actor.Self)
+                throw new InvalidOperationException("Await resumed a foreign actor");
+            _actor = next;
+            resume();
+        });
+    }
+
+    public void End()
+    {
+        _actor.ValidateActiveTurn();
+        EndRequested = true;
+    }
+
     public void Pause(long milliseconds, Action continuation)
     {
         _actor.ValidateActiveTurn();

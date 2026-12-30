@@ -1,0 +1,37 @@
+using System.Runtime.CompilerServices;
+
+namespace Ores.Net.Runtime.Http;
+
+/// <summary>Compiler-only source actor await. A completed result is
+/// observed in the current physical turn. Incomplete completion registers
+/// an invocation-bound continuation with the owning actor scheduler.</summary>
+public readonly struct SourceActorAwait(SourceHttpMail mail, Task task)
+{
+    public Awaiter GetAwaiter() => new(mail, task);
+
+    public readonly struct Awaiter(SourceHttpMail mail, Task task) : ICriticalNotifyCompletion
+    {
+        public bool IsCompleted => task.IsCompleted;
+        public void GetResult() => GuestAwaitResults.ObserveCompleted(task);
+        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+    }
+}
+
+public readonly struct SourceActorAwait<T>(SourceHttpMail mail, Task<T> task)
+{
+    public Awaiter GetAwaiter() => new(mail, task);
+
+    public readonly struct Awaiter(SourceHttpMail mail, Task<T> task) : ICriticalNotifyCompletion
+    {
+        public bool IsCompleted => task.IsCompleted;
+        public T GetResult()
+        {
+            // The reviewed completed-task helper establishes monotonic terminal
+            // success before accessing the typed CLR awaiter. It cannot park.
+            return GuestAwaitResults.ReadCompleted(task);
+        }
+        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+    }
+}

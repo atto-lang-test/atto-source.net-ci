@@ -78,7 +78,7 @@ internal static class AsyncIoBoundarySelfTest
         // Completed Task state is monotonic. Admit only the exact reviewed
         // helper bodies, not arbitrary waits in the file or a missing guard.
         const string completed = "internal static void ObserveCompleted(Task pending) { ArgumentNullException.ThrowIfNull(pending); if (!pending.IsCompleted) throw new InvalidOperationException(); pending.GetAwaiter().GetResult(); }";
-        const string scalar = "internal static long ReadCompletedI64(Task<long> pending) { ArgumentNullException.ThrowIfNull(pending); if (!pending.IsCompleted) throw new InvalidOperationException(); return pending.GetAwaiter().GetResult(); }";
+        const string scalar = "internal static T ReadCompleted<T>(Task<T> pending) { ArgumentNullException.ThrowIfNull(pending); if (!pending.IsCompleted) throw new InvalidOperationException(); return pending.GetAwaiter().GetResult(); }";
         bool ForbiddenWait(string value, string file) =>
             Forbidden.Any(r => r.Pattern.IsMatch(ReviewedCompletedTaskCode(value, file)));
         if (ForbiddenWait(completed + "\n" + scalar, "GuestAwaitResults.cs"))
@@ -266,7 +266,7 @@ internal static class AsyncIoBoundarySelfTest
         const string observe = @"pending\s*\.\s*GetAwaiter\s*\(\s*\)\s*\.\s*GetResult\s*\(\s*\)\s*;\s*\}";
         var patterns = new[] {
             @"\binternal\s+static\s+void\s+ObserveCompleted\s*\(\s*Task\s+pending\s*\)\s*\{\s*" + guard + observe,
-            @"\binternal\s+static\s+long\s+ReadCompletedI64\s*\(\s*Task\s*<\s*long\s*>\s+pending\s*\)\s*\{\s*" + guard + @"return\s+" + observe
+            @"\binternal\s+static\s+T\s+ReadCompleted\s*<\s*T\s*>\s*\(\s*Task\s*<\s*T\s*>\s+pending\s*\)\s*\{\s*" + guard + @"return\s+" + observe
         };
         // A duplicate reviewed method is itself invalid; never exempt it.
         foreach (var pattern in patterns)

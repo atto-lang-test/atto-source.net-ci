@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 
 namespace Ores.Net.Runtime.Http;
@@ -75,6 +77,16 @@ public sealed class ActorHttpExchange
     public void Respond(ActorContext actor, int status, string contentType, string body) =>
         _lease.Respond(actor, _generation, status, contentType, body);
 
+    internal string SourceTiming(ActorContext actor) => _lease.ServerTiming(actor, _generation);
+    internal Task StartStream(ActorContext actor, int status, string contentType) =>
+        _lease.StartStream(actor, _generation, status, contentType);
+    internal Task WriteChunk(ActorContext actor, byte[] body) =>
+        _lease.WriteChunk(actor, _generation, body);
+    internal Task FinishStream(ActorContext actor) => _lease.FinishStream(actor, _generation);
+    internal long[] ReadChunk(ActorContext actor, int maximum) =>
+        _lease.ReadChunk(actor, _generation, maximum);
+    internal void Abort(ActorContext actor) => _lease.Abort(actor, _generation);
+
     internal void StageUnaryResponse(ActorContext actor, ActorHttpResponse response) =>
         _lease.StageUnaryResponse(actor, _generation, response);
 
@@ -84,6 +96,10 @@ public sealed class ActorHttpExchange
     internal void RetireSourceBody(ActorContext actor) => _lease.RetireSourceBody(actor, _generation);
     internal void ScheduleSourceTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation) =>
         _lease.ScheduleSourceTimer(actor, _generation, milliseconds, continuation);
+    internal void BindSourceTask(ActorContext actor, Task task, SourceHttpMail mail) =>
+        _lease.BindSourceTask(actor, _generation, task, mail);
+    internal void ScheduleSourceAwait(ActorContext actor, Task task, Action<ActorContext> continuation) =>
+        _lease.ScheduleSourceAwait(actor, _generation, task, continuation);
     internal void ValidateSourceOwner(ActorContext actor) =>
         _lease.Read(actor, _generation, _ => true);
 }
@@ -113,6 +129,10 @@ internal sealed class HttpExchangeLease
     private ulong _generation = 1;
     private bool _claimed;
     private bool _pending;
+    private bool _streaming, _streamBusy, _streamFinished;
+    private int _streamStatus, _streamBytes, _bodyOffset;
+    private readonly long _acceptedAt = Stopwatch.GetTimestamp();
+    private long _admittedAt, _claimedAt;
     private bool _closed;
     private Task? _physicalOperation;
     private byte[] _transitBody;
@@ -156,6 +176,7 @@ internal sealed class HttpExchangeLease
             if (_owner.Id != 0 || destination.Id == 0) throw new InvalidOperationException("Exchange already admitted or invalid actor");
             OwnerTermination = _runtime.ObserveTermination(destination);
             _owner = destination;
+            _admittedAt = Stopwatch.GetTimestamp();
             return new HttpExchangeTicket(this, _generation, destination);
         }
     }
@@ -178,6 +199,7 @@ internal sealed class HttpExchangeLease
             }
             ticket.Consumed = true;
             _claimed = true;
+            _claimedAt = Stopwatch.GetTimestamp();
             return new ActorHttpExchange(this, _generation);
         }
     }
@@ -220,6 +242,31 @@ internal sealed class HttpExchangeLease
         catch (ObjectDisposedException) { }
     }
 
+    internal void BindSourceTask(ActorContext actor, ulong generation, Task task, SourceHttpMail mail)
+    {
+        ISourceReceiveControl control;
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            control = _sourceReceive ?? throw new InvalidOperationException("Source logical receive is unbound");
+        }
+        control.BindTask(task, mail);
+    }
+
+    internal void ScheduleSourceAwait(ActorContext actor, ulong generation, Task task,
+        Action<ActorContext> continuation)
+    {
+        ISourceReceiveControl control;
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            control = _sourceReceive ?? throw new InvalidOperationException("Source logical receive is unbound");
+        }
+        control.ScheduleAwait(actor, task, continuation);
+    }
+
+    internal CancellationToken SourceCancellation => _cancellation;
+
     internal void ScheduleSourceTimer(ActorContext actor, ulong generation, long milliseconds,
         Action<ActorContext> continuation)
     {
@@ -248,7 +295,7 @@ internal sealed class HttpExchangeLease
         lock (_gate)
         {
             RequireOwner(actor, generation);
-            if (!_pending) throw new InvalidOperationException("Cannot release HTTP body before response admission");
+
             if (_body is not null)
             {
                 actor.ReleasePersistent(_body);
@@ -373,6 +420,135 @@ internal sealed class HttpExchangeLease
         }
     }
 
+    internal string ServerTiming(ActorContext actor, ulong generation)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            string startup = Stopwatch.GetElapsedTime(_acceptedAt, _claimedAt).TotalMilliseconds
+                .ToString("F4", CultureInfo.InvariantCulture);
+            string transfer = Stopwatch.GetElapsedTime(_admittedAt, _claimedAt).TotalMilliseconds
+                .ToString("F4", CultureInfo.InvariantCulture);
+            return $"actor-startup;dur={startup}, move-to-claim;dur={transfer}";
+        }
+    }
+
+    internal long[] ReadChunk(ActorContext actor, ulong generation, int maximum)
+    {
+        if (maximum is < 1 or > 65_536) throw new ArgumentOutOfRangeException(nameof(maximum));
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            int count = Math.Min(maximum, (_body?.Length ?? 0) - _bodyOffset);
+            if (count == 0) return [];
+            byte[] bytes = new byte[count];
+            try
+            {
+                actor.Read(_body!, _bodyOffset, bytes);
+                _bodyOffset += count;
+                return Array.ConvertAll(bytes, value => (long)value);
+            }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }
+    }
+
+    internal Task StartStream(ActorContext actor, ulong generation, int status, string contentType)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            if (_pending) throw new InvalidOperationException("HTTP response already started");
+            ValidateResponse(status, contentType, "");
+            _streamStatus = status;
+            Task operation = ScheduleStreamOperation(actor,
+                () => _http!.StartChunkedAsync(status, contentType, _responseHeaders, _cancellation));
+            _streaming = true;
+            _pending = true;
+            return operation;
+        }
+    }
+
+    internal Task WriteChunk(ActorContext actor, ulong generation, byte[] body)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            if (!_streaming || _streamBusy || _streamFinished)
+                throw new InvalidOperationException("Streaming response is not writable");
+            if (body.Length > _maxResponseBytes - _streamBytes)
+                throw new ArgumentOutOfRangeException(nameof(body), "HTTP stream response byte limit exceeded");
+            byte[] owned = body.ToArray();
+            try
+            {
+                Task operation = ScheduleStreamOperation(actor, async () =>
+                {
+                    try { await _http!.WriteChunkAsync(owned, _streamStatus, _cancellation); }
+                    finally { CryptographicOperations.ZeroMemory(owned); }
+                });
+                _streamBytes += owned.Length;
+                return operation;
+            }
+            catch { CryptographicOperations.ZeroMemory(owned); throw; }
+        }
+    }
+
+    internal Task FinishStream(ActorContext actor, ulong generation)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            if (!_streaming || _streamBusy || _streamFinished)
+                throw new InvalidOperationException("Streaming response cannot finish");
+            Task operation = ScheduleStreamOperation(actor,
+                () => _http!.FinishChunkedAsync(_streamStatus, _cancellation), terminal: true);
+            _streamFinished = true;
+            return operation;
+        }
+    }
+
+    private Task ScheduleStreamOperation(ActorContext actor, Func<Task> operation, bool terminal = false)
+    {
+        var pin = actor.PinLifetime();
+        try
+        {
+            _streamBusy = true;
+            Task physical = _scheduler.Run(async () =>
+            {
+                Exception? failure = null;
+                try { await operation(); }
+                catch (Exception error) { failure = error; }
+                finally
+                {
+                    pin.Dispose();
+                    lock (_gate) _streamBusy = false;
+                }
+                if (failure is not null)
+                {
+                    _completion.TrySetException(failure);
+                    throw failure;
+                }
+                if (terminal) _completion.TrySetResult();
+            });
+            _physicalOperation = physical;
+            return physical;
+        }
+        catch
+        {
+            _streamBusy = false;
+            pin.Dispose();
+            throw;
+        }
+    }
+
+    internal void Abort(ActorContext actor, ulong generation)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            _completion.TrySetException(new IOException("HTTP exchange aborted by source actor"));
+        }
+    }
+
     internal void SetResponseHeader(ActorContext actor, ulong generation, string name, string value)
     {
         lock (_gate)
@@ -439,7 +615,8 @@ internal sealed class HttpExchangeLease
             _transitBody = [];
             physical = _physicalOperation ?? Task.CompletedTask;
         }
-        await physical;
+        try { await physical; }
+        catch (Exception) when (_completion.Task.IsFaulted) { }
         CancellationTokenSource? source;
         lock (_gate)
         {

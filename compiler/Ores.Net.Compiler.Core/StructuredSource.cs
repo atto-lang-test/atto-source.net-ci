@@ -1507,7 +1507,7 @@ public static partial class OresStructuredParser
                 throw new FormatException($"E_CORE_TYPE_LOWERING_UNSUPPORTED: linked Result ABI is not verified at offset {offset}");
             if (moduleMode && previousWasSync && tokenText == "task")
                 throw new FormatException($"E_LINKED_SYNC_TASK_UNSUPPORTED: linked inline task ABI is not verified at offset {offset}");
-            if (moduleMode && tokenText is ("trap" or "trap!" or "throw" or "throw!" or
+            if (moduleMode && !ownedNominal && tokenText is ("trap" or "trap!" or "throw" or "throw!" or
                 "raise" or "raise!" or "panic" or "panic!"))
                 throw new FormatException($"E_LINKED_GUEST_EFFECT_UNSUPPORTED: linked guest effect ABI is not verified at offset {offset}");
             previousWasString = tokenText is "String" or "string";

@@ -15,6 +15,7 @@ public sealed record ActorHttpEndpoint(ActorKind Kind, Action<ActorContext, Acto
     /// the owning actor's first physical turn and binds private state.</summary>
     public Func<ActorHttpEndpoint>? CreateSourceIncarnation { get; init; }
     public bool SourceSerial { get; init; }
+    public bool SourceGeneralAsync { get; init; }
 
     /// <summary>A typed unary receive exposes request reads but no explicit
     /// reply or claim operation. The return is staged for successful turn exit.</summary>
@@ -265,7 +266,13 @@ public sealed class ActorHttpServer : IAsyncDisposable
             body = null;
             if (sourceHandler?.PoolSize > 0)
             {
-                await sourceHandler.GetPool(_actors, this).DispatchAsync(lease, timeout.Token);
+                await sourceHandler.GetPool(_actors, _scheduler, this).DispatchAsync(lease, timeout.Token);
+                return;
+            }
+            if (sourceHandler is not null && endpoint.SourceGeneralAsync)
+            {
+                await using var fresh = new SourceHttpActorPool(_actors, _scheduler, sourceHandler, 1, ephemeral: true);
+                await fresh.DispatchAsync(lease, timeout.Token);
                 return;
             }
             HttpExchangeTicket? ticket = null;
@@ -335,7 +342,8 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 // accesses before closing the socket. Keep the request permit
                 // until both initial and transferred actor generations retire.
                 http.Dispose();
-                await RetireAsync(sourceHandler?.PoolSize > 0 ? null : lease, actor,
+                await RetireAsync(sourceHandler is not null && (sourceHandler.PoolSize > 0 ||
+                    sourceHandler.Endpoint.SourceGeneralAsync) ? null : lease, actor,
                     rootTermination, responseContinuation, timeout);
             }
         }

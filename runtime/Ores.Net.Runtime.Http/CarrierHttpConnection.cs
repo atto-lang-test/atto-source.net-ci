@@ -222,6 +222,36 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
             await WriteAllAsync(body, cancellation);
     }
 
+    internal async Task StartChunkedAsync(int status, string contentType,
+        IReadOnlyDictionary<string, string> headers, CancellationToken cancellation)
+    {
+        if (Interlocked.Exchange(ref _started, 1) != 0)
+            throw new InvalidOperationException("HTTP response already started");
+        var head = new StringBuilder();
+        head.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(' ')
+            .Append(Reason(status)).Append("\r\nConnection: close\r\n")
+            .Append("Content-Type: ").Append(contentType).Append("\r\n");
+        if (Method != "HEAD" && status is not (204 or 205 or 304))
+            head.Append("Transfer-Encoding: chunked\r\n");
+        foreach (var (name, value) in headers)
+            head.Append(name).Append(": ").Append(value).Append("\r\n");
+        head.Append("\r\n");
+        await WriteAllAsync(Encoding.ASCII.GetBytes(head.ToString()), cancellation);
+    }
+
+    internal async Task WriteChunkAsync(ReadOnlyMemory<byte> body, int status, CancellationToken cancellation)
+    {
+        if (body.IsEmpty || Method == "HEAD" || status is 204 or 205 or 304) return;
+        byte[] framing = Encoding.ASCII.GetBytes(body.Length.ToString("X", CultureInfo.InvariantCulture) + "\r\n");
+        await WriteAllAsync(framing, cancellation);
+        await WriteAllAsync(body, cancellation);
+        await WriteAllAsync("\r\n"u8.ToArray(), cancellation);
+    }
+
+    internal Task FinishChunkedAsync(int status, CancellationToken cancellation) =>
+        Method == "HEAD" || status is 204 or 205 or 304
+            ? Task.CompletedTask : WriteAllAsync("0\r\n\r\n"u8.ToArray(), cancellation);
+
     private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
     {
         while (!bytes.IsEmpty)

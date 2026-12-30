@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish actual Spin actor examples and run its unchanged socket suites."""
+"""Publish actual Spin actor examples and server, then run unchanged socket suites."""
 
 import argparse
 import os
@@ -21,14 +21,16 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     builder = Path(__file__).resolve().parent / "build-native-source.py"
     binaries = {}
-    for name in ("mixed", "unary_http", "serial_concurrent", "pooled_http"):
-        source = spin / "examples" / (name + ".atto")
-        target = out / name
+    sources = [f"examples/{name}.atto" for name in ("mixed", "unary_http", "serial_concurrent", "pooled_http")]
+    sources.append("tests/server.atto")
+    for name in sources:
+        source = spin / name
+        target = out / source.stem
         subprocess.run([
             sys.executable, str(builder), args.rid, str(source),
             "--root", str(spin), "--out", str(target), "--dotnet", args.dotnet
         ], check=True)
-        binaries[f"examples/{name}.atto"] = target / (
+        binaries[name] = target / (
             "AttoGuest.exe" if args.rid.startswith("win-") else "AttoGuest")
     # The published executable comes from the actual requested source graph.
     # Existing Spin tests select it through their server-adapter interface.
@@ -37,13 +39,24 @@ def main():
         f"  {shlex.quote(source)}|{shlex.quote(str(spin / source))}) exec {shlex.quote(str(binary))} ;;"
         for source, binary in binaries.items()
     )
+    compiler = Path(__file__).resolve().parents[1] / "compiler/Ores.Net.Compiler"
+    check_output = out / "check.g.cs"
+    check = " ".join(shlex.quote(str(arg)) for arg in (
+        args.dotnet, "run", "--project", compiler, "-c", "Release", "--no-build", "--",
+        "emit-owned-nominal-modules-csharp"
+    ))
     adapter.write_text(
-        '#!/usr/bin/env bash\nset -euo pipefail\ncase "${@: -1}" in\n' + cases +
+        '#!/usr/bin/env bash\nset -euo pipefail\n'
+        + 'if [[ "$1" == "--check" ]]; then exec ' + check
+        + ' "${@: -1}" --root ' + shlex.quote(str(spin))
+        + ' --out ' + shlex.quote(str(check_output)) + '; fi\n'
+        + 'case "${@: -1}" in\n' + cases +
         '\n  *) echo "Unpublished Spin source request" >&2; exit 2 ;;\nesac\n')
     adapter.chmod(0o755)
     env = dict(os.environ, ORESLANG_COMPILER=str(adapter))
-    for script in ("mixed-http.sh", "actor-profiles-http.sh"):
-        result = subprocess.run(["bash", str(spin / "tests" / script)], cwd=spin,
+    for script in ("mixed-http.sh", "actor-profiles-http.sh", "integration.py"):
+        runner = sys.executable if script.endswith(".py") else "bash"
+        result = subprocess.run([runner, str(spin / "tests" / script)], cwd=spin,
                                 env=env, capture_output=True, text=True)
         (out / (script + ".log")).write_text(result.stdout + result.stderr)
         print(result.stdout, end="")

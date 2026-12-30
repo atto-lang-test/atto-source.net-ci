@@ -124,6 +124,7 @@ public static partial class OresStructuredParser
             internal bool ActorState { get; } = actorState;
             internal List<Field> Fields { get; } = [];
             internal List<Method> Constructors { get; } = [];
+            internal List<NominalType> Interfaces { get; } = [];
             internal Dictionary<string, List<Method>> Methods { get; } = new(StringComparer.Ordinal);
         }
 
@@ -366,6 +367,10 @@ public static partial class OresStructuredParser
             string name = currentScope.Canonical(Name());
             var owner = new Class(name, currentScope.Unit.Identity, isPublic);
             if (!classes.TryAdd(name, owner)) throw Error("DUPLICATE", "class " + name);
+            if (Take("implements"))
+            {
+                do { owner.Interfaces.Add(ReadType()); } while (Take(","));
+            }
             Expect("as");
             while (!Take("end"))
             {
@@ -596,6 +601,21 @@ public static partial class OresStructuredParser
                     ValidateSignature(member);
                 foreach (Method constructor in owner.Constructors)
                     ValidateSignature(constructor);
+                foreach (NominalType implemented in owner.Interfaces)
+                {
+                    ValidateType(implemented);
+                    if (!classes.TryGetValue(implemented.Name, out Class? contract) || !contract.Interface)
+                        throw Error("TYPE", "implements requires nominal interface");
+                    foreach (Method required in contract.Methods.Values.SelectMany(overloads => overloads))
+                    {
+                        if (!owner.Methods.TryGetValue(required.Name, out List<Method>? candidates) ||
+                            !candidates.Any(candidate => candidate.Public && !candidate.Static &&
+                                candidate.Result == required.Result && candidate.MutableReceiver == required.MutableReceiver &&
+                                candidate.Parameters.Select(parameter => (parameter.Type, parameter.Mode))
+                                    .SequenceEqual(required.Parameters.Select(parameter => (parameter.Type, parameter.Mode)))))
+                            throw Error("TYPE", "missing conforming interface method " + required.Name);
+                    }
+                }
             }
             foreach (Method function in functions.Values)
             {
@@ -801,7 +821,9 @@ public static partial class OresStructuredParser
                 Line(0, "}");
                 return;
             }
-            Line(0, $"internal sealed class {TypeIdentifier(owner.Name)}");
+            string implements = owner.Interfaces.Count == 0 ? "" :
+                " : " + string.Join(", ", owner.Interfaces.Select(TypeCode));
+            Line(0, $"internal sealed class {TypeIdentifier(owner.Name)}{implements}");
             Line(0, "{");
             foreach (Field field in owner.Fields)
             {
@@ -855,11 +877,15 @@ public static partial class OresStructuredParser
                     parameter.Mode is ParameterMode.Take or ParameterMode.MutBorrow && !parameter.Type.Shared);
             Binding? hookMail = declaration.ActorHook ? Bind("_actor_mail", HttpMail, false, false) : null;
             string staticPart = declaration.Owner is null || declaration.Static ? "static " : "";
-            bool asyncMethod = declaration.Suspend && declaration.ActorKey is null;
+            bool asyncMethod = declaration.Suspend && declaration.ActorKey is null ||
+                declaration.ActorKey is not null && !declaration.ActorHook && httpActors[declaration.ActorKey].GeneralAsync;
             string resultCode = asyncMethod
                 ? declaration.Result.Void ? "Task" : $"Task<{TypeCode(declaration.Result)}>"
                 : TypeCode(declaration.Result);
             string visibility = declaration.Owner is null || declaration.Public ? "internal" : "private";
+            if (declaration.Owner is { } ownerName && !declaration.Static &&
+                classes[ownerName].Interfaces.Any(contract => classes[contract.Name].Methods.ContainsKey(declaration.Name)))
+                visibility = "public";
             string arguments = string.Join(", ", declaration.Parameters.Select(parameter =>
                 $"{TypeCode(parameter.Type)} {Lookup(parameter.Name).Code}"));
             if (declaration.ActorKey is { } actorKey && httpActors[actorKey].State is { } state)
@@ -884,7 +910,8 @@ public static partial class OresStructuredParser
             else returns = Statements(2, "}");
             if (declaration.Constructor) RequireCompleteConstructor();
             if (declaration.ActorKey is not null && !declaration.ActorHook &&
-                !httpActors[declaration.ActorKey].Unary && !actorTerminalAwait)
+                !httpActors[declaration.ActorKey].Unary && !httpActors[declaration.ActorKey].GeneralAsync &&
+                !actorTerminalAwait)
                 throw Error("ACTOR", "HTTP actor source receive must await its response");
             if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
                 throw Error("RETURN", "callable requires its declared terminal return");
@@ -987,8 +1014,13 @@ public static partial class OresStructuredParser
                     index + 2 < tokens.Count && tokens[index + 1].Text == "." && tokens[index + 2].Text == "end")
                 {
                     Expect("self"); Expect("."); Expect("end"); Expect("("); Expect(")"); Expect(";");
-                    if (!actorTerminalAwait) throw Error("ACTOR", "HTTP end requires completed response continuation");
-                    httpActors[method.ActorKey].EndAfterResponse = true;
+                    if (httpActors[method.ActorKey].GeneralAsync)
+                        Line(indentation, CurrentActorMail().Code + ".End();");
+                    else
+                    {
+                        if (!actorTerminalAwait) throw Error("ACTOR", "HTTP end requires completed response continuation");
+                        httpActors[method.ActorKey].EndAfterResponse = true;
+                    }
                 }
                 else if (Take("return"))
                 {
@@ -1045,8 +1077,8 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("loop"))
                 {
-                    if (!method!.Suspend || method.ActorKey is not null)
-                        throw Error("EFFECT", "nominal loop requires a suspended root");
+                    if (!method!.Suspend || method.ActorKey is not null && !httpActors[method.ActorKey].GeneralAsync)
+                        throw Error("EFFECT", "nominal loop requires a suspended root or general actor receive");
                     Expect("{");
                     Line(indentation, "while (true)");
                     Line(indentation, "{");
@@ -1064,6 +1096,16 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("try"))
                     returns = TryStatement(indentation);
+                else if (Take("panic") || Take("panic!"))
+                {
+                    Expect("new"); Expect("Error"); Expect("(");
+                    Value message = Expression(expected: Text);
+                    RequireType(message, Text);
+                    Expect(")"); Expect(";");
+                    Line(indentation, $"throw new InvalidOperationException({message.Code});");
+                    returns = true;
+                }
+
                 else if (method.ActorKey is not null && Current.Text == "await" &&
                     index + 1 < tokens.Count && tokens[index + 1].Text == "sleep")
                 {
@@ -1795,8 +1837,10 @@ public static partial class OresStructuredParser
 
         private void RequireType(Value value, NominalType expected)
         {
-            if (value.Type != expected)
-                throw Error("TYPE", $"expected {expected.Name}, found {value.Type.Name}");
+            if (value.Type == expected) return;
+            if (classes.TryGetValue(value.Type.Name, out Class? concrete) &&
+                concrete.Interfaces.Contains(expected)) return;
+            throw Error("TYPE", $"expected {expected.Name}, found {value.Type.Name}");
         }
 
         private Value Binary(string op, Value left, Value right)

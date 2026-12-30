@@ -19,7 +19,7 @@ public static partial class OresStructuredParser
         private static readonly NominalType ResponseFuture = new("Future", new NominalType("void"));
 
         private sealed class HttpActor(string key, Method receive, bool isolated, bool unary, bool serial,
-            Class? state, Method? onStart)
+            Class? state, Method? onStart, bool generalAsync)
         {
             internal string Key { get; } = key;
             internal Method Receive { get; } = receive;
@@ -28,6 +28,7 @@ public static partial class OresStructuredParser
             internal bool Serial { get; } = serial;
             internal Class? State { get; } = state;
             internal Method? OnStart { get; } = onStart;
+            internal bool GeneralAsync { get; } = generalAsync;
             internal bool EndAfterResponse { get; set; }
         }
 
@@ -85,21 +86,28 @@ public static partial class OresStructuredParser
             }
             if (Current.Text == "on_start")
             {
-                if (state is null) throw Error("STATE", "on_start requires sealed actor state in this profile");
                 onStart = ReadMethod(null, isPublic: false, actorKey: key, actorHook: true);
                 if (!onStart.Result.Void || onStart.Parameters.Count != 0)
                     throw Error("ACTOR", "on_start must return void and accept no parameters");
                 onStart = onStart with { Name = "actor_" + name + "_on_start" };
             }
-            if (!Take("susp") && !Take("suspends")) Expect("async");
-            Method receive = ReadMethod(null, isPublic: false, suspend: true, actorKey: key);
+            bool suspend = Take("susp") || Take("suspends") || Take("async");
+            if (unary && !suspend) throw Error("ACTOR", "unary HTTP receive requires suspension typing");
+            Method receive = ReadMethod(null, isPublic: false, suspend: suspend, actorKey: key);
             if (receive.Name != "receive" || receive.Parameters.Count != 1 ||
                 receive.Parameters[0].Type != (unary ? UnaryHttpMail : HttpMail) ||
                 receive.Result != (unary ? HttpResponse : Void))
                 throw Error("ACTOR", "HTTP actor receive does not match its nominal request/response contract");
             Expect("end");
             receive = receive with { Name = "actor_" + name + "_receive" };
-            if (!httpActors.TryAdd(key, new HttpActor(key, receive, isolated, unary, serial, state, onStart)))
+            // Multi-operation streaming and explicit abort are lowered to
+            // the general compiled async frame. The smaller terminal-response
+            // receive remains a separately verified simple continuation.
+            bool generalAsync = !unary && (!suspend ||
+                Enumerable.Range(receive.BodyStart + 1, receive.BodyEnd - receive.BodyStart - 2)
+                    .Any(at => tokens[at - 1].Text == "." && tokens[at + 1].Text == "(" &&
+                        tokens[at].Text is "start" or "write" or "write_bytes" or "finish" or "read_chunk" or "abort"));
+            if (!httpActors.TryAdd(key, new HttpActor(key, receive, isolated, unary, serial, state, onStart, generalAsync)))
                 throw Error("DUPLICATE", "HTTP actor " + key);
             usesHttp = true;
         }
@@ -143,8 +151,14 @@ public static partial class OresStructuredParser
                     continue;
                 }
                 string settings = $"SourceEndsAfterResponse = {actor.EndAfterResponse.ToString().ToLowerInvariant()}, " +
-                    $"SourceSerial = {actor.Serial.ToString().ToLowerInvariant()}";
-                if (actor.State is { } state)
+                    $"SourceSerial = {actor.Serial.ToString().ToLowerInvariant()}, " +
+                    $"SourceGeneralAsync = {actor.GeneralAsync.ToString().ToLowerInvariant()}";
+                string stateArgument = actor.State is not null ? "actorState, " : "";
+                string receiveCall = $"{CallableCode(actor.Receive)}({stateArgument}mail)";
+                string receiveCode = actor.GeneralAsync
+                    ? $"mail.BeginLogicalReceive(() => {receiveCall});"
+                    : receiveCall + ";";
+                if (actor.State is not null || actor.OnStart is not null)
                 {
                     Line(2, $"{key} => new ActorHttpEndpoint(ActorKind.{kind}, static (_, _) => throw new InvalidOperationException())");
                     Line(2, "{");
@@ -152,7 +166,8 @@ public static partial class OresStructuredParser
                     Line(3, settings + ",");
                     Line(3, "CreateSourceIncarnation = static () =>");
                     Line(3, "{");
-                    Line(4, $"var actorState = new {TypeIdentifier(state.Name)}();");
+                    if (actor.State is { } state)
+                        Line(4, $"var actorState = new {TypeIdentifier(state.Name)}();");
                     if (actor.OnStart is not null) Line(4, "bool started = false;");
                     Line(4, $"return new ActorHttpEndpoint(ActorKind.{kind}, (context, exchange) =>");
                     Line(4, "{");
@@ -162,11 +177,11 @@ public static partial class OresStructuredParser
                         Line(5, "if (!started)");
                         Line(5, "{");
                         Line(6, "started = true;");
-                        Line(6, $"{CallableCode(hook)}(actorState, mail);");
+                        Line(6, $"{CallableCode(hook)}({stateArgument}mail);");
                         Line(5, "}");
                     }
-                    Line(5, $"{CallableCode(actor.Receive)}(actorState, mail);");
-                    Line(5, "mail.ValidateTerminalAwait();");
+                    Line(5, receiveCode);
+                    if (!actor.GeneralAsync) Line(5, "mail.ValidateTerminalAwait();");
                     Line(4, "}) { AfterResponse = static (context, runtime) => runtime.Stop(context.Self), " + settings + " };");
                     Line(3, "}");
                     Line(2, "},");
@@ -176,8 +191,8 @@ public static partial class OresStructuredParser
                     Line(2, $"{key} => new ActorHttpEndpoint(ActorKind.{kind}, static (context, exchange) =>");
                     Line(2, "{");
                     Line(3, "var mail = new SourceHttpMail(context, exchange);");
-                    Line(3, $"{CallableCode(actor.Receive)}(mail);");
-                    Line(3, "mail.ValidateTerminalAwait();");
+                    Line(3, receiveCode);
+                    if (!actor.GeneralAsync) Line(3, "mail.ValidateTerminalAwait();");
                     Line(2, "}) { AfterResponse = static (context, runtime) => runtime.Stop(context.Self), " + settings + " },");
                 }
             }
@@ -316,6 +331,7 @@ public static partial class OresStructuredParser
             switch (member)
             {
                 case "port": return new Value(Int, Access.Value, receiver.Code + ".Port");
+                case "active": return new Value(Int, Access.Value, receiver.Code + ".Active");
                 case "accept":
                     Expect("("); Expect(")");
                     return new Value(new NominalType("Future", HttpExchange), Access.Owned,
@@ -335,7 +351,7 @@ public static partial class OresStructuredParser
         {
             NominalType? propertyType = member switch
             {
-                "method" or "target" or "operation_id" => Text,
+                "method" or "target" or "operation_id" or "request_id" or "server_timing" => Text,
                 "path_size" or "pipeline_id" or "contract_id" => Int,
                 "can_respond" => Bool,
                 _ => null
@@ -346,7 +362,7 @@ public static partial class OresStructuredParser
                 {
                     "method" => "Method", "target" => "Target", "operation_id" => "OperationId",
                     "path_size" => "PathSize", "pipeline_id" => "PipelineId", "contract_id" => "ContractId",
-                    "can_respond" => "CanRespond",
+                    "can_respond" => "CanRespond", "request_id" => "RequestId", "server_timing" => "ServerTiming",
                     _ => throw Error("HTTP", "unknown exchange property")
                 };
                 return new Value(propertyType, Access.Value, receiver.Code + "." + property);
@@ -366,6 +382,50 @@ public static partial class OresStructuredParser
                     return ExchangeRead(receiver, "Query", Text, Text);
                 case "param":
                     return ExchangeRead(receiver, "Param", Text, Text);
+                case "cookie":
+                    return ExchangeRead(receiver, "Cookie", Text, Text);
+                case "param_at":
+                {
+                    string arguments = Arguments([new Parameter("name", Text, ParameterMode.Value),
+                        new Parameter("index", Int, ParameterMode.Value)], receiver);
+                    return new Value(Text, Access.Value, $"{receiver.Code}.ParamAt({arguments})");
+                }
+                case "read_chunk":
+                {
+                    string arguments = Arguments([new Parameter("maximum", Int, ParameterMode.Value)], receiver);
+                    var array = new NominalType("Array", Int);
+                    return new Value(new NominalType("Future", array), Access.Owned,
+                        $"Task.FromResult({TypeCode(array)}.Of({receiver.Code}.ReadChunk({arguments})))");
+                }
+                case "start":
+                {
+                    EnsureWritable(receiver);
+                    string arguments = Arguments([new Parameter("status", Int, ParameterMode.Value),
+                        new Parameter("content_type", Text, ParameterMode.Value)], receiver, mutableReceiver: true);
+                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.Start({arguments})");
+                }
+                case "write":
+                {
+                    EnsureWritable(receiver);
+                    string arguments = Arguments([new Parameter("text", Text, ParameterMode.Value)], receiver, mutableReceiver: true);
+                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.Write({arguments})");
+                }
+                case "write_bytes":
+                {
+                    EnsureWritable(receiver);
+                    string arguments = Arguments([new Parameter("bytes", new NominalType("Array", Int), ParameterMode.Borrow)],
+                        receiver, mutableReceiver: true);
+                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.WriteBytes({arguments}.Entries)");
+                }
+                case "finish":
+                    EnsureWritable(receiver);
+                    Expect("("); Expect(")");
+                    return new Value(ResponseFuture, Access.Owned, receiver.Code + ".Finish()", ResponseFuture: true);
+                case "abort":
+                    EnsureWritable(receiver);
+                    Expect("("); Expect(")");
+                    return new Value(Void, Access.Value, receiver.Code + ".Abort()");
+
                 case "param_size":
                     return ExchangeRead(receiver, "ParamSize", Text, Int);
                 case "set_header":
@@ -542,6 +602,15 @@ public static partial class OresStructuredParser
             NominalType result = future.Type.Argument!;
             if (method.ActorKey is not null)
             {
+                if (httpActors[method.ActorKey].GeneralAsync)
+                {
+                    if (localLoans.Count != 0 || callLoans.Count != 0)
+                        throw Error("BORROW", "actor await cannot preserve a scoped active loan");
+                    future = ConsumeIntrinsicReceiver(future);
+                    string expression = $"await {CurrentActorMail().Code}.Await({future.Code})";
+                    return new Value(result, result.Owned ? Access.Owned : Access.Value,
+                        result.Void ? expression : $"({expression})", Writable: result.Owned && !result.Shared);
+                }
                 if (future.ImmediateAwait is { } completed && result == Text)
                     return new Value(Text, Access.Value, completed);
                 if (httpActors[method.ActorKey].Unary)

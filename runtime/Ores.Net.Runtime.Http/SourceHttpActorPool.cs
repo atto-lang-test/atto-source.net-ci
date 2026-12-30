@@ -3,6 +3,8 @@ namespace Ores.Net.Runtime.Http;
 internal interface ISourceReceiveControl
 {
     void ScheduleTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation);
+    void BindTask(Task task, SourceHttpMail mail);
+    void ScheduleAwait(ActorContext actor, Task task, Action<ActorContext> continuation);
 }
 
 /// <summary>
@@ -15,8 +17,8 @@ internal interface ISourceReceiveControl
 /// </summary>
 internal sealed class SourceHttpActorPool : IAsyncDisposable
 {
-    private enum Phase { Initial, Timer, Response }
-    private sealed record Delivery(Invocation Invocation, Phase Phase);
+    private enum Phase { Initial, Timer, Response, Await }
+    private sealed record Delivery(Invocation Invocation, Phase Phase, AwaitSuspension? Await = null);
 
     private sealed class Slot
     {
@@ -42,6 +44,21 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         internal bool Delivered, Resumed, Revoked;
         internal TimerSuspension? Timer;
 
+        internal readonly List<AwaitSuspension> Awaits = [];
+        internal Task? SourceTask;
+        internal SourceHttpMail? Mail;
+        internal bool LogicalCompleted;
+
+        public void BindTask(Task task, SourceHttpMail mail)
+        {
+            if (SourceTask is not null) throw new InvalidOperationException("Logical source task already bound");
+            SourceTask = task;
+            Mail = mail;
+        }
+
+        public void ScheduleAwait(ActorContext actor, Task task, Action<ActorContext> continuation) =>
+            pool.ScheduleAwait(this, actor, task, continuation);
+
         public void ScheduleTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation) =>
             pool.ScheduleTimer(this, actor, milliseconds, continuation);
     }
@@ -54,10 +71,20 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         internal TaskCompletionSource Retired { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
+    private sealed class AwaitSuspension(Task task, Action<ActorContext> continuation)
+    {
+        internal Guid Token { get; } = Guid.NewGuid();
+        internal Task Task { get; } = task;
+        internal Action<ActorContext> Continuation { get; } = continuation;
+        internal TaskCompletionSource Retired { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
     private readonly SocketReadinessReactor _reactor;
+    private readonly HostContinuationScheduler _scheduler;
     private readonly SourceHttpHandler _handler;
+    private readonly bool _ephemeral;
     private readonly SemaphoreSlim _permits;
     private readonly int _size, _logicalLimit;
     private int _nextSlot;
@@ -65,14 +92,17 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
     private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _closed;
 
-    internal SourceHttpActorPool(ActorRuntime runtime, SourceHttpHandler handler, int size)
+    internal SourceHttpActorPool(ActorRuntime runtime, HostContinuationScheduler scheduler,
+        SourceHttpHandler handler, int size, bool ephemeral = false)
     {
         _runtime = runtime;
+        _scheduler = scheduler;
+        _ephemeral = ephemeral;
         _reactor = runtime.SharedSocketReactor ??
             throw new InvalidOperationException("Pooled source HTTP requires the shared scheduler reactor");
         _handler = handler;
         _size = size;
-        _logicalLimit = handler.Endpoint.SourceSerial ? 1 : 64;
+        _logicalLimit = ephemeral || handler.Endpoint.SourceSerial ? 1 : 64;
         _permits = new SemaphoreSlim(checked(size * _logicalLimit), checked(size * _logicalLimit));
     }
 
@@ -86,14 +116,27 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
             invocation = await AcquireAsync(lease, cancellation);
             _runtime.PostHostMessage(invocation.Slot.Actor, invocation.Initial.ToByteArray());
             await lease.Completion.WaitAsync(cancellation);
-            lock (_gate)
+            if (_handler.Endpoint.SourceGeneralAsync)
             {
-                if (invocation.Revoked) throw new InvalidOperationException("HTTP actor invocation retired");
-                invocation.Slot.Tokens.Add(invocation.Response, new Delivery(invocation, Phase.Response));
+                await invocation.Finished.Task.WaitAsync(cancellation);
+                bool ended = invocation.Mail?.EndRequested ?? false;
+                // A fresh receive which explicitly returns without self.end
+                // retains its admission through its configured deadline.
+                if (_ephemeral && !ended)
+                    await invocation.Slot.Termination.WaitAsync(cancellation);
+                retain = !_ephemeral && !ended;
             }
-            _runtime.PostHostMessage(invocation.Slot.Actor, invocation.Response.ToByteArray());
-            await invocation.Finished.Task.WaitAsync(cancellation);
-            retain = !_handler.Endpoint.SourceEndsAfterResponse;
+            else
+            {
+                lock (_gate)
+                {
+                    if (invocation.Revoked) throw new InvalidOperationException("HTTP actor invocation retired");
+                    invocation.Slot.Tokens.Add(invocation.Response, new Delivery(invocation, Phase.Response));
+                }
+                _runtime.PostHostMessage(invocation.Slot.Actor, invocation.Response.ToByteArray());
+                await invocation.Finished.Task.WaitAsync(cancellation);
+                retain = !_handler.Endpoint.SourceEndsAfterResponse;
+            }
         }
         finally
         {
@@ -188,6 +231,11 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
                         throw new InvalidOperationException("Invalid HTTP timer continuation");
                     timer.Continuation(context);
                     break;
+                case Phase.Await:
+                    AwaitSuspension awaiter = delivery.Await ??
+                        throw new InvalidOperationException("Missing source await continuation");
+                    awaiter.Continuation(context);
+                    break;
                 case Phase.Response:
                     if (!invocation.Delivered || invocation.Resumed)
                         throw new InvalidOperationException("Invalid pooled response continuation");
@@ -199,11 +247,73 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
                             new InvalidOperationException("Pooled receive continuation failed")));
                     break;
             }
+            if (_handler.Endpoint.SourceGeneralAsync)
+                CheckLogicalCompletion(invocation, context);
         }
         catch (Exception failure)
         {
             invocation.Lease.Fail(failure);
             invocation.Finished.TrySetException(failure);
+            throw;
+        }
+    }
+
+    private void CheckLogicalCompletion(Invocation invocation, ActorContext context)
+    {
+        Task? task = invocation.SourceTask;
+        if (task is null || !task.IsCompleted || invocation.LogicalCompleted) return;
+        // Async guest frame completion is observed only on its owning physical
+        // carrier and after the custom continuation returns.
+        GuestAwaitResults.ObserveCompleted(task);
+        invocation.LogicalCompleted = true;
+        invocation.Claimed!.RetireSourceBody(context);
+        context.StageHostReply(
+            commit: () => invocation.Finished.TrySetResult(),
+            discard: () => invocation.Finished.TrySetException(
+                new InvalidOperationException("Logical HTTP receive frame failed validation")));
+    }
+
+    private void ScheduleAwait(Invocation invocation, ActorContext actor, Task task,
+        Action<ActorContext> continuation)
+    {
+        actor.ValidateActiveTurn();
+        AwaitSuspension suspension;
+        lock (_gate)
+        {
+            if (invocation.Revoked || invocation.Slot.Actor != actor.Self)
+                throw new InvalidOperationException("Await outside admitted source receive");
+            invocation.Awaits.RemoveAll(prior => prior.Retired.Task.IsCompleted);
+            suspension = new AwaitSuspension(task, continuation);
+            invocation.Awaits.Add(suspension);
+        }
+        try
+        {
+            _ = _scheduler.Run(async () =>
+            {
+                try
+                {
+                    try { await task.WaitAsync(invocation.Lease.SourceCancellation); }
+                    catch (Exception) { /* Resume delivers the actual typed terminal outcome. */ }
+                    bool publish;
+                    lock (_gate)
+                    {
+                        publish = !invocation.Revoked;
+                        if (publish) invocation.Slot.Tokens.Add(suspension.Token,
+                            new Delivery(invocation, Phase.Await, suspension));
+                    }
+                    if (publish) _runtime.PostHostMessage(invocation.Slot.Actor, suspension.Token.ToByteArray());
+                }
+                catch (Exception failure)
+                {
+                    invocation.Lease.Fail(failure);
+                    invocation.Finished.TrySetException(failure);
+                }
+                finally { suspension.Retired.TrySetResult(); }
+            });
+        }
+        catch
+        {
+            suspension.Retired.TrySetResult();
             throw;
         }
     }
@@ -261,14 +371,20 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         slot.Tokens.Remove(invocation.Initial);
         slot.Tokens.Remove(invocation.Response);
         if (invocation.Timer is { } timer) slot.Tokens.Remove(timer.Token);
+        foreach (AwaitSuspension awaiter in invocation.Awaits) slot.Tokens.Remove(awaiter.Token);
     }
 
     private async Task DrainTimerAsync(Invocation invocation)
     {
         TimerSuspension? timer = invocation.Timer;
-        if (timer?.Watch is not { } watch) return;
-        _reactor.Cancel(watch);
-        await timer.Retired.Task;
+        if (timer?.Watch is { } watch)
+        {
+            _reactor.Cancel(watch);
+            await timer.Retired.Task;
+        }
+        AwaitSuspension[] awaiters;
+        lock (_gate) awaiters = invocation.Awaits.ToArray();
+        foreach (AwaitSuspension awaiter in awaiters) await awaiter.Retired.Task;
     }
 
     private async Task ReleaseInvocationAsync(Invocation invocation)
