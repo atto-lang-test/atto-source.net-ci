@@ -132,6 +132,7 @@ internal sealed class HttpExchangeLease
     private ISourceReceiveControl? _sourceReceive;
     private readonly Dictionary<string, string> _responseHeaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _transportReady;
     private ActorRef _owner;
     private ulong _generation = 1;
     private bool _claimed;
@@ -147,10 +148,11 @@ internal sealed class HttpExchangeLease
     private ActorArenaHandle? _body;
 
     internal HttpExchangeLease(ActorRuntime runtime, HostContinuationScheduler scheduler, CarrierHttpConnection http, byte[] body, int maxResponseBytes,
-        CancellationToken cancellation, SourceHttpMetadata? sourceMetadata = null)
+        CancellationToken cancellation, TaskCompletionSource<bool> transportReady, SourceHttpMetadata? sourceMetadata = null)
     {
         _runtime = runtime; _scheduler = scheduler; _http = http; _transitBody = body;
         _maxResponseBytes = maxResponseBytes; _cancellation = cancellation; _sourceMetadata = sourceMetadata;
+        _transportReady = transportReady;
         RequestId = sourceMetadata?.RequestId ?? Guid.NewGuid().ToString("D");
         if (sourceMetadata is not null)
             foreach (var (name, value) in sourceMetadata.ResponseHeaders)
@@ -595,7 +597,7 @@ internal sealed class HttpExchangeLease
                     _completion.TrySetException(failure);
                     throw failure;
                 }
-                if (terminal) _completion.TrySetResult();
+                if (terminal) CompletePhysicalResponse();
             });
             _physicalOperation = physical;
             return physical;
@@ -669,9 +671,20 @@ internal sealed class HttpExchangeLease
         finally { pin.Dispose(); }
         // Publish only after the physical write and pin retirement, on the
         // same shared carrier scheduler that executes transport work.
-        if (failure is null) _completion.TrySetResult();
+        if (failure is null) CompletePhysicalResponse();
         else _completion.TrySetException(guestErrors && failure is IOException
             ? GuestResults.Throw(new GuestError("HttpError", failure.Message)) : failure);
+    }
+
+    private void CompletePhysicalResponse()
+    {
+        // Only the physical writer can publish successful completion. It has
+        // already finished writing and released its lifetime pin. Snapshot the
+        // same exchange's reuse decision before notifying the actor and session.
+        // If cancellation/failure won the completion race, DispatchAsync still
+        // owns the final error path and transport decision.
+        bool reusable = _http!.CanReuse;
+        if (_completion.TrySetResult()) _transportReady.TrySetResult(reusable);
     }
 
     internal async Task CloseAsync()
