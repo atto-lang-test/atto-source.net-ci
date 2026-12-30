@@ -319,8 +319,9 @@ jobs:
           New-Item -ItemType Directory -Path (Split-Path -Parent $scalar) -Force | Out-Null
           Remove-Item -LiteralPath $scalar -Force -ErrorAction SilentlyContinue
           & $compiler compile $source --out $scalar
-          if ($LASTEXITCODE -eq 0 -or (Test-Path -LiteralPath $scalar)) {
-            throw 'Shipping scalar compiler admitted relational .atto source'
+          # The .atto entry point compiles through the verified structured CFG.
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $scalar)) {
+            throw 'Shipping compiler rejected relational .atto source'
           }
           & $compiler check-structured $source
           if ($LASTEXITCODE -ne 0) { throw 'Structured signed comparison admission failed' }

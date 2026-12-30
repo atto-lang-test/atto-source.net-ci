@@ -36,6 +36,8 @@ internal static class AttoHotDeployContractV1Tests
         (int cases, int steps) = CheckLeases(dir);
         CheckCohortScenario();
         CheckEdges();
+        CheckMigratingCandidate();
+        CheckMigrationBudgetPassThrough();
         Console.WriteLine($"ATTO_HOT_DEPLOY_CONTRACT_V1_PASS buckets={buckets} lease_cases={cases} lease_steps={steps}");
     }
 
@@ -130,6 +132,76 @@ internal static class AttoHotDeployContractV1Tests
         Eq(2, c.Stable, "stable after promote");
         Eq(2, c.RestartImage(9999), "restart after promote");
         Eq(6, c.RoutingEpoch, "final epoch");
+    }
+
+    // common-source #378 tests/hot-deploy-route.test.mjs, step for step, plus check order.
+    private static void CheckMigratingCandidate()
+    {
+        const int R = AttoDeployRouteV1.RollbackUnavailable;
+        Eq(9, R, "status 9");
+        var c = AttoCohortRoutingV1.Open(1);
+        Eq(AttoDeployRouteV1.Incompatible, c.StageMigrating(2, true, false), "not derivable");
+        Eq(AttoDeployRouteV1.Ok, c.StageMigrating(2, true, true), "stage migrating");
+        Eq(R, c.SetTraffic(100, 1), "no partial canary");
+        Eq(1, c.RoutingEpoch, "refused calls do not advance");
+        Eq(AttoDeployRouteV1.Ok, c.Abort(1), "abort before routing");
+        Require(!c.CandidateMigrates, "abort clears migrating");
+        Eq(AttoDeployRouteV1.Ok, c.StageMigrating(2, true, true), "restage");
+        Eq(AttoDeployRouteV1.Ok, c.SetTraffic(10_000, 2), "promote-all traffic");
+        Eq(R, c.SetTraffic(0, 3), "migrated members cannot go back");
+        Eq(R, c.SetTraffic(5_000, 3), "no reduction");
+        Eq(2, c.RestartImage(0), "restarts land on the new schema");
+        Eq(AttoDeployRouteV1.Ok, c.Promote(3), "promote");
+        Eq(2, c.Stable, "stable is new image");
+        Require(!c.CandidateMigrates, "promote clears migrating");
+        Eq(AttoDeployRouteV1.Ok, c.Stage(3, true), "later code-only candidate");
+        Eq(AttoDeployRouteV1.Ok, c.SetTraffic(100, 4), "code-only canary");
+
+        var o = AttoCohortRoutingV1.Open(1);
+        Eq(AttoDeployRouteV1.Ok, o.StageMigrating(2, true, true), "order: stage");
+        Eq(AttoDeployRouteV1.InvalidArgument, o.SetTraffic(10_001, 1), "7 before 9");
+        Eq(AttoDeployRouteV1.StaleEpoch, o.SetTraffic(100, 7), "3 before 9");
+        Eq(AttoDeployRouteV1.Busy, o.StageMigrating(3, true, true), "busy");
+        var full = AttoCohortRoutingV1.OpenAtEpoch(1, AttoDeployRouteV1.GenerationLimit);
+        Eq(AttoDeployRouteV1.Ok, full.StageMigrating(2, true, true), "order: exhausted stage");
+        Eq(AttoDeployRouteV1.ResourceLimit, full.SetTraffic(100, AttoDeployRouteV1.GenerationLimit), "8 before 9");
+    }
+
+    // Cohort budget flows into #1263 MigrateActorStateV1: staged-1 refuses before any
+    // allocation (member keeps old block), staged succeeds. Mirrors llvm #2495 HU14.
+    private static void CheckMigrationBudgetPassThrough()
+    {
+        var c = AttoCohortRoutingV1.Open(1);
+        Eq(long.MaxValue, c.MigrationBudget, "default unlimited");
+        Eq(AttoDeployRouteV1.InvalidArgument, c.SetMigrationBudget(0), "0 invalid");
+        Eq(AttoDeployRouteV1.InvalidArgument, c.SetMigrationBudget(-1), "negative invalid");
+        Eq(long.MaxValue, c.MigrationBudget, "refused set keeps budget");
+        Eq(AttoDeployRouteV1.Ok, c.StageMigrating(2, true, true), "stage migrating");
+
+        var host = new Ores.Net.Runtime.OresVmHost(maxTenants: 1);
+        var t = host.CreateIsolate("deploy-budget", maxActors: 1);
+        host.Start(t);
+        var a = host.RegisterActor(t, 1);
+        var v1 = new[] { new Ores.Net.Runtime.OresVmHost.ActorStateField(Ores.Net.Runtime.OresVmHost.ActorStateScalarKind.Int64, Int64Default: 5),
+                         new Ores.Net.Runtime.OresVmHost.ActorStateField(Ores.Net.Runtime.OresVmHost.ActorStateScalarKind.Boolean) };
+        var v2 = new[] { new Ores.Net.Runtime.OresVmHost.ActorStateField(Ores.Net.Runtime.OresVmHost.ActorStateScalarKind.Int64),
+                         new Ores.Net.Runtime.OresVmHost.ActorStateField(Ores.Net.Runtime.OresVmHost.ActorStateScalarKind.Int64, Int64Default: 9) };
+        host.ConfigureNamedActorState(t, a, "Counter", "Counter|2:IB", v1);
+        const string D1 = "atto.actor.state.v1|Counter|0:total:int:mut|1:dirty:bool:mut|";
+        const string D2 = "atto.actor.state.v1|Counter|0:total:int:let|1:seen:int:mut|";
+        var init = new HashSet<string> { "seen" };
+        var drops = new HashSet<string> { "dirty" };
+        long staged = Ores.Net.Runtime.OresVmHost.ActorStateMigrateStagedBytesV1(2, 2);
+        var before = host.ActorStateBlockForTest(a);
+
+        Eq(AttoDeployRouteV1.Ok, c.SetMigrationBudget(staged - 1), "set budget staged-1");
+        Require(host.MigrateActorStateV1(t, a, D1, D2, v2, init, drops, c.MigrationBudget)
+            == Ores.Net.Runtime.OresVmHost.AttoActorStateUpgradeStatus.NoMemory, "staged-1 is NoMemory");
+        Require(ReferenceEquals(before, host.ActorStateBlockForTest(a)), "refusal keeps the old block");
+        Eq(AttoDeployRouteV1.Ok, c.SetMigrationBudget(staged), "set budget staged");
+        Require(host.MigrateActorStateV1(t, a, D1, D2, v2, init, drops, c.MigrationBudget)
+            == Ores.Net.Runtime.OresVmHost.AttoActorStateUpgradeStatus.Ok, "staged is Ok");
+        Eq(1, c.RoutingEpoch, "budget changes never advance the routing epoch");
     }
 
     private static void CheckEdges()
