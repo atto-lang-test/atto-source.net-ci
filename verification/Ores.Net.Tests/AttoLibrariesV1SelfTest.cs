@@ -20,7 +20,9 @@ internal static class AttoLibrariesV1SelfTest
         "aliases.atto", "neg_unknown_core.atto", "neg_unknown_std.atto", "neg_traversal.atto",
         "neg_nested.atto", "neg_private.atto", "neg_dotted_selector.atto", "neg_ores_selector.atto",
         "net_core_int_slice.atto", "net_layered_policy.atto", "net_shared_byte_budget.atto",
-        "net_shared_fs_text_policy.atto"
+        "net_shared_fs_text_policy.atto", "net_shared_borrow_ranges.atto",
+        "net_shared_borrow_ranges_2.atto", "net_shared_borrow_ranges_3.atto",
+        "net_shared_borrow_ranges_4.atto"
     };
     private static readonly Dictionary<string, string> KnownUnsupported = new(StringComparer.Ordinal)
     {
@@ -48,6 +50,7 @@ internal static class AttoLibrariesV1SelfTest
         ["@atto.core/cmp.atto"] = "798cc7fd12f6e679ed4c7bf6876c8685bd8c59f0168c06d8fdb0883a3b05dafe",
         ["@atto.core/mem.atto"] = "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4",
         ["@atto.core/byte_budget.atto"] = "862f0393fab9df148f376cc84ed27e10cf68082a8899e2ba67e600d561e3b31a",
+        ["@atto.core/borrow_ranges.atto"] = "b3d763362d91f304ab37bca7de2957741bb1c644fcc358129e3517afe15688f8",
         ["@atto.alloc/capacity_plan.atto"] = "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428",
         ["@atto.std/stream_watermarks.atto"] = "e68572c4e9af518416894bcdae6cad20bed7f9d464793f84be795e8901f60eae",
         ["@atto.std/fs_text_policy.atto"] = "39dbd1caaec38c72c0a6e32f163d4ae22d38b1372f072c962af512551aacfc8d"
@@ -61,6 +64,9 @@ internal static class AttoLibrariesV1SelfTest
             "core_cmp.atto" => new[] { "@atto.core/cmp.atto" },
             "net_core_int_slice.atto" => new[] { "@atto.core/num.atto", "@atto.core/cmp.atto", "@atto.core/mem.atto" },
             "net_shared_byte_budget.atto" => new[] { "@atto.core/byte_budget.atto" },
+            "net_shared_borrow_ranges.atto" or "net_shared_borrow_ranges_2.atto" or
+                "net_shared_borrow_ranges_3.atto" or "net_shared_borrow_ranges_4.atto" =>
+                new[] { "@atto.core/borrow_ranges.atto" },
             "net_shared_fs_text_policy.atto" => new[] { "@atto.std/fs_text_policy.atto" },
             "net_layered_policy.atto" => new[] { "@atto.core/cmp.atto", "@atto.alloc/capacity_plan.atto",
                 "@atto.std/stream_watermarks.atto" },

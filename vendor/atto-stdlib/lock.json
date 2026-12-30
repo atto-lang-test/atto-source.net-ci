@@ -255,6 +255,13 @@
       "output": "stdlib/std/zorde.atto",
       "source_sha256": "9df9b13987a4eb1b392926af628ffdccc29144048da539c57daed30b39c800f2",
       "output_sha256": "9df9b13987a4eb1b392926af628ffdccc29144048da539c57daed30b39c800f2"
+    },
+    {
+      "source": "stdlib/core/borrow_ranges.atto",
+      "output": "stdlib/core/borrow_ranges.atto",
+      "source_sha256": "aa51804b7c02259a92a15476cbd585ae256a1ffffef90005ac3e41e5f8f40bfd",
+      "module_wrap": true,
+      "output_sha256": "b3d763362d91f304ab37bca7de2957741bb1c644fcc358129e3517afe15688f8"
     }
   ]
 }
