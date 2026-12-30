@@ -18,6 +18,9 @@ if (launcherCheck)
     args = new[] { "check", args[2] };
 }
 
+if (args.Length > 0 && args[0] == "--machine-v1")
+    return MachineV1.Run(args);
+
 // Explicit bounded Array source emission; no default-mode fallback.
 if (args.Length > 0 && args[0] == "emit-growing-array-host-backed-v1")
 {
@@ -568,6 +571,18 @@ try
     }
     if ((validEmitSource && args[0] == "emit-csharp") || validCheck || validStructuredCheck)
     {
+        if (!validStructuredCheck && Path.GetExtension(args[1]) == ".atto" &&
+            OresParser.TryEmitActorLifecycle(source) is { } lifecycle)
+        {
+            if (validEmitSource)
+            {
+                if (!string.Equals(Path.GetExtension(args[3]), ".cs", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Actor lifecycle source output requires .cs extension");
+                WriteAtomicSource(args[3], lifecycle);
+            }
+            Console.WriteLine("Verified single-turn actor lifecycle");
+            return 0;
+        }
         var guest = OresParser.TryEmitVerifiedProtocolGuest(source);
         if (guest is not null)
         {

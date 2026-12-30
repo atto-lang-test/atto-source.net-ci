@@ -124,6 +124,8 @@ internal static class PipeTemplateTextV1
 internal abstract record Expression;
 internal sealed record Literal(long Number) : Expression;
 internal sealed record BoolLiteral(bool Value) : Expression;
+internal sealed record ValueIf(Expression Condition, Expression Yes, Expression No) : Expression;
+internal sealed record ArmLet(string Name, Expression Init, Expression Body) : Expression;
 internal sealed record BooleanNot(Expression Value) : Expression;
 internal sealed record Sequence(List<Expression> Items) : Expression;
 internal sealed record Arg(string Name) : Expression;
@@ -289,7 +291,7 @@ internal sealed record PointPlacement(List<PointStep> Steps, List<int> Result)
     }
 }
 
-internal sealed class Parser
+internal sealed partial class Parser
 {
     private readonly List<string> _tokens = [];
     private readonly List<int> _offsets = [];
@@ -427,7 +429,7 @@ internal sealed class Parser
             else if (c == '<' && i < source.Length && source[i] == '|') i++;
             // Tokenize < so unsupported nominal ADT patterns reach the
             // typed E_UNSUPPORTED_TYPE gate; it is not a scalar operator.
-            else if (!"(){}:;,+-*/^<>=.!".Contains(c) &&
+            else if (!"(){}:;,+-*/^<>=.!".Contains(c) && !(typedScalar && c == '?') &&
                 !(!typedScalar && !countedReady && (c == '|' || c == '•')))
                 throw new CompilerError("E_LEX", $"unsupported source character at {start}");
             // Only the contiguous seq! spelling is a sequence marker.
@@ -640,7 +642,13 @@ internal sealed class Parser
                 [new ReturnStmt(result)],CompilerGenerated:true)];
     }
 
-    internal List<Function> Parse() => ParseCore(false);
+    internal List<Function> Parse()
+    {
+        for (int i = 0; i + 1 < _tokens.Count; i++)
+            if (_tokens[i] == "define" && _tokens[i + 1] == "class")
+                return ParseReceiverUnit();
+        return ParseCore(false);
+    }
 
     // Explicit bounded, side-effect-free typed scalar profile. It neither
     // invokes the legacy rewrite adapters nor extends their admission.
@@ -700,15 +708,50 @@ internal sealed class Parser
         string Identifier()
         {
             string n = Name();
-            if (n is "if" or "then" or "fi" or "else" or "eq" or "neq" or "and" or "or" or "not" or "loop" or "while" or "do" or "done")
+            if (n is "if" or "ifnot" or "unless" or "elif" or "then" or "fi" or "else" or "eq" or "neq" or "and" or "or" or "not" or "loop" or "while" or "do" or "done")
                 throw new CompilerError("E_NAME", "reserved typed scalar token");
             return n;
+        }
+        Expression Arm(int depth)
+        {
+            if (depth > 16) throw new CompilerError("E_LIMIT", "typed arm depth");
+            if (Peek is "else" or "elif" or "fi" or "return" or "do" or "let" or "set")
+                throw new CompilerError("E_VALUE_ARM", "expected a pure tail expression");
+            if (Eat("const"))
+            {
+                Require("int");
+                string key = Identifier();
+                Require("="); var init = Expr(0, depth); Require(";");
+                return new ArmLet(key, init, Arm(depth + 1));
+            }
+            var value = Expr(0, depth);
+            if (Eat(",")) return new Sequence([value, Arm(depth + 1)]);
+            if (Eat(";") && Peek is not ("else" or "elif" or "fi"))
+                return new Sequence([value, Arm(depth + 1)]);
+            return value;
+        }
+        Expression Chain(int depth, bool invert)
+        {
+            if (depth > 16) throw new CompilerError("E_LIMIT", "typed conditional depth");
+            var condition = Expr(0, depth);
+            if (invert) condition = new BooleanNot(condition);
+            Require("then");
+            var yes = Arm(depth);
+            if (Eat("elif")) return new ValueIf(condition, yes, Chain(depth + 1, false));
+            Require("else");
+            return new ValueIf(condition, yes, Arm(depth));
         }
         Expression Expr(int min, int depth)
         {
             if (depth > 16) throw new CompilerError("E_LIMIT", "typed expression nesting");
             Expression left;
-            if (Eat("(")) { left = Expr(0, depth + 1); Require(")"); }
+            if (Peek is "if" or "ifnot" or "unless")
+            {
+                bool invert = Peek != "if"; _position++;
+                left = Chain(depth + 1, invert);
+                Require("fi");
+            }
+            else if (Eat("(")) { left = Expr(0, depth + 1); Require(")"); }
             else if (Eat("!")) left = new BooleanNot(Expr(50, depth + 1));
             else if (Eat("-"))
             {
@@ -747,6 +790,11 @@ internal sealed class Parser
                     "||" => 1, "&&" => 2, "eq" or "==" or "neq" or "!=" => 3,
                     "<" or "<=" or ">" or ">=" => 4, "+" or "-" => 10, "*" or "/" => 20, _ => -1
                 };
+                if (min == 0 && Eat("?"))
+                {
+                    var yes = Expr(0, depth + 1); Require(":");
+                    return new ValueIf(left, yes, Expr(0, depth + 1));
+                }
                 if (precedence < min) return left;
                 string op = Peek; _position++;
                 left = new Binary(op, left, Expr(precedence + 1, depth + 1));
@@ -765,20 +813,49 @@ internal sealed class Parser
                 args.Add(arg);
             } while (Eat(","));
             Require(")"); Require(":"); var ret = Type(); Require("{");
-            int remaining = 64;
-            List<Statement> Block(int depth)
+            int remaining = 64, locals = 0;
+            bool SameLine(int a, int b) => _source.AsSpan(_offsets[a], _offsets[b] - _offsets[a]).IndexOfAny('\r','\n') < 0;
+            bool Prefix() => Peek == "do" && _tokens[_position+1] is ("if" or "ifnot" or "unless")
+                && SameLine(_position, _position+1);
+            TypedIfStmt Keyword(Expression test, bool imperative, int depth)
+            {
+                var yes = Block(depth + 1, true);
+                List<Statement>? no = null;
+                if (Eat("elif"))
+                {
+                    var next = Expr(0, 0);
+                    Require(imperative ? "do" : "then");
+                    no = [Keyword(next, imperative, depth + 1)];
+                }
+                else if (Eat("else"))
+                {
+                    if (imperative && Peek == "do" && SameLine(_position-1, _position) && !Prefix()) _position++;
+                    no = Block(depth + 1, true);
+                }
+                return new TypedIfStmt(test, yes, no);
+            }
+            List<Statement> Block(int depth, bool keyword = false)
             {
                 if (depth > 16) throw new CompilerError("E_LIMIT", "typed statement nesting");
                 List<Statement> statements = [];
-                while (Peek != "}")
+                while (Peek != "}" && !(keyword && Peek is ("elif" or "else" or "fi")))
                 {
                     if (remaining-- <= 0) throw new CompilerError("E_LIMIT", "64 statements");
                     if (TypedIfStmt.Returns(statements))
                         throw new CompilerError("E_PARSE", "statement after terminal return");
-                    if (Eat("if"))
+                    if (depth == 0 && Eat("const"))
                     {
+                        if (++locals > 4) throw new CompilerError("E_LIMIT", "4 local bindings per function");
+                        Require("int"); string key = Identifier(); Require("=");
+                        statements.Add(new LocalBinding(key, Expr(0, 0))); Require(";");
+                    }
+                    else if (Prefix() || Peek is "if" or "ifnot" or "unless")
+                    {
+                        bool prefix = Eat("do");
+                        bool invert = Peek != "if"; _position++;
                         var condition = Expr(0, 0);
-                        if (Eat("{"))
+                        if (invert) condition = new BooleanNot(condition);
+                        if (!prefix && Eat("{"))
                         {
                             var yes = Block(depth + 1);
                             List<Statement>? no = null;
@@ -787,10 +864,15 @@ internal sealed class Parser
                         }
                         else
                         {
-                            // Preserve the existing keyword single-return profile.
-                            Require("then"); Require("return");
-                            var value = Expr(0, 0); Require(";"); Require("fi");
-                            statements.Add(new ConditionalReturnStmt(condition, value));
+                            bool imperative = !prefix && Eat("do");
+                            if (!imperative) Require("then");
+                            var branch = Keyword(condition, imperative, depth);
+                            // Keep the historical single-return guard diagnostic and lowering.
+                            if (!prefix && !imperative && branch.No == null &&
+                                branch.Yes is [ReturnStmt terminal])
+                                statements.Add(new ConditionalReturnStmt(condition, terminal.Value));
+                            else statements.Add(branch);
+                            Require("fi");
                         }
                     }
                     else
@@ -799,7 +881,7 @@ internal sealed class Parser
                         statements.Add(new ReturnStmt(Expr(0, 0))); Require(";");
                     }
                 }
-                Require("}");
+                if (!keyword) Require("}");
                 return statements;
             }
             List<Statement> body = Block(0);
@@ -2363,6 +2445,25 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             {
                 case Literal: return CheckedType.Int;
                 case BoolLiteral when owner.ParameterTypes != null: return CheckedType.Bool;
+                case ValueIf choice when owner.ParameterTypes != null:
+                {
+                    if (WalkExpr(choice.Condition, owner, bound, depth + 1) != CheckedType.Bool)
+                        throw new CompilerError("E_TYPE", "conditional requires bool");
+                    var yes = WalkExpr(choice.Yes, owner, bound, depth + 1);
+                    var no = WalkExpr(choice.No, owner, bound, depth + 1);
+                    if (yes == CheckedType.Void || yes != no)
+                        throw new CompilerError("E_TYPE", "conditional arms require matching scalar types");
+                    return yes;
+                }
+                case ArmLet local when owner.ParameterTypes != null:
+                {
+                    if (WalkExpr(local.Init, owner, bound, depth + 1) != CheckedType.Int)
+                        throw new CompilerError("E_TYPE", "arm local requires int");
+                    var inner = new HashSet<string>(bound, StringComparer.Ordinal);
+                    if (owner.Args.Contains(local.Name) || !inner.Add(local.Name))
+                        throw new CompilerError("E_DUP_LOCAL", local.Name);
+                    return WalkExpr(local.Body, owner, inner, depth + 1);
+                }
                 case BooleanNot n when owner.ParameterTypes != null:
                     if (WalkExpr(n.Value, owner, bound, depth + 1) != CheckedType.Bool)
                         throw new CompilerError("E_TYPE", "boolean negation requires bool");
@@ -2980,6 +3081,30 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
         {
             case Literal c: il.LoadConstantI8(c.Number); return;
             case BoolLiteral b: il.LoadConstantI4(b.Value ? 1 : 0); return;
+            case ValueIf choice:
+            {
+                var otherwise = il.DefineLabel();
+                var join = il.DefineLabel();
+                Generate(choice.Condition, f, il, bindings, matchDepth, callDepth);
+                il.Branch(ILOpCode.Brfalse, otherwise);
+                Generate(choice.Yes, f, il, bindings, matchDepth, callDepth);
+                il.Branch(ILOpCode.Br, join);
+                il.MarkLabel(otherwise);
+                Generate(choice.No, f, il, bindings, matchDepth, callDepth);
+                il.MarkLabel(join);
+                return;
+            }
+            case ArmLet local:
+            {
+                // The typed scalar grammar excludes match. Reuse its lexical scratch slots.
+                if (matchDepth >= 16) throw new CompilerError("E_LIMIT", "conditional local depth");
+                Generate(local.Init, f, il, bindings, matchDepth, callDepth);
+                il.StoreLocal(4 + matchDepth);
+                var inner = new Dictionary<string, int>(bindings, StringComparer.Ordinal)
+                    { [local.Name] = 4 + matchDepth };
+                Generate(local.Body, f, il, inner, matchDepth + 1, callDepth);
+                return;
+            }
             case BooleanNot n:
                 Generate(n.Value, f, il, bindings, matchDepth, callDepth);
                 il.LoadConstantI4(0); il.OpCode(ILOpCode.Ceq); return;
