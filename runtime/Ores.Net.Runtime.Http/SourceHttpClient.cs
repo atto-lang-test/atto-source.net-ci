@@ -90,7 +90,7 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
                     throw GuestResults.Throw(Error("HttpError", "Origin pool is not configured"));
             }
             if (method is not ("GET" or "HEAD") || target.Length > 4096 || target.Any(c => c <= ' ' || c >= 127 || c == '#') ||
-                headers.Count > 64)
+                headers.Count > 128)
                 throw new ArgumentException("Invalid HTTP request metadata");
         }
         catch (Exception error) when (error is ArgumentException or UnauthorizedAccessException)
@@ -578,7 +578,8 @@ public sealed class SourceClientResponse
     public SourceClientBody TakeBody()
     {
         _lease.ValidateOwner();
-        if (Interlocked.Exchange(ref _taken, 1) != 0) throw new InvalidOperationException("HTTP response body already taken");
+        if (Interlocked.Exchange(ref _taken, 1) != 0)
+            throw GuestResults.Throw(SourceHttpClientHost.Error("HttpError", "HTTP response body already taken"));
         return new SourceClientBody(_lease);
     }
     public Task Close() => _lease.Close();

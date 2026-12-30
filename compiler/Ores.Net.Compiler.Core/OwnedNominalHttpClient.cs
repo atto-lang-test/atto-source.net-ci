@@ -105,7 +105,7 @@ public static partial class OresStructuredParser
                     }
                     internal static Task<SourceClientResponse> Request(string method, string url, GuestArray<GuestTuple2<string>> headers, SourceHttpMail? mail)
                     {
-                        if (headers.Size > 64) throw GuestResults.Throw(GuestResults.CreateError("HTTP request header count exceeds quota"));
+                        if (headers.Size > 128) throw GuestResults.Throw(GuestResults.CreateError("HTTP request header count exceeds quota"));
                         var entries = new List<KeyValuePair<string, string>>();
                         foreach (var header in headers.Entries)
                             entries.Add(new(header.Get(0), header.Get(1)));

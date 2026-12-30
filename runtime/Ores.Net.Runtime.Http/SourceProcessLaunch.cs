@@ -79,7 +79,7 @@ public static class SourceProcessLaunch
         var policy = Policy.Value;
         if ((required || policy.Listen.Count != 0) &&
             !policy.Listen.Contains($"{address}:{port}"))
-            throw new UnauthorizedAccessException("Source listener was not granted");
+            throw GuestResults.Throw(new GuestError("PermissionError", "Source listener was not granted"));
     }
 
     private static string Normalize(string path, string root)

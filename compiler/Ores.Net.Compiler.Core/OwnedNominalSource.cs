@@ -221,6 +221,21 @@ public static partial class OresStructuredParser
 
         private NominalType ReadSingleType()
         {
+            if (Take("("))
+            {
+                NominalType element = ReadType();
+                if (!element.Scalar) throw Error("TYPE", "fixed homogeneous tuple requires Copy scalar elements");
+                int arity = 1;
+                while (Take(","))
+                {
+                    if (++arity > 64 || ReadType() != element)
+                        throw Error("TYPE", "fixed homogeneous tuple has inconsistent elements or exceeds arity quota");
+                }
+                Expect(")");
+                if (arity < 2) throw Error("TYPE", "tuple type requires at least two elements");
+                fixedTupleArities.Add(arity);
+                return new NominalType("Tuple", element, Arity: arity);
+            }
             if (Take("int")) return Int;
             if (Take("bool")) return Bool;
             if (Take("void")) return Void;
@@ -2415,7 +2430,7 @@ public static partial class OresStructuredParser
                     return ArrayRead(receiver, Arguments([new Parameter("index", Int, ParameterMode.Value)],
                         receiver), projection: false);
                 case "get_copy":
-                    if (!receiver.Type.Argument!.Scalar)
+                    if (!receiver.Type.Argument!.Copy)
                         throw Error("COPY", "get_copy requires a Copy element");
                     EnsureReadable(receiver);
                     string at = Arguments([new Parameter("index", Int, ParameterMode.Value)], receiver);
