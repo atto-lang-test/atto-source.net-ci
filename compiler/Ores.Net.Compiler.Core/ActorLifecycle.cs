@@ -19,7 +19,7 @@ public static partial class OresParser
             if (kind != "actor") return null;
         }
         catch (FormatException) { return null; } // leave unrelated profiles to their own frontend
-        var tokens = Tokenize(source);
+        var tokens = Tokenize(source, allowSupervisorClause: true);
         bool serial = tokens.Count > 1 && tokens[1].Text == "serial";
         int i = serial ? 2 : 1;
         if (tokens.Count < i + 7 || tokens[0].Text != "define" ||

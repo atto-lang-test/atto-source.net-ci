@@ -143,7 +143,8 @@ public static partial class OresParser
     }
 
     private static List<Token> Tokenize(string source, bool allowCaretReturn = false,
-        bool strictBoolean = false, bool allowScalarTupleProjection = false)
+        bool strictBoolean = false, bool allowScalarTupleProjection = false,
+        bool allowSupervisorClause = false)
     {
         ArgumentNullException.ThrowIfNull(source);
         if (source.Length > 1_048_576)
@@ -178,7 +179,7 @@ public static partial class OresParser
         ActorPubSubSourceAdmission.RejectUnsupported(source);
         // No structural match lowering or readonly shape metadata in scalar CIL yet.
         StructuralShapeAdmission.RejectUnsupportedPatterns(source);
-        var lexer = new Lexer(source, allowCaretReturn, strictBoolean, allowScalarTupleProjection);
+        var lexer = new Lexer(source, allowCaretReturn, strictBoolean, allowScalarTupleProjection, allowSupervisorClause);
         var tokens = new List<Token>();
         for (;;)
         {
@@ -598,7 +599,8 @@ public static partial class OresParser
     private readonly record struct Token(string Text, int Offset);
 
     private sealed class Lexer(string text, bool allowCaretReturn,
-        bool strictBoolean = false, bool allowScalarTupleProjection = false)
+        bool strictBoolean = false, bool allowScalarTupleProjection = false,
+        bool allowSupervisorClause = false)
     {
         private int _i;
         private bool previousWasWith;
@@ -677,7 +679,9 @@ public static partial class OresParser
             // Preserve ordinary identifiers 'with(x)' and inert comments.
             bool precededByWith = previousWasWith;
             previousWasWith = false;
-            if (precededByWith && ch == '{')
+            // Only the closed actor parser can consume a grouped supervisor clause.
+            // Other callers continue to reject unsupported immutable record updates.
+            if (precededByWith && ch == '{' && !allowSupervisorClause)
                 throw new FormatException(
                     $"WITH_BACKEND_UNSUPPORTED: immutable with requires checked rt copy/take, "
                     + $"owned field layout/drop and Native AOT reconstruction at offset {_i}");
