@@ -694,6 +694,41 @@ internal static class ActorDispatchDomainsSelfTest
             Require(acceptThread != 0 && acceptThread == readThread && readThread == actorThread &&
                     actorThread == writeThread && runtime.StartedCarrierThreads == 1,
                 "accept, read, actor DATA and write use one shared physical carrier");
+            byte[] immediate = [44];
+            Require(reactor.TryWriteOnCarrier(connection!, immediate, out int deniedCount) ==
+                    SocketReadiness.Retry && deniedCount == 0 && !client.Poll(0, SelectMode.SelectRead),
+                "non-carrier immediate probe cannot write to the socket");
+            using (var unrelated = new ActorDispatchDomains(new ActorDispatcherOptions
+            {
+                PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1, QueueCapacityPerDomain = 16
+            }))
+            using (var foreignHost = unrelated.CreateHostScheduler(4))
+            {
+                Task denied = foreignHost.Run(() =>
+                {
+                    Require(reactor.TryWriteOnCarrier(connection!, immediate, out int count) ==
+                            SocketReadiness.Retry && count == 0,
+                        "unrelated host carrier cannot write through this reactor");
+                    return Task.CompletedTask;
+                });
+                Require(denied.Wait(TimeSpan.FromSeconds(5)) && !client.Poll(0, SelectMode.SelectRead),
+                    "foreign carrier probe left peer untouched");
+            }
+            using (var host = runtime.CreateHostContinuationScheduler(4))
+            {
+                Task sent = host.Run(() =>
+                {
+                    Require(Environment.CurrentManagedThreadId == acceptThread,
+                        "immediate write executes on existing host carrier");
+                    Require(reactor.TryWriteOnCarrier(connection!, immediate, out int count) ==
+                            SocketReadiness.Ready && count == immediate.Length,
+                        "authorized immediate write returns the committed count");
+                    return Task.CompletedTask;
+                });
+                Require(sent.Wait(TimeSpan.FromSeconds(5)), "immediate carrier write retired");
+                Require(client.Receive(received) == 1 && received[0] == 44,
+                    "only authorized carrier published immediate bytes");
+            }
             Require(reactor.TryRead(connection!, input, TimeSpan.FromSeconds(2), (outcome, count) =>
             {
                 Require(outcome == SocketReadiness.Ready && count == 0, "TCP EOF is a successful read of zero bytes");

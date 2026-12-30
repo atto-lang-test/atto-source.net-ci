@@ -268,7 +268,7 @@ internal sealed class CarrierHttpConnection : IDisposable
             {
                 Encoding.ASCII.GetBytes(header.AsSpan(), combined);
                 body.Span.CopyTo(combined.AsSpan(headerBytes));
-                await WriteAllAsync(combined, cancellation);
+                await WriteAllAsync(combined, cancellation, tryImmediate: true);
             }
             finally { CryptographicOperations.ZeroMemory(combined); }
         }
@@ -314,8 +314,24 @@ internal sealed class CarrierHttpConnection : IDisposable
         _finished = true;
     }
 
-    private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
+    private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation, bool tryImmediate = false)
     {
+        // For a bounded fixed response, attempt one nonblocking write on
+        // the host carrier before parking. A partial write or WouldBlock
+        // keeps the remaining suffix on the ordinary one-shot readiness path.
+        if (tryImmediate && !bytes.IsEmpty)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            SocketReadiness outcome = _transport.Reactor.TryWriteOnCarrier(_transport.Socket, bytes.Span, out int count);
+            cancellation.ThrowIfCancellationRequested();
+            if (outcome == SocketReadiness.Ready)
+            {
+                if (count == 0) throw new IOException("HTTP peer stopped accepting response bytes");
+                bytes = bytes[count..];
+            }
+            else if (outcome != SocketReadiness.Retry)
+                throw new IOException($"HTTP socket readiness ended: {outcome}");
+        }
         while (!bytes.IsEmpty)
         {
             int written = await TransferAsync(bytes[..Math.Min(bytes.Length, 65536)], true, cancellation);

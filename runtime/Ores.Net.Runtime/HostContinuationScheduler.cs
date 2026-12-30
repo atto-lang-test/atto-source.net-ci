@@ -13,14 +13,17 @@ public sealed class HostContinuationScheduler : TaskScheduler, IDisposable
     private readonly int _reservation;
     private readonly Func<Action, bool> _submit;
     private readonly Action _release;
+    internal SharedReactorPool.IReactor? Reactor { get; }
     private int _pending;
     private bool _disposed;
 
-    internal HostContinuationScheduler(int reservation, Func<Action, bool> submit, Action release)
+    internal HostContinuationScheduler(int reservation, Func<Action, bool> submit, Action release,
+        SharedReactorPool.IReactor? reactor)
     {
         _reservation = reservation;
         _submit = submit;
         _release = release;
+        Reactor = reactor;
     }
 
     public Task Run(Func<Task> operation) =>

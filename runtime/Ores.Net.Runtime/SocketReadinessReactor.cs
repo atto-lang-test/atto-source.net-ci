@@ -205,6 +205,34 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
             }, publish));
     }
 
+    /// <summary>One immediate bounded nonblocking write from the authorized
+    /// host continuation carrier. A retry leaves the caller's buffer and
+    /// registration ownership intact for the ordinary readiness path.</summary>
+    internal SocketReadiness TryWriteOnCarrier(Socket socket, ReadOnlySpan<byte> source, out int count)
+    {
+        count = 0;
+        ValidateDataLength(source.Length);
+        if (TaskScheduler.Current is not HostContinuationScheduler scheduler ||
+            !ReferenceEquals(scheduler.Reactor, this))
+            return SocketReadiness.Retry;
+        lock (_gate)
+        {
+            if (_closed) return SocketReadiness.Closed;
+            if (_failure is not null) return SocketReadiness.Failed;
+            if (_active.ContainsKey((socket, SelectMode.SelectWrite)))
+                throw new InvalidOperationException("Socket write already has a readiness owner");
+            try
+            {
+                int written = SendReady(socket, source, out SocketError error);
+                SocketReadiness disposition = Disposition(error);
+                if (disposition == SocketReadiness.Ready) count = written;
+                return disposition;
+            }
+            catch (ObjectDisposedException) { return SocketReadiness.Closed; }
+            catch (SocketException error) { return Disposition(error.SocketErrorCode); }
+        }
+    }
+
     // The descriptor owner retains the buffer and mode until its one-shot
     // registration retires. Polling occurs on the same carrier reactor
     // lease as the socket and timer snapshots.

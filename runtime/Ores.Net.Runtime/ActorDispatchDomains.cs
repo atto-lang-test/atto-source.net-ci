@@ -190,7 +190,7 @@ public sealed class ActorDispatchDomains : IDisposable
         host.ReserveHostContinuations(reservation);
         return new HostContinuationScheduler(reservation,
             work => host.TryEnqueue(work, -1, out _, hostContinuation: true),
-            () => host.ReleaseHostContinuations(reservation));
+            () => host.ReleaseHostContinuations(reservation), host.Reactor);
     }
 
     /// <summary>The calling carrier's lane in its domain, or -1 off-carrier.</summary>
@@ -348,6 +348,7 @@ public sealed class ActorDispatchDomains : IDisposable
         internal int WorkerStartFailures =>
             Volatile.Read(ref _workerStartFailures);
 
+        internal SharedReactorPool.IReactor? Reactor => _reactor;
         internal Exception? ReactorFailure => Volatile.Read(ref _reactorFailure);
 
         internal void StartReactor()
