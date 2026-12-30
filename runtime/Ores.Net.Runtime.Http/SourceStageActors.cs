@@ -50,10 +50,14 @@ public sealed class SourceStageActorRef
     { _runtime = runtime; Input = input; Output = output; _factory = factory; }
 
     internal static SourceStageActorRef Spawn(ActorRuntime runtime, HostContinuationScheduler scheduler,
-        Type input, Type output, Func<SourceLocalActorContext, SourceStageBehavior> factory)
+        Type input, Type output, Func<SourceLocalActorContext, SourceStageBehavior> factory,
+        ActorRuntime.ActorWorkersSupervisor? workers = null)
     {
         var stage = new SourceStageActorRef(runtime, input, output, factory);
-        stage._actor = runtime.Spawn(ActorKind.Shared, stage.Dispatch);
+        // DATA admission is the exact single _active invocation, independently
+        // of bounded runtime WAKE/STOP tokens that resume that same invocation.
+        stage._actor = workers is not null ? runtime.SpawnUnderWorkers(workers, ActorKind.Shared, stage.Dispatch)
+            : runtime.Spawn(ActorKind.Shared, stage.Dispatch);
         Task retirement = runtime.ObserveTermination(stage._actor);
         try
         {

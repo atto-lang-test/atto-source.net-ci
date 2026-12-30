@@ -15,6 +15,9 @@ public sealed class SourceHttpEnvironment
 {
     private static readonly AsyncLocal<SourceHttpEnvironment?> CurrentEnvironment = new();
     private readonly ActorRuntime _runtime;
+    private readonly ActorRuntime.ActorWorkersSupervisor _workers;
+    private readonly bool _requireExplicitSupervisor;
+    private ExceptionDispatchInfo? _retiredChildFailure;
     private readonly SourceStdout _stdout;
     private readonly SourceStdout? _stderr;
     private readonly HostContinuationScheduler _scheduler;
@@ -40,7 +43,10 @@ public sealed class SourceHttpEnvironment
     private SourceHttpEnvironment(ActorRuntime runtime, SourceStdout stdout, SourceStdout? stderr,
         HostContinuationScheduler scheduler, SocketReadinessReactor reactor, CancellationTokenSource rootCancellation, SourceHttpClientHost? client, SourceTcpHost? tcp)
     {
-        _runtime = runtime; _stdout = stdout; _stderr = stderr; _scheduler = scheduler;
+        _runtime = runtime;
+        _requireExplicitSupervisor = SourceWorkersPolicy.RequireExplicitSupervisor();
+        _workers = runtime.CreateWorkersSupervisor(SourceWorkersPolicy.ChildLimit());
+        _stdout = stdout; _stderr = stderr; _scheduler = scheduler;
         _reactor = reactor; _rootCancellation = rootCancellation; _client = client; _tcp = tcp;
     }
 
@@ -275,6 +281,7 @@ public sealed class SourceHttpEnvironment
         lock (_listenerGate)
         {
             firstStop = Interlocked.Exchange(ref _stopping, 1) == 0;
+            if (firstStop) _runtime.FenceWorkersSupervisor(_workers);
             listeners = _listeners.ToArray();
         }
         if (firstStop) _rootCancellation.Cancel();
@@ -409,21 +416,52 @@ public sealed class SourceHttpEnvironment
     public static CancellationToken CurrentSourceCancellation() => TaskCancellation.Value.CanBeCanceled
         ? TaskCancellation.Value : CurrentProcess()._rootCancellation.Token;
 
+    private ActorRuntime.ActorWorkersSupervisor? SelectWorkers(bool supervised, int mailboxCapacity, bool stage)
+    {
+        ActorRuntime.RequireHostPubSubAuthority("select a source actor supervisor");
+        CurrentSourceCancellation().ThrowIfCancellationRequested();
+        if (Volatile.Read(ref _stopping) != 0) throw new OperationCanceledException("Source root stopped");
+        if (_requireExplicitSupervisor && !supervised)
+            throw GuestResults.Throw(new GuestError("SpawnError", "E_SUPERVISOR_REQUIRED: explicit workers selection required"));
+        if (mailboxCapacity < 0 || mailboxCapacity > (stage ? 1 : 64))
+            throw GuestResults.Throw(new GuestError("SpawnError", "E_SPAWN_POLICY: invalid mailbox narrowing"));
+        return supervised ? _workers : null;
+    }
+
+    private bool RetiredChild(Task done)
+    {
+        if (!done.IsCompleted) return false;
+        if (done.Exception is { } failure)
+            Interlocked.CompareExchange(ref _retiredChildFailure,
+                ExceptionDispatchInfo.Capture(failure.InnerException ?? failure), null);
+        return true;
+    }
+
     public static async Task<SourceLocalActorRef> SpawnLocalActorAsync(ActorKind kind, SourceActorRequestContract[] contract,
-        Func<SourceLocalActorContext, SourceLocalActorBehavior> factory)
+        Func<SourceLocalActorContext, SourceLocalActorBehavior> factory, bool supervised = false, int mailboxCapacity = 0)
     {
         SourceHttpEnvironment environment = CurrentProcess();
-        CurrentSourceCancellation().ThrowIfCancellationRequested();
-        SourceLocalActorRef actor = await SourceLocalActorRef.SpawnAsync(environment._runtime, environment._scheduler, kind, contract, context =>
+        ActorRuntime.ActorWorkersSupervisor? workers = environment.SelectWorkers(supervised, mailboxCapacity, stage: false);
+        SourceLocalActorRef actor;
+        try
         {
-            SourceLocalActorBehavior behavior = environment.InProcessContext(() => factory(context));
-            return new SourceLocalActorBehavior(mail => environment.InProcessContext(() => { behavior.RunReceive(mail); return true; }),
-                behavior.TearDown is null ? null : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; }));
-        });
+            actor = await SourceLocalActorRef.SpawnAsync(environment._runtime, environment._scheduler, kind, contract, context =>
+            {
+                SourceLocalActorBehavior behavior = environment.InProcessContext(() => factory(context));
+                return new SourceLocalActorBehavior(mail => environment.InProcessContext(() => { behavior.RunReceive(mail); return true; }),
+                    behavior.TearDown is null ? null : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; }));
+            }, workers, mailboxCapacity);
+        }
+        catch (InvalidOperationException failure) when (failure.Message.StartsWith("E_SPAWN_", StringComparison.Ordinal) ||
+            failure.Message.StartsWith("E_SUPERVISOR_", StringComparison.Ordinal))
+        {
+            throw GuestResults.Throw(new GuestError("SpawnError", failure.Message));
+        }
         lock (environment._localActors)
         {
             if (Volatile.Read(ref environment._stopping) == 0)
             {
+                environment._localActors.RemoveAll(child => environment.RetiredChild(child.GetDone()));
                 environment._localActors.Add(actor);
                 return actor;
             }
@@ -434,23 +472,32 @@ public sealed class SourceHttpEnvironment
     }
 
     public static SourceStageActorRef SpawnStageActor(Type input, Type output,
-        Func<SourceLocalActorContext, SourceStageBehavior> factory)
+        Func<SourceLocalActorContext, SourceStageBehavior> factory, bool supervised = false, int mailboxCapacity = 0)
     {
         SourceHttpEnvironment environment = CurrentProcess();
-        CurrentSourceCancellation().ThrowIfCancellationRequested();
+        ActorRuntime.ActorWorkersSupervisor? workers = environment.SelectWorkers(supervised, mailboxCapacity, stage: true);
         lock (environment._stageActors)
         {
             if (Volatile.Read(ref environment._stopping) != 0) throw new OperationCanceledException("Source root stopped");
-            environment._stageActors.RemoveAll(stage => stage.GetDone().IsCompletedSuccessfully);
-            if (environment._stageActors.Count >= 4096) throw new InvalidOperationException("Streaming actor admission quota exhausted");
-            var stage = SourceStageActorRef.Spawn(environment._runtime, environment._scheduler, input, output, context =>
+            environment._stageActors.RemoveAll(stage => environment.RetiredChild(stage.GetDone()));
+            if (environment._stageActors.Count >= SourceWorkersPolicy.MaximumChildren)
+                throw GuestResults.Throw(new GuestError("SpawnError", "E_SPAWN_QUOTA: streaming actor admission exhausted"));
+            try
             {
-                SourceStageBehavior behavior = environment.InProcessContext(() => factory(context));
-                return new SourceStageBehavior(mail => environment.InProcessContext(() => behavior.RunReceive(mail)),
-                    behavior.TearDown is null ? null : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; }));
-            });
-            environment._stageActors.Add(stage);
-            return stage;
+                var stage = SourceStageActorRef.Spawn(environment._runtime, environment._scheduler, input, output, context =>
+                {
+                    SourceStageBehavior behavior = environment.InProcessContext(() => factory(context));
+                    return new SourceStageBehavior(mail => environment.InProcessContext(() => behavior.RunReceive(mail)),
+                        behavior.TearDown is null ? null : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; }));
+                }, workers);
+                environment._stageActors.Add(stage);
+                return stage;
+            }
+            catch (InvalidOperationException failure) when (failure.Message.StartsWith("E_SPAWN_", StringComparison.Ordinal) ||
+                failure.Message.StartsWith("E_SUPERVISOR_", StringComparison.Ordinal))
+            {
+                throw GuestResults.Throw(new GuestError("SpawnError", failure.Message));
+            }
         }
     }
 
@@ -536,7 +583,14 @@ public sealed class SourceHttpEnvironment
         foreach (SourceStageActorRef stage in stages) stage.Stop();
         foreach (SourceLocalActorRef actor in actors) actor.Stop();
         try { await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))); }
-        finally { await Task.WhenAll(tasks.Select(task => task.RetireAsync())); }
+        finally
+        {
+            try { await Task.WhenAll(tasks.Select(task => task.RetireAsync())); }
+            finally { await _runtime.JoinWorkersSupervisorAsync(_workers); }
+        }
+        _retiredChildFailure?.Throw();
+        if (_workers.Quota.Usage != default)
+            throw new InvalidOperationException("E_SPAWN_QUOTA: workers resources survived physical retirement");
     }
 
     public static SourceContextAwait Await(Task task, SourceHttpMail? mail) => new(task, mail);

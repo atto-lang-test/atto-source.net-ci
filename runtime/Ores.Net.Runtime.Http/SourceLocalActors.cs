@@ -68,13 +68,14 @@ public sealed class SourceLocalActorRef
     private readonly ActorRuntime _runtime;
     private readonly SourceActorRequestContract[] _contracts;
     private readonly Func<SourceLocalActorContext, SourceLocalActorBehavior> _factory;
+    private readonly int _maximumRequests;
     private readonly Dictionary<Guid, Invocation> _requests = [];
     private readonly Guid _initial = Guid.NewGuid(), _stop = Guid.NewGuid();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private ActorRef _actor;
     private SourceLocalActorBehavior? _behavior;
-    private bool _stopping, _tornDown;
+    private bool _stopping, _stopPosted, _tornDown;
 
     internal abstract class Invocation(SourceLocalActorRef owner, Guid token, object payload, Type requestType, Type replyType, CancellationToken cancellation)
     {
@@ -102,16 +103,22 @@ public sealed class SourceLocalActorRef
     }
 
     private SourceLocalActorRef(ActorRuntime runtime, SourceActorRequestContract[] contracts,
-        Func<SourceLocalActorContext, SourceLocalActorBehavior> factory)
-    { _runtime = runtime; _contracts = contracts; _factory = factory; }
+        Func<SourceLocalActorContext, SourceLocalActorBehavior> factory, int maximumRequests)
+    { _runtime = runtime; _contracts = contracts; _factory = factory; _maximumRequests = maximumRequests; }
 
     internal static async Task<SourceLocalActorRef> SpawnAsync(ActorRuntime runtime, HostContinuationScheduler scheduler,
-        ActorKind kind, SourceActorRequestContract[] contracts, Func<SourceLocalActorContext, SourceLocalActorBehavior> factory)
+        ActorKind kind, SourceActorRequestContract[] contracts, Func<SourceLocalActorContext, SourceLocalActorBehavior> factory,
+        ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0)
     {
         if (contracts.Length is < 1 or > 32 || contracts.Select(contract => contract.Request).Distinct().Count() != contracts.Length)
             throw new ArgumentException("Invalid nominal actor request contract");
-        var actor = new SourceLocalActorRef(runtime, contracts, factory);
-        actor._actor = runtime.Spawn(kind, actor.Receive);
+        if (mailboxCapacity is < 0 or > MaximumRequests)
+            throw new InvalidOperationException("E_SPAWN_POLICY: source request mailbox capacity exceeds its bounded profile");
+        var actor = new SourceLocalActorRef(runtime, contracts, factory,
+            mailboxCapacity == 0 ? MaximumRequests : Math.Min(MaximumRequests, mailboxCapacity + 1));
+        actor._actor = workers is not null ? runtime.SpawnUnderWorkers(workers, kind, actor.Receive, mailboxCapacity)
+            : mailboxCapacity != 0 ? runtime.SpawnWithMailboxLimit(kind, actor.Receive, mailboxCapacity)
+            : runtime.Spawn(kind, actor.Receive);
         Task retirement = runtime.ObserveTermination(actor._actor);
         try
         {
@@ -136,7 +143,7 @@ public sealed class SourceLocalActorRef
             return FailedRequest<TReply>("Request does not match the actor's nominal protocol");
         lock (_gate)
         {
-            if (_stopping || _requests.Count >= MaximumRequests) return FailedRequest<TReply>("Actor admission is closed or full");
+            if (_stopping || _requests.Count >= _maximumRequests) return FailedRequest<TReply>("Actor admission is closed or full");
             Guid token = Guid.NewGuid();
             var invocation = new Invocation<TReply>(this, token, request, typeof(TRequest), cancellation);
             _requests.Add(token, invocation);
@@ -213,8 +220,19 @@ public sealed class SourceLocalActorRef
         {
             if (!_requests.TryGetValue(token, out Invocation? invocation) || !ReferenceEquals(invocation, expected)) return;
             _requests.Remove(token);
+            if (_stopping && _requests.Count == 0) PostStopLocked();
         }
         expected.Finish(reply, error);
+    }
+
+    // STOP is supervisory control. A narrowed DATA mailbox cannot strand the
+    // teardown token: first fence new requests, then let admitted turns settle.
+    private void PostStopLocked()
+    {
+        if (_stopPosted) return;
+        _stopPosted = true;
+        try { _runtime.PostHostMessage(_actor, _stop.ToByteArray()); }
+        catch (InvalidOperationException) { try { _runtime.Stop(_actor); } catch (InvalidOperationException) { } }
     }
 
     public void Stop()
@@ -223,8 +241,7 @@ public sealed class SourceLocalActorRef
         {
             if (_stopping) return;
             _stopping = true;
-            try { _runtime.PostHostMessage(_actor, _stop.ToByteArray()); }
-            catch (InvalidOperationException) { try { _runtime.Stop(_actor); } catch (InvalidOperationException) { } }
+            if (_requests.Count == 0) PostStopLocked();
         }
     }
 

@@ -6,6 +6,7 @@ internal static class ActorRuntimeSelfTest
     public static void Run()
     {
         SpawnQuotaTracksPhysicalOwnership();
+        ExplicitWorkersFenceAndPhysicalMembership();
         NativeMailboxSlabUsesTenantQuota();
         SharedTenantAdmissionIsAtomic();
         DemandBackedActorRuntimeReusesQuotaAfterStop();
@@ -197,6 +198,70 @@ internal static class ActorRuntimeSelfTest
                 "tenant reservation reusable after contested stop");
         }
         Console.WriteLine("ACTOR_CONCURRENT_TENANT_QUOTA_PASS");
+    }
+
+    private static void ExplicitWorkersFenceAndPhysicalMembership()
+    {
+        using var runtime = new ActorRuntime(Options());
+        using var foreign = new ActorRuntime(Options());
+        var workers = runtime.CreateWorkersSupervisor(1);
+        var foreignWorkers = foreign.CreateWorkersSupervisor(1);
+        try
+        {
+            runtime.SpawnUnderWorkers(foreignWorkers, ActorKind.Shared, (_, _) => { });
+            throw new Exception("foreign workers accepted");
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("E_SUPERVISOR_SELECTION")) { }
+
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        ActorArenaLifetimePin? pin = null;
+        ActorRef actor = runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (context, _) =>
+        {
+            pin = context.PinLifetime();
+            entered.Set();
+            if (!resume.Wait(TimeSpan.FromSeconds(10))) throw new Exception("workers test timed out");
+        }, mailboxMessages: 1);
+        Task done = runtime.ObserveTermination(actor);
+        try
+        {
+            runtime.Send(actor, new byte[] { 1 });
+            Require(entered.Wait(TimeSpan.FromSeconds(5)), "workers actor entered physical turn");
+            runtime.Send(actor, new byte[] { 2 });
+            bool rejected = false;
+            try { runtime.Send(actor, new byte[] { 3 }); }
+            catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, "narrowed mailbox admits only one waiting DATA message");
+            runtime.Stop(actor);
+            resume.Set();
+            Require(WaitUntil(() => runtime.LiveActors == 0), "worker logically retired");
+            Require(!done.IsCompleted && workers.Quota.Usage.Messages == 1,
+                "worker membership and narrowed charge survive physical pin");
+            try
+            {
+                runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+                throw new Exception("worker permit reused before reclamation");
+            }
+            catch (InvalidOperationException e) when (e.Message == "E_SPAWN_QUOTA") { }
+        }
+        finally { resume.Set(); pin?.Dispose(); }
+        Require(done.Wait(TimeSpan.FromSeconds(5)) && workers.Quota.Usage == default,
+            "worker terminal receipt refunds exact charge");
+        ActorRef successor = runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+        Task successorDone = runtime.ObserveTermination(successor);
+        runtime.FenceWorkersSupervisor(workers);
+        Task joined = runtime.JoinWorkersSupervisorAsync(workers);
+        Require(!joined.IsCompleted, "fenced membership join remains pending");
+        try
+        {
+            runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+            throw new Exception("fenced worker supervisor admitted a new child");
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("E_SUPERVISOR_SELECTION")) { }
+        runtime.Stop(successor);
+        Require(joined.Wait(TimeSpan.FromSeconds(5)) && successorDone.IsCompletedSuccessfully &&
+            workers.Quota.Usage == default, "fenced worker join requires physical retirement");
+        Console.WriteLine("ACTOR_EXPLICIT_WORKERS_SUPERVISOR_PASS");
     }
 
     private static void SpawnQuotaTracksPhysicalOwnership()

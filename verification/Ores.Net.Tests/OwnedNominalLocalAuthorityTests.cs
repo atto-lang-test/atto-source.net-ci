@@ -45,5 +45,62 @@ internal static class OwnedNominalLocalAuthorityTests
         Reject("let x = new Boxed(); set x <- new Boxed(); set x.value <- 42; return 42;", "MUTABILITY");
         Reject("val x = new Boxed(); set x <- new Boxed(); return x.value;", "OWNERSHIP");
         Emit("const mut int x = 42; return x;");
+        ExplicitWorkersSelection();
+    }
+
+    private static void ExplicitWorkersSelection()
+    {
+        const string actor = """
+            define class Ping implements UnaryRequest<int> as
+              pub val int n;
+            end
+            define serial actor Reader receives Ping sends int as
+              receive(ActorMail<Ping> mail): void {
+                mail.respond_with(mail.value.n).unwrap();
+              }
+            end
+            """;
+        string Source(string selection, string prefix = "") =>
+            actor + "\npub susp fnc main(): int { " + prefix +
+            " val reader = await spawn Reader()" + selection +
+            "; val result = await reader.request(new Ping(42)); stop! reader; await reader.get_done(); return result.unwrap(); }";
+        void RejectSelection(string selection, string diagnostic, string prefix = "")
+        {
+            try { OresStructuredParser.EmitOwnedNominalCSharp(Source(selection, prefix)); }
+            catch (FormatException e) when (e.Message.Contains(diagnostic, StringComparison.Ordinal)) { return; }
+            throw new Exception("Expected explicit worker rejection for " + selection);
+        }
+
+        const string flag = "ATTO_REQUIRE_EXPLICIT_SUPERVISOR";
+        const string quota = "ATTO_WORKERS_MAX_CHILDREN";
+        string? oldFlag = Environment.GetEnvironmentVariable(flag);
+        string? oldQuota = Environment.GetEnvironmentVariable(quota);
+        try
+        {
+            Environment.SetEnvironmentVariable(flag, "1");
+            Environment.SetEnvironmentVariable(quota, "1");
+            string direct = OresStructuredParser.EmitOwnedNominalCSharp(Source(" under workers"));
+            string with = OresStructuredParser.EmitOwnedNominalCSharp(Source(
+                " with { supervisor = workers; resources { mailbox_capacity = 1; } }"));
+            if (!direct.Contains("supervised: true", StringComparison.Ordinal) ||
+                !with.Contains("supervised: true, mailboxCapacity: 1", StringComparison.Ordinal))
+                throw new Exception("compiled spawn lacks typed workers and mailbox selection");
+            RejectSelection("", "E_SUPERVISOR_REQUIRED");
+            RejectSelection(" under other", "E_SUPERVISOR_SELECTION");
+            RejectSelection(" under workers", "E_SUPERVISOR_SELECTION", "val workers = 1;");
+            RejectSelection(" under workers with { supervisor = workers; }", "E_SUPERVISOR_SELECTION");
+            RejectSelection(" with { supervisor = workers; resources { mailbox_capacity = 0; } }", "E_SPAWN_POLICY");
+            Environment.SetEnvironmentVariable(flag, "0");
+            OresStructuredParser.EmitOwnedNominalCSharp(Source(""));
+            Environment.SetEnvironmentVariable(quota, "01");
+            try { OresStructuredParser.EmitOwnedNominalCSharp(Source(" under workers")); }
+            catch (InvalidOperationException e) when (e.Message.Contains("E_SPAWN_POLICY", StringComparison.Ordinal)) { return; }
+            throw new Exception("Expected malformed worker quota rejection");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(flag, oldFlag);
+            Environment.SetEnvironmentVariable(quota, oldQuota);
+        }
     }
 }

@@ -175,6 +175,52 @@ public static partial class OresStructuredParser
             return state;
         }
 
+        private void ReadWorkersSelection()
+        {
+            if (!Take("workers") || scopes.Any(scope => scope.ContainsKey("workers")) ||
+                currentScope.Imports.ContainsKey("workers") || classes.ContainsKey(currentScope.Canonical("workers")) ||
+                functions.ContainsKey(currentScope.Canonical("workers")) || localActors.ContainsKey(currentScope.Canonical("workers")))
+                throw Error("ACTOR", "E_SUPERVISOR_SELECTION: expected the unshadowed root workers supervisor");
+        }
+
+        private (bool Explicit, int MailboxCapacity) ReadSpawnOptions(bool stage)
+        {
+            bool selected = false, resources = false;
+            int mailboxCapacity = 0;
+            if (Take("under")) { ReadWorkersSelection(); selected = true; }
+            if (Take("with"))
+            {
+                Expect("{");
+                while (!Take("}"))
+                {
+                    if (Take("supervisor"))
+                    {
+                        if (selected) throw Error("ACTOR", "E_SUPERVISOR_SELECTION: duplicate supervisor selection");
+                        Expect("="); ReadWorkersSelection(); Expect(";"); selected = true;
+                    }
+                    else if (Take("resources"))
+                    {
+                        if (resources) throw Error("ACTOR", "E_SPAWN_POLICY: duplicate resources clause");
+                        resources = true;
+                        Expect("{"); Expect("mailbox_capacity"); Expect("=");
+                        if (!int.TryParse(Current.Text, System.Globalization.NumberStyles.None,
+                                System.Globalization.CultureInfo.InvariantCulture, out mailboxCapacity) ||
+                            mailboxCapacity < 1 || mailboxCapacity > (stage ? 1 : 64))
+                            throw Error("ACTOR", "E_SPAWN_POLICY: mailbox capacity is outside the bounded actor profile");
+                        index++; Expect(";"); Expect("}"); Take(";");
+                    }
+                    else throw Error("ACTOR", "E_SUPERVISOR_SELECTION: unknown spawn option");
+                }
+            }
+            if (Current.Text is "under" or "with")
+                throw Error("ACTOR", "E_SUPERVISOR_SELECTION: repeated spawn selection or options");
+            if (requireExplicitSupervisor && !selected)
+                throw Error("ACTOR", "E_SUPERVISOR_REQUIRED: explicit workers supervisor required");
+            if (stage && mailboxCapacity != 1)
+                throw Error("ACTOR", "E_SPAWN_POLICY: streaming stage requires mailbox_capacity = 1");
+            return (selected, mailboxCapacity);
+        }
+
         private Value ReadLocalSpawn()
         {
             if (!method!.Suspend || method.ActorKey is not null || inStateGuard)
@@ -183,12 +229,11 @@ public static partial class OresStructuredParser
             if (!localActors.TryGetValue(key, out LocalActor? actor) || actor.Unit != currentScope.Unit.Identity && !actor.Public)
                 throw Error("ACTOR", "unknown or private local actor " + key);
             string args = Arguments(actor.Init?.Parameters ?? []);
-            if (actor.StageInput is not null)
-            {
-                Expect("with"); Expect("{"); Expect("resources"); Expect("{");
-                Expect("mailbox_capacity"); Expect("="); Expect("1"); Expect(";"); Expect("}"); Expect("}");
-                return new Value(LocalActorReference(key), Access.Value, $"NominalProgram.{SpawnIdentifier(key)}({args})");
-            }
+            bool stage = actor.StageInput is not null;
+            var options = ReadSpawnOptions(stage);
+            if (options.Explicit || options.MailboxCapacity != 0)
+                args += (args.Length == 0 ? "" : ", ") + $"supervised: {(options.Explicit ? "true" : "false")}, mailboxCapacity: {options.MailboxCapacity}";
+            if (stage) return new Value(LocalActorReference(key), Access.Value, $"NominalProgram.{SpawnIdentifier(key)}({args})");
             return new Value(new NominalType("Future", LocalActorReference(key)), Access.Owned,
                 FutureExpression(LocalActorReference(key), $"NominalProgram.{SpawnIdentifier(key)}({args})"), Writable: true);
         }
@@ -199,6 +244,7 @@ public static partial class OresStructuredParser
             string[] parameters = (init?.Parameters ?? []).Select(parameter => BindingIdentifier(parameter.Name)).ToArray();
             string signature = string.Join(", ", (init?.Parameters ?? []).Select((parameter, i) =>
                 $"{TypeCode(parameter.Type)} {parameters[i]}"));
+            signature += (signature.Length == 0 ? "" : ", ") + "bool supervised = false, int mailboxCapacity = 0";
             string contracts = string.Join(", ", actor.Contracts.Select(pair =>
                 $"new SourceActorRequestContract(typeof({TypeCode(pair.Key)}), typeof({TypeCode(pair.Value)}))"));
             string kind = actor.Isolated ? "Private" : "Shared";
@@ -235,7 +281,7 @@ public static partial class OresStructuredParser
             string handler = actor.Unary ? $"mail => mail.ReturnUnary({invocation})" : $"mail => {invocation}";
             string teardown = actor.TearDown is null ? "null" : $"context => {CallableCode(actor.TearDown)}({state}context)";
             Line(3, $"return new {(stage ? "SourceStageBehavior" : "SourceLocalActorBehavior")}({handler}, {teardown});");
-            Line(2, "});");
+            Line(2, "}, supervised, mailboxCapacity);");
         }
 
         private bool IsLocalActorNativeType(NominalType type) => type.ActorReference || type == RequestErrorType ||

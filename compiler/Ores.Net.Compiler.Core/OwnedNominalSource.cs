@@ -70,11 +70,14 @@ public static partial class OresStructuredParser
         private readonly SourceScope[] sourceScopes;
         private readonly Dictionary<string, SourceScope> sourceByIdentity;
         private readonly SourceScope entryScope;
+        private readonly bool requireExplicitSupervisor;
         private SourceScope currentScope;
         private List<Token> tokens;
 
         internal NominalSourceReader(IReadOnlyList<ResolvedSourceUnit> units)
         {
+            requireExplicitSupervisor = Ores.Net.Runtime.SourceWorkersPolicy.RequireExplicitSupervisor();
+            _ = Ores.Net.Runtime.SourceWorkersPolicy.ChildLimit();
             sourceScopes = units.Select((unit, ordinal) => new SourceScope(unit, ordinal)).ToArray();
             sourceByIdentity = sourceScopes.ToDictionary(scope => scope.Unit.Identity, StringComparer.Ordinal);
             entryScope = sourceScopes.Single(scope => scope.Unit.Entry);

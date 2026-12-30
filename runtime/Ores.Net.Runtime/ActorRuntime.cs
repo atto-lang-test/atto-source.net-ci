@@ -471,6 +471,7 @@ public sealed class ActorRuntime : IDisposable
     private readonly object _disposeGate = new();
     private readonly Dictionary<ulong, ActorCell> _actors = new();
     private readonly ActorRuntimeOptions _options;
+    private ActorWorkersSupervisor? _workersSupervisor;
     private readonly ActorArenaBudget _nativeBudget;
     private readonly ActorIoBudget _ioBudget;
     private readonly ActorDispatchDomains _domains;
@@ -487,6 +488,8 @@ public sealed class ActorRuntime : IDisposable
         private readonly ActorRuntime _owner;
 
         internal ActorSpawnQuotaGate.Permit SpawnPermit;
+        internal ActorSpawnQuotaGate? SpawnQuota;
+        internal ActorWorkersSupervisor? Workers;
 
         internal ActorCell(ActorRuntime owner, ActorKind kind,
             ActorMailbox mailbox, ActorArena arena, ActorMessageHandler? handler,
@@ -595,6 +598,83 @@ public sealed class ActorRuntime : IDisposable
         _domains.CreateHostScheduler(reservation);
 
 
+    /// <summary>Root-minted, generation-fenced worker membership and resource authority.
+    /// This is an internal CONTROL capability, never a guest value or messaging address.</summary>
+    internal sealed class ActorWorkersSupervisor
+    {
+        internal Guid Id { get; } = Guid.NewGuid();
+        internal ActorRuntime Owner { get; }
+        internal ActorSpawnQuotaGate Quota { get; }
+        internal bool Fenced;
+        internal Dictionary<ActorRef, Task> Children { get; } = new();
+        internal ActorWorkersSupervisor(ActorRuntime owner, ActorSpawnQuotaGate quota)
+        { Owner = owner; Quota = quota; }
+    }
+
+    private int SpawnStackBytes => _options.ActorStackBytes == 0
+        ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4)) : _options.ActorStackBytes;
+
+    private ActorSpawnQuotaGate.Charge SpawnCharge(int messages) => new(
+        (ulong)_options.ActorPersistentBytes + (ulong)_options.ActorScratchBytes,
+        (ulong)SpawnStackBytes,
+        Math.Max((ulong)_options.MailboxBytes, (ulong)_options.NativeMailboxSlotBytes * (ulong)messages),
+        (ulong)messages);
+
+    internal ActorWorkersSupervisor CreateWorkersSupervisor(int maximumChildren)
+    {
+        RequireHostPubSubAuthority("create source workers supervision authority");
+        if (maximumChildren is < 1 or > SourceWorkersPolicy.MaximumChildren || maximumChildren > _options.MaxActors)
+            throw new InvalidOperationException("E_SPAWN_POLICY: invalid workers supervisor child bound");
+        lock (_gate)
+        {
+            EnsureOpenLocked();
+            if (_workersSupervisor is not null || _options.SpawnQuota is not null)
+                throw new InvalidOperationException("E_SPAWN_POLICY: conflicting workers supervisor quota authority");
+            var unit = SpawnCharge(_options.MailboxMessages);
+            ulong count = (ulong)maximumChildren;
+            var gate = new ActorSpawnQuotaGate(new(checked(unit.Heap * count), checked(unit.Stacks * count),
+                checked(unit.MailboxBytes * count), checked(unit.Messages * count)), maximumChildren, 1);
+            return _workersSupervisor = new ActorWorkersSupervisor(this, gate);
+        }
+    }
+
+    internal void FenceWorkersSupervisor(ActorWorkersSupervisor supervisor)
+    {
+        RequireHostPubSubAuthority("fence source workers supervision authority");
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_workersSupervisor, supervisor) || !ReferenceEquals(supervisor.Owner, this))
+                throw new InvalidOperationException("E_SUPERVISOR_SELECTION: foreign workers authority");
+            supervisor.Fenced = true;
+        }
+    }
+
+    internal Task JoinWorkersSupervisorAsync(ActorWorkersSupervisor supervisor)
+    {
+        RequireHostPubSubAuthority("join source workers supervision authority");
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_workersSupervisor, supervisor) || !ReferenceEquals(supervisor.Owner, this) ||
+                !supervisor.Fenced)
+                throw new InvalidOperationException("E_SUPERVISOR_SELECTION: worker membership must be fenced before joining");
+            return Task.WhenAll(supervisor.Children.Values);
+        }
+    }
+
+    internal ActorRef SpawnUnderWorkers(ActorWorkersSupervisor supervisor, ActorKind kind,
+        ActorMessageHandler handler, int mailboxMessages = 0)
+    {
+        RequireHostPubSubAuthority("select source workers supervisor");
+        ArgumentNullException.ThrowIfNull(supervisor);
+        return SpawnCore(kind, handler, null, workers: supervisor, mailboxMessages: mailboxMessages);
+    }
+
+    internal ActorRef SpawnWithMailboxLimit(ActorKind kind, ActorMessageHandler handler, int mailboxMessages)
+    {
+        RequireHostPubSubAuthority("spawn source actor with mailbox resources");
+        return SpawnCore(kind, handler, null, mailboxMessages: mailboxMessages);
+    }
+
     public ActorRef Spawn(ActorKind kind, ActorMessageHandler handler) =>
         SpawnCore(kind, handler, null);
 
@@ -608,7 +688,8 @@ public sealed class ActorRuntime : IDisposable
     }
 
     private ActorRef SpawnCore(ActorKind kind, ActorMessageHandler? handler,
-        ActorIoReadyHandler? ioReadyHandler, ActorBorrowedMessageHandler? borrowedHandler = null)
+        ActorIoReadyHandler? ioReadyHandler, ActorBorrowedMessageHandler? borrowedHandler = null,
+        ActorWorkersSupervisor? workers = null, int mailboxMessages = 0)
     {
         if (borrowedHandler is null) ArgumentNullException.ThrowIfNull(handler);
         Delegate selected = (Delegate?)borrowedHandler ?? handler!;
@@ -626,28 +707,24 @@ public sealed class ActorRuntime : IDisposable
         if (kind is not (ActorKind.Private or ActorKind.Shared or ActorKind.Untrusted))
             throw new ArgumentOutOfRangeException(nameof(kind));
 
+        if (mailboxMessages == 0) mailboxMessages = _options.MailboxMessages;
+        if (mailboxMessages < 1 || mailboxMessages > _options.MailboxMessages)
+            throw new InvalidOperationException("E_SPAWN_POLICY: mailbox capacity is not a narrowing");
         lock (_gate)
         {
             EnsureOpenLocked();
+            if (workers is not null && (!ReferenceEquals(_workersSupervisor, workers) ||
+                    !ReferenceEquals(workers.Owner, this) || workers.Fenced))
+                throw new InvalidOperationException("E_SUPERVISOR_SELECTION: stale or foreign workers authority");
             if (_actors.Count >= _options.MaxActors)
-                throw new InvalidOperationException("Actor runtime capacity exhausted");
+                throw new InvalidOperationException(workers is null ? "Actor runtime capacity exhausted" : "E_SPAWN_QUOTA");
             if (_nextActorId == ulong.MaxValue)
                 throw new OverflowException("Actor runtime ID space exhausted");
 
             ulong candidateId = _nextActorId + 1;
-            int stackBytes = _options.ActorStackBytes == 0
-                ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4))
-                : _options.ActorStackBytes;
-            var quota = _options.SpawnQuota;
-            // Stack capacity is a separate policy dimension within persistent storage.
-            // NativeBudgetBytes still limits physical allocation independently.
-            // Native mailboxes reserve a full slab, even if the queue byte cap is smaller.
-            // Account for the larger capacity across all runtimes sharing this tenant gate.
-            ulong mailboxCharge = Math.Max((ulong)_options.MailboxBytes,
-                (ulong)_options.NativeMailboxSlotBytes * (ulong)_options.MailboxMessages);
-            var permit = quota?.Reserve(new ActorSpawnQuotaGate.Charge(
-                (ulong)_options.ActorPersistentBytes + (ulong)_options.ActorScratchBytes,
-                (ulong)stackBytes, mailboxCharge, (ulong)_options.MailboxMessages)) ?? default;
+            int stackBytes = SpawnStackBytes;
+            var quota = workers?.Quota ?? _options.SpawnQuota;
+            var permit = quota?.Reserve(SpawnCharge(mailboxMessages)) ?? default;
             ActorSpawnQuotaGate.InitLease? init = null;
             ActorArena? arena = null;
             ActorMailbox? mailbox = null;
@@ -656,9 +733,9 @@ public sealed class ActorRuntime : IDisposable
                 init = quota?.BeginInit(permit);
                 mailbox = _options.NativeMailboxSlotBytes == 0
                     ? new ActorMailbox(candidateId,
-                        _options.MailboxMessages, _options.MailboxBytes)
+                        mailboxMessages, _options.MailboxBytes)
                     : new ActorMailbox(candidateId,
-                        _options.MailboxMessages, _options.MailboxBytes,
+                        mailboxMessages, _options.MailboxBytes,
                         _options.NativeMailboxSlotBytes, _nativeBudget);
                 ActorRef actorRef = mailbox.CurrentRef;
                 arena = new ActorArena(
@@ -680,14 +757,18 @@ public sealed class ActorRuntime : IDisposable
                     init = null;
                     if (!ready) throw new InvalidOperationException("Actor spawn retired during initialization");
                     cell.SpawnPermit = permit;
+                    cell.SpawnQuota = quota;
+                    cell.Workers = workers;
                 }
                 _actors.Add(candidateId, cell);
                 try
                 {
+                    workers?.Children.Add(cell.Reference, cell.Terminated.Task);
                     _pubSub.RegisterActor(cell.Reference, kind);
                 }
                 catch
                 {
+                    workers?.Children.Remove(cell.Reference);
                     _actors.Remove(candidateId);
                     throw;
                 }
@@ -1300,25 +1381,37 @@ public sealed class ActorRuntime : IDisposable
         // Logical retirement frees the registry slot. External owners may
         // still hold the native arena, so gate the terminal outcome on its
         // exact reclamation without blocking a carrier.
-        var quota = _options.SpawnQuota;
-        quota?.Retire(cell.SpawnPermit);
+        cell.SpawnQuota?.Retire(cell.SpawnPermit);
         if (reclaimed)
-        {
-            quota?.ReleaseAfterQuiescence(cell.SpawnPermit);
-            PublishTermination(cell.Terminated, cell.Faulted);
-        }
+            CompleteRetirement(cell);
         else
-            _ = PublishAfterReclamationAsync(cell.Arena.WaitForReclamationAsync(),
-                cell.Terminated, cell.Faulted, quota, cell.SpawnPermit);
+            _ = PublishAfterReclamationAsync(cell);
     }
 
-    private static async Task PublishAfterReclamationAsync(Task reclaimed,
-        TaskCompletionSource terminated, bool faulted, ActorSpawnQuotaGate? quota,
-        ActorSpawnQuotaGate.Permit permit)
+    private async Task PublishAfterReclamationAsync(ActorCell cell)
     {
-        await reclaimed.ConfigureAwait(false);
-        quota?.ReleaseAfterQuiescence(permit);
-        PublishTermination(terminated, faulted);
+        await cell.Arena.WaitForReclamationAsync().ConfigureAwait(false);
+        CompleteRetirement(cell);
+    }
+
+    private void CompleteRetirement(ActorCell cell)
+    {
+        if (cell.Workers is { } workers)
+        {
+            lock (_gate)
+            {
+                // The membership receipt, the charge, and the physical
+                // retirement become visible together under the admission lock.
+                cell.SpawnQuota!.ReleaseAfterQuiescence(cell.SpawnPermit);
+                PublishTermination(cell.Terminated, cell.Faulted);
+                workers.Children.Remove(cell.Reference);
+            }
+        }
+        else
+        {
+            cell.SpawnQuota?.ReleaseAfterQuiescence(cell.SpawnPermit);
+            PublishTermination(cell.Terminated, cell.Faulted);
+        }
     }
 
     private static void PublishTermination(TaskCompletionSource terminated, bool faulted)
