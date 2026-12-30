@@ -41,19 +41,21 @@ public sealed class HostProxyMailboxTicketsV1
 {
     private readonly object gate = new();
     private readonly object owner = new();
+    private readonly ulong tenant;
     private readonly ulong actor;
     private readonly ulong incarnation;
     private readonly int capacity;
     private readonly Queue<(long Value, HostMailboxTicketV1 Ticket)> queued = new();
     private HostMailboxTicketV1? current;
+    private HostTurnV1? currentTurn;
     private bool closed, fenced;
     private long admitted, processed, failed, abandoned;
 
-    public HostProxyMailboxTicketsV1(ulong actor, ulong incarnation, int capacity)
+    public HostProxyMailboxTicketsV1(ulong tenant, ulong actor, ulong incarnation, int capacity)
     {
-        if (actor == 0 || incarnation == 0 || capacity is < 1 or > 4096)
+        if (tenant == 0 || actor == 0 || incarnation == 0 || capacity is < 1 or > 4096)
             throw new ArgumentException("invalid bounded actor mailbox");
-        this.actor = actor; this.incarnation = incarnation; this.capacity = capacity;
+        this.tenant = tenant; this.actor = actor; this.incarnation = incarnation; this.capacity = capacity;
     }
     // Authorization is the caller's obligation; the route only scopes the
     // issued handle. Enqueue and ticket issue have one linearization point.
@@ -61,7 +63,7 @@ public sealed class HostProxyMailboxTicketsV1
     {
         if (!route.IsValid)
             return new(HostTicketAdmissionStateV1.Invalid, null);
-        if (route.TargetActor != actor || route.TargetIncarnation != incarnation)
+        if (route.Tenant != tenant || route.TargetActor != actor || route.TargetIncarnation != incarnation)
             return new(HostTicketAdmissionStateV1.Stale, null);
         lock (gate)
         {
@@ -88,12 +90,15 @@ public sealed class HostProxyMailboxTicketsV1
         lock (gate)
         {
             if (fenced || current is not null || queued.Count == 0) return null;
-            var item = queued.Dequeue();
+            var item = queued.Peek();
             if (item.Ticket.State != HostTicketStateV1.Admitted)
                 throw new InvalidOperationException("mailbox conservation failed");
+            var turn = new HostTurnV1(item.Ticket, item.Value);
+            queued.Dequeue();
             item.Ticket.State = HostTicketStateV1.Started;
             current = item.Ticket;
-            return new HostTurnV1(item.Ticket, item.Value);
+            currentTurn = turn;
+            return turn;
         }
     }
     public bool Commit(HostTurnV1 turn, long result)
@@ -101,12 +106,14 @@ public sealed class HostProxyMailboxTicketsV1
         lock (gate)
         {
             if (turn is null || fenced || current is null ||
+                !ReferenceEquals(turn, currentTurn) ||
                 !ReferenceEquals(turn.Ticket, current) ||
                 current.State != HostTicketStateV1.Started) return false;
             current.ResultValue = result;
             current.HasResult = true;
             current.State = HostTicketStateV1.Processed;
             current = null;
+            currentTurn = null;
             processed = checked(processed + 1);
             return true;
         }
@@ -118,10 +125,12 @@ public sealed class HostProxyMailboxTicketsV1
         lock (gate)
         {
             if (turn is null || fenced || current is null ||
+                !ReferenceEquals(turn, currentTurn) ||
                 !ReferenceEquals(turn.Ticket, current) ||
                 current.State != HostTicketStateV1.Started) return false;
             current.State = HostTicketStateV1.Failed;
             current = null;
+            currentTurn = null;
             failed = checked(failed + 1);
             fenced = true;
             closed = true;

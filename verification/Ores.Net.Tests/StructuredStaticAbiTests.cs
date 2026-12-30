@@ -309,13 +309,7 @@ internal static class StructuredStaticAbiTests
         var ctor = typeof(VerifiedCfgModule).GetConstructors(
             System.Reflection.BindingFlags.Instance |
             System.Reflection.BindingFlags.NonPublic).Single();
-        var parameters = ctor.GetParameters();
-        if (parameters.Length != 4 || !parameters[2].ParameterType.IsGenericType ||
-            !parameters[3].ParameterType.IsGenericType)
-            throw new Exception("Unexpected verified CFG module constructor contract");
-        return (VerifiedCfgModule)ctor.Invoke(new object[] { main, helpers,
-            Array.CreateInstance(parameters[2].ParameterType.GetGenericArguments()[0], 0),
-            Array.CreateInstance(parameters[3].ParameterType.GetGenericArguments()[0], 0) });
+        return (VerifiedCfgModule)ctor.Invoke(new object?[] { main, helpers, null, null });
     }
 
     private static void RejectForgedModule(VerifiedCfgModule module, string label)
@@ -513,8 +507,11 @@ internal static class StructuredStaticAbiTests
             "fnc main():int{return 0;}", "hidden unverified call in unused helper");
 
         Reject("fnc main():int{return missing();}", "unknown function");
-        Reject("fnc first():int{return second();}fnc second():int{return 1;}" +
-            "fnc main():int{return first();}", "forward call");
+        // #892 admits closed scalar forward calls; verify exact independent MethodDefs.
+        Check("fnc first():int{return second();}fnc second():int{return 1;}" +
+            "fnc main():int{return first();}", 1, 2, "closed scalar forward call");
+        Reject("fnc first():int{return second();}fnc second():int{return first();}" +
+            "fnc main():int{return first();}", "mutually recursive forward calls");
         Reject("fnc rec():int{return rec();}fnc main():int{return 1;}",
             "recursion");
         Reject("fnc wrong(bool a):int{return 42;}fnc main():int{return wrong(3);}",

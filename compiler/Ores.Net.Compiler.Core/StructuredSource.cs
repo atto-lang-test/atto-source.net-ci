@@ -54,8 +54,8 @@ public enum StructuredOperator { Add, Subtract, Multiply, EqualI64, LessThanI64,
     LessThanOrEqualI64, GreaterThanOrEqualI64,
     EqualBool, NotEqualBool, LogicalAnd, LogicalOr, LogicalXor,
     // atto-spec bitwise-and-stream-operators-v1: <<<, >>> and infix ashr.
-    ShiftLeft, ShiftRightLogical, ShiftRightArithmetic,
-    Divide, EqualGuestError, NotEqualGuestError, EqualGuestText, NotEqualGuestText, Remainder, Modulo, DivideQuantity }
+    ShiftLeft, ShiftRightLogical, ShiftRightArithmetic, DivideQuantity,
+    Divide, EqualGuestError, NotEqualGuestError, EqualGuestText, NotEqualGuestText, Remainder, Modulo, BitXor, BitAnd, ConcatGuestText, BitOr }
 public sealed record StructuredBinary(int At, StructuredOperator Operator,
     StructuredExpr Left, StructuredExpr Right, IrValueType ResultType)
     : StructuredExpr(At, ResultType);
@@ -87,14 +87,15 @@ public sealed record StructuredReturn(int At, StructuredExpr Value) : Structured
 // identity remains an internal CIL implementation detail.
 public sealed record StructuredOverflowCatchReturn(
     int At, StructuredExpr Protected, string? TypeTest,
-    long MatchValue, long FallbackValue) : StructuredStmt(At);
+    long MatchValue, long? FallbackValue) : StructuredStmt(At);
 // Explicit return; and compiler-inserted void fallthrough share a terminator.
 public sealed record StructuredReturnVoid(int At) : StructuredStmt(At);
 public sealed record StructuredIf(int At, StructuredExpr Condition,
     IReadOnlyList<StructuredStmt> Then, IReadOnlyList<StructuredStmt>? Else)
     : StructuredStmt(At);
 public sealed record StructuredWhile(int At, StructuredExpr Condition,
-    IReadOnlyList<StructuredStmt> Body) : StructuredStmt(At);
+    IReadOnlyList<StructuredStmt> Body, StructuredStmt? Initializer = null,
+    StructuredSet? Update = null) : StructuredStmt(At);
 // Lexical loop transfers share the same typed CFG/SSA environment.
 public sealed record StructuredBreak(int At) : StructuredStmt(At);
 public sealed record StructuredContinue(int At) : StructuredStmt(At);
@@ -133,10 +134,29 @@ public static partial class OresStructuredParser
                 throw new FormatException(
                     $"NET_STRUCTURED_MACRO_EXPANDER_REQUIRED: macro declarations require typed AST expansion before OresIR/CIL at offset {tokens[i].Offset}; runtime fallback is forbidden");
             if (tokens[i].Text == "!" && i + 1 < tokens.Count &&
-                tokens[i + 1].Text == "(" && !IsPrefixBangPosition(tokens, i))
+                tokens[i + 1].Text == "(" && !IsPrefixBangPosition(tokens, i) &&
+                !IsExplicitWrappedAssignment(tokens, i))
                 throw new FormatException(
                     $"NET_STRUCTURED_MACRO_EXPANDER_REQUIRED: macro invocation requires typed AST expansion before OresIR/CIL at offset {tokens[i].Offset}; runtime fallback is forbidden");
         }
+    }
+
+    // Only the reserved explicit local assignment statement shape can bypass
+    // the generic macro denial. The typed Reader still checks the entire
+    // statement, target authority, expression, closing ')' and terminator.
+    // In particular a call, member, nested value or arbitrary macro remains denied.
+    private static bool IsExplicitWrappedAssignment(IReadOnlyList<Token> tokens, int bang)
+    {
+        if (bang < 2 || bang + 3 >= tokens.Count) return false;
+        var verb = tokens[bang - 1];
+        if (verb.Text != "set" || verb.Offset + verb.Text.Length != tokens[bang].Offset ||
+            tokens[bang - 2].Text is not ("{" or ";") ||
+            tokens[bang + 1].Text != "(" || tokens[bang + 3].Text != "=")
+            return false;
+        var name = tokens[bang + 2].Text;
+        return name.Length is >= 1 and <= MaxIdentifier &&
+            (Alpha(name[0]) || name[0] == '_') &&
+            name.Skip(1).All(c => Alpha(c) || Digit(c) || c == '_');
     }
 
     // A parenthesized boolean operand is not a macro splice. Permit only
@@ -172,8 +192,23 @@ public static partial class OresStructuredParser
             else if (t == "{")
             {
                 if (depth > 0) { depth--; continue; }
-                return j >= 2 && tokens[j - 1].Text is "struct" or "record" &&
-                       tokens[j - 2].Text is "infer" or "=";
+                if (j >= 2 && tokens[j - 1].Text is ("struct" or "record") &&
+                    tokens[j - 2].Text is ("infer" or "=")) return true;
+                // Only the exact local const Record initializer prefix may
+                // admit a spread through this lexical preflight. The Reader
+                // still checks the operand, shape, collisions and constness.
+                int eq = j - 1;
+                if (eq >= 0 && tokens[eq].Text == "infer") eq--;
+                if (eq < 2 || tokens[eq].Text != "=") return false;
+                int kind = eq - 2;
+                if (tokens[kind].Text == "const") return true;
+                if (tokens[kind].Text == "Record")
+                    return kind >= 1 && tokens[kind - 1].Text == "const";
+                if (tokens[kind].Text != ">") return false;
+                int open = kind - 2;
+                if (open >= 0 && tokens[open].Text == "infer") open--;
+                return open >= 2 && tokens[open].Text == "<" &&
+                    tokens[open - 1].Text == "Record" && tokens[open - 2].Text == "const";
             }
         }
         return false;
@@ -197,8 +232,8 @@ public static partial class OresStructuredParser
     public static StructuredProgram ParseStrictConditionals(string source)
         => ParseCore(source, null, strictConditionals: true).Program;
 
-    internal static StructuredProgram ParseProduction(string source)
-        => ParseCore(source, null, productionGuard: true).Program;
+    internal static StructuredProgram ParseProduction(string source, bool allowDeferredStdout = false)
+        => ParseCore(source, null, productionGuard: true, allowDeferredStdout: allowDeferredStdout).Program;
 
     internal static bool HasGuardToken(string source)
         => HasStructuredFeatureToken(source, guardOnly: true);
@@ -210,13 +245,30 @@ public static partial class OresStructuredParser
         try
         {
             string previous = "", beforePrevious = "";
+            bool inOrdinaryReturn = false;
+            int braceDepth = 0, topLevelFunctions = 0;
             while (lexer.Read() is { Text.Length: > 0 } token)
             {
                 if (token.Text == "guard") return true;
                 if (guardOnly) continue;
-                if (token.Text is "/" or "Option" or "Some" or "None" or "Result" or "trap" or "trap!" or "throw" or "throw!" or
-                    "panic" or "panic!" or "raise" or "raise!" or "match" ||
+                // A closed multi-function source needs the verified CFG method
+                // table even when its bodies contain only scalar expressions.
+                // The lexer excludes comments and the full parser remains the
+                // admission authority; never route by a substring in a body.
+                if (token.Text == "{") braceDepth++;
+                else if (token.Text == "}") braceDepth--;
+                else if (braceDepth == 0 && token.Text == "fnc" && ++topLevelFunctions == 2)
+                    return true;
+                if (token.Text is "^?" or "return?" or "^?=" or "return?=" or "begin") return true;
+                // An ordinary return with a ternary must also take the checked CFG
+                // route. Do not classify optional type punctuation outside returns.
+                if (token.Text is ";" or "{" or "}") inOrdinaryReturn = false;
+                if (token.Text is "return" or "^") inOrdinaryReturn = true;
+                else if (inOrdinaryReturn && token.Text == "?") return true;
+                if (token.Text is "/" or "Array" or "Option" or "Some" or "None" or "Result" or "trap" or "trap!" or "throw" or "throw!" or
+                    "panic" or "panic!" or "raise" or "raise!" or "match" or "if" or "ifnot" or "unless" or "while" ||
                     (previous == "sync" && token.Text == "task") ||
+                    (beforePrevious == "fnc" && token.Text == "<") ||
                     (beforePrevious == "Integer" && previous == "." && token.Text is "rem" or "mod"))
                     return true;
                 beforePrevious = previous;
@@ -256,6 +308,9 @@ public static partial class OresStructuredParser
             // Import discovery and structured parser must share the same raw-source rule.
             if (source[i] == (char)0x001b || source[i] == (char)0x007f)
                 throw new FormatException($"Source contains terminal control at offset {i}");
+            if (source[i] is '\u061c' or '\u200e' or '\u200f' or
+                >= '\u202a' and <= '\u202e' or >= '\u2066' and <= '\u2069')
+                throw new FormatException($"Source contains bidirectional Unicode control at offset {i}");
             if (char.IsHighSurrogate(source[i]))
             {
                 if (++i >= source.Length || !char.IsLowSurrogate(source[i]))
@@ -317,13 +372,14 @@ public static partial class OresStructuredParser
         string frozenMethodPrefix = "", Func<string,string,StructuredFunction>? frozenResolve = null,
         bool productionGuard = false,
         Func<string,string,Func<string,StructuredFunction>>? frozenNamespaceResolve = null,
-        bool strictConditionals = false)
+        bool strictConditionals = false, bool allowDeferredStdout = false)
     {
         ValidateSourceInput(source);
         ActorPubSubSourceAdmission.RejectUnsupported(source);
         // No structural match lowering or readonly shape metadata in scalar CIL yet.
         StructuralShapeAdmission.RejectUnsupportedPatterns(source, allowCompileTimeRows: true);
-        var lexer = new Lexer(source, linking is not null || frozenNamespace is not null);
+        var lexer = new Lexer(source, linking is not null || frozenNamespace is not null,
+            allowStaticTupleProjection: linking is null && frozenNamespace is null);
         var tokens = new List<Token>();
         // Distinguish a forbidden local nominal declaration from an
         // unsupported top-level class/actor before either reaches lowering.
@@ -332,6 +388,23 @@ public static partial class OresStructuredParser
         while (true)
         {
             var token = lexer.Read();
+            // Protocol declarations are not executable in the shipping NativeAOT scalar profile.
+            // Recognize tokens, never comments or quoted source. Reject before body lowering.
+            if (token.Text == "protocol" && tokens.Count > 0 &&
+                (tokens[^1].Text == "define" ||
+                 (tokens[^1].Text == "pub" && tokens.Count > 1 && tokens[^2].Text == "define")))
+                throw new FormatException(
+                    $"E_PROTOCOL_RUNTIME_UNSUPPORTED: typed protocol authority and correlated reply lowering are not verified in .NET NativeAOT at offset {token.Offset}");
+            // Probe only direct top-level nominal struct declaration headers.
+            // Expression-level with retains its original lexical gate.
+            if (braceDepth == 0 && token.Text == "struct" && tokens.Count >= 3 &&
+                tokens[^3].Text == "type" && IsSimpleNominalWord(tokens[^2].Text) &&
+                tokens[^1].Text == "=")
+                RejectAttachedStructTarget(source, token.Offset, tokens[^2].Text);
+            if (braceDepth == 0 && token.Text == "{" && tokens.Count >= 3 &&
+                tokens[^3].Text == "define" && tokens[^2].Text == "struct" &&
+                IsSimpleNominalWord(tokens[^1].Text))
+                RejectAttachedStructTarget(source, token.Offset, tokens[^1].Text, startAtBrace: true);
             // Comments and trivia are already stripped by this Lexer. Deny
             // namespace member access until ETS/pg isolation, ownership,
             // generational table handles and mailbox ingress exist in Native AOT.
@@ -571,7 +644,9 @@ public static partial class OresStructuredParser
             string next = tokens[i + 1].Text;
             // Frozen package providers retain the prior closed scalar boundary.
             // Standalone task/guard/match support is not an imported ABI grant.
-            if (frozenNamespace is not null && word is ("guard" or "match" or "susp"))
+            if (frozenNamespace is not null && word == "suspends")
+                throw new FormatException($"E_SUSPENDS_UNSUPPORTED: frozen provider requires closed scalar lowering at offset {tokens[i].Offset}");
+            if (frozenNamespace is not null && word is ("guard" or "match" or "^?" or "return?" or "^?=" or "return?="))
                 throw new FormatException($"E_UNSUPPORTED: frozen provider requires closed scalar lowering at offset {tokens[i].Offset}");
             // Compiler-owned lexical recognition: the Java/LLVM canonical
             // telemetry scope must not accidentally become an ordinary scalar
@@ -621,8 +696,15 @@ public static partial class OresStructuredParser
                 tokens[i + 2].Text == "of" &&
                 tokens[i].Text is "Tuple" or "Map" or "List" or
                     "Vector" or "Set" or "Entry" or "Pair" or "Record")
-                throw new FormatException(
+            {
+                bool localPair = tokens[i].Text == "Pair" && linking is null &&
+                    frozenNamespace is null && i >= 3 && i + 3 < tokens.Count &&
+                    tokens[i - 3].Text == "const" &&
+                    PortableUnicodeIdentifier.IsName(tokens[i - 2].Text) &&
+                    tokens[i - 1].Text == "=" && tokens[i + 3].Text == "(";
+                if (!localPair) throw new FormatException(
                     $"E_COLLECTION_FACTORY_UNSUPPORTED: {tokens[i].Text}.of requires typed product/collection CFG and NativeAOT CIL lowering at offset {tokens[i].Offset}");
+            }
             if (tokens[i].Text == "~" && i + 1 < tokens.Count &&
                 tokens[i + 1].Text is "tuple" or "map" or "array" or "list" or
                     "vector" or "set" or "entry" or "pair" or "record" or
@@ -640,13 +722,116 @@ public static partial class OresStructuredParser
                     $"Tuple-v2 explicit spread requires single-evaluation checked lowering at offset {tokens[i].Offset}");
         }
         RejectUnsupportedMacros(tokens);
-        var reader = new Reader(tokens, linking, productionGuard: productionGuard,
-            strictConditionals: strictConditionals);
+        if (linking is null && frozenNamespace is null && !strictConditionals)
+            tokens = ScheduleClosedScalarCallables(tokens);
+        var reader = new Reader(tokens, linking, sourceText: source, productionGuard: productionGuard,
+            strictConditionals: strictConditionals, allowDeferredStdout: allowDeferredStdout);
         if (frozenNamespace is not null)
             return reader.ReadFrozenNamespace(frozenNamespace, frozenExports!, frozenMethodPrefix, frozenResolve, frozenNamespaceResolve);
         return linking is null
             ? new StructuredLinkedUnit(reader.ReadProgram(), null, new Dictionary<string, StructuredFunction>())
             : reader.ReadLinkedUnit();
+    }
+
+    // Only the closed ordinary int callable profile is scheduled here.
+    // All declarations and expressions are still checked by Reader. Keep
+    // original tokens (including source offsets) and preserve the old path
+    // for other syntax, already-ordered declarations and linked providers.
+    private static List<Token> ScheduleClosedScalarCallables(List<Token> tokens)
+    {
+        var declarations = new List<(string Name, int Start, int Body, int End, int NameAt)>();
+        int p = 0;
+        bool Is(int i, string text) => i < tokens.Count && tokens[i].Text == text;
+        bool Take(string text) { if (!Is(p, text)) return false; ++p; return true; }
+        bool Identifier(int i)
+        {
+            if (i >= tokens.Count) return false;
+            string name = tokens[i].Text;
+            return name.Length is >= 1 and <= MaxIdentifier &&
+                (Alpha(name[0]) || name[0] == '_') &&
+                name.Skip(1).All(c => Alpha(c) || Digit(c) || c == '_');
+        }
+        while (!Is(p, ""))
+        {
+            if (declarations.Count >= MaxHelpers + 1) return tokens;
+            int start = p;
+            bool exposed = Take("pub");
+            if (!Take("fnc") || !Identifier(p)) return tokens;
+            int nameAt = p;
+            string name = tokens[p++].Text;
+            if (exposed && name != "main") return tokens;
+            if (!Take("(")) return tokens;
+            int arity = 0;
+            if (!Take(")"))
+            {
+                while (true)
+                {
+                    if (++arity > MaxParameters || !Take("int") || !Identifier(p)) return tokens;
+                    ++p;
+                    if (Take(")")) break;
+                    if (!Take(",")) return tokens;
+                }
+            }
+            if (name == "main" && arity != 0) return tokens;
+            if (!Take(":") || !Take("int") || !Take("{") || !Take("return")) return tokens;
+            int body = p;
+            while (!Is(p, ";"))
+            {
+                if (p >= tokens.Count) return tokens;
+                string word = tokens[p].Text;
+                // Restrict new admission to ordinary scalar expressions.
+                if (!Identifier(p) && !word.All(Digit) &&
+                    word is not ("(" or ")" or "+" or "-" or "*" or ",")) return tokens;
+                if (word.Length == 0) return tokens;
+                ++p;
+            }
+            if (p == body || !Take(";") || !Take("}")) return tokens;
+            declarations.Add((name,start,body,p,nameAt));
+        }
+        if (declarations.Count < 2) return tokens;
+        var byName = new Dictionary<string,int>(StringComparer.Ordinal);
+        for (int i = 0; i < declarations.Count; ++i)
+            if (!byName.TryAdd(declarations[i].Name,i))
+                throw new FormatException($"Duplicate typed helper at offset {tokens[declarations[i].NameAt].Offset}");
+        if (!byName.TryGetValue("main",out int main)) return tokens;
+        var deps = declarations.Select(_ => new HashSet<int>()).ToArray();
+        for (int i = 0; i < declarations.Count; ++i)
+            for (int j = declarations[i].Body; j + 1 < declarations[i].End; ++j)
+                if (Is(j+1,"(") && byName.TryGetValue(tokens[j].Text,out int d))
+                {
+                    if (d == main) throw new FormatException($"Entry is not a helper at offset {tokens[j].Offset}");
+                    deps[i].Add(d);
+                }
+        var reachable = new HashSet<int>{main};
+        var work = new Queue<int>(); work.Enqueue(main);
+        while (work.Count != 0)
+            foreach (int d in deps[work.Dequeue()])
+                if (reachable.Add(d)) work.Enqueue(d);
+        for (int i = main+1; i < declarations.Count; ++i)
+            if (!reachable.Contains(i))
+                throw new FormatException($"Unrelated trailing callable at offset {tokens[declarations[i].Start].Offset}");
+        if (main == declarations.Count-1 && Enumerable.Range(0,declarations.Count).All(i => deps[i].All(d => d<i)))
+            return tokens;
+        var done = new HashSet<int>();
+        var ordered = new List<Token>(tokens.Count);
+        for (int count=0; count<declarations.Count-1; ++count)
+        {
+            int next = -1;
+            for (int i=0;i<declarations.Count;++i)
+                if (i!=main && !done.Contains(i) && deps[i].All(done.Contains) &&
+                    (next<0 || StringComparer.Ordinal.Compare(declarations[i].Name,declarations[next].Name)<0))
+                    next=i;
+            if (next<0)
+                throw new FormatException($"Recursive typed helper dependency at offset {tokens[declarations.First(d => d.Name != "main" && !done.Contains(byName[d.Name])).NameAt].Offset}");
+            done.Add(next);
+            var d=declarations[next];
+            ordered.AddRange(tokens.GetRange(d.Start,d.End-d.Start));
+        }
+        var entry=declarations[main];
+        ordered.AddRange(tokens.GetRange(entry.Start,entry.End-entry.Start));
+        ordered.Add(tokens[^1]);
+        if (ordered.Count != tokens.Count) throw new InvalidOperationException("Callable schedule lost tokens");
+        return ordered;
     }
 
     // Inline tasks still reject await. Other immediate candidates must pass
@@ -735,6 +920,7 @@ public static partial class OresStructuredParser
                 }
                 int cursor = member;
                 if (tokens[cursor].Text is "pub" or "private") cursor++;
+                bool obsoleteMethodIntroducer = false;
                 bool staticMethod = cursor < tokens.Count &&
                     tokens[cursor].Text == "static";
                 if (staticMethod)
@@ -749,9 +935,18 @@ public static partial class OresStructuredParser
                     }
                     cursor++;
                 }
-                else if (cursor < tokens.Count &&
-                    (tokens[cursor].Text is "mtd" or "method" or "fnc"))
+                else if (cursor < tokens.Count && tokens[cursor].Text == "fnc")
+                    cursor++; // compatibility introducer, never a callable name
+                else if (cursor + 2 < tokens.Count &&
+                    (tokens[cursor].Text is "mtd" or "method") &&
+                    IsSimpleNominalWord(tokens[cursor + 1].Text) &&
+                    tokens[cursor + 2].Text == "(")
+                {
+                    // Inspect a complete declaration before diagnosing the obsolete marker.
+                    // A callable literally named method() is not an introducer.
+                    obsoleteMethodIntroducer = tokens[cursor].Text == "method";
                     cursor++;
+                }
                 if (cursor < tokens.Count && tokens[cursor].Text == "constructor")
                 {
                     // Constructors do not occupy ordinary method slots.
@@ -808,6 +1003,8 @@ public static partial class OresStructuredParser
                     member++;
                     continue;
                 }
+                if (obsoleteMethodIntroducer)
+                    throw new FormatException($"Obsolete method introducer; use mtd at offset {tokens[member].Offset}");
                 try
                 {
                     slots.DeclareLowered(owner, name, checked(values + (staticMethod ? 0 : 1)),
@@ -913,18 +1110,38 @@ public static partial class OresStructuredParser
         return false;
     }
 
-    private readonly record struct Token(string Text, int Offset);
-    private sealed class Lexer(string source, bool moduleMode = false)
+    private readonly record struct Token(string Text, int Offset, bool NewlineBefore = false);
+    private sealed class Lexer(string source, bool moduleMode = false,
+        bool allowStaticTupleProjection = false, bool attachedStructTarget = false, bool ownedUnwind = false)
     {
         private int index;
         private bool previousWasWith;
         private bool previousWasString;
         private bool previousWasSync;
+        private string previousToken = "", beforePreviousToken = "";
+        private readonly Queue<string> recentTokens = new();
+        private void Remember(string word)
+        {
+            if (recentTokens.Count == 5) recentTokens.Dequeue();
+            recentTokens.Enqueue(word);
+        }
+        private bool insideBooleanLiteralPack;
+        private bool insideConditionalSelectorList;
+        private bool previousWasConst;
+        private bool sawTupleDeclaration;
+        private bool sawPatternDeclaration;
+        private int patternBracketDepth;
+        private bool scalarAliasLexicalCandidate;
         public Token Read()
         {
+            bool newlineBefore = false;
             while (index < source.Length)
             {
-                if (char.IsWhiteSpace(source[index])) { index++; continue; }
+                if (char.IsWhiteSpace(source[index]))
+                {
+                    newlineBefore |= source[index] is '\n' or '\r';
+                    index++; continue;
+                }
                 if (source[index] == '/' && index + 1 < source.Length &&
                     source[index + 1] == '/')
                 {
@@ -971,13 +1188,69 @@ public static partial class OresStructuredParser
             bool precededByString = previousWasString;
             previousWasWith = false;
             previousWasString = false;
-            if (precededByWith && ch == '{')
+            // The only newly admitted with prefix is a local scalar const
+            // binding. All other uses keep the existing lexer denial.
+            var withPrefix = precededByWith && ch == '{' ? recentTokens.ToArray() : Array.Empty<string>();
+            bool scalarWith = !moduleMode && withPrefix.Length == 5 &&
+                withPrefix[0] == "const" && withPrefix[2] == "=" &&
+                PortableUnicodeIdentifier.IsName(withPrefix[1]) &&
+                PortableUnicodeIdentifier.IsName(withPrefix[3]) && withPrefix[4] == "with";
+            if (precededByWith && ch == '{' && !attachedStructTarget && !scalarWith)
                 throw new FormatException(
                     $"WITH_BACKEND_UNSUPPORTED: immutable with requires checked rt copy/take, "
                     + $"owned field layout/drop and Native AOT reconstruction at offset {index}");
             // Keep safe-collection denial from current main in the separate
             // structured/linked parser, including when Option<int> is enabled.
-            SafeCollectionSourceAdmission.RejectUnverifiedBracket(ch, offset);
+            // Only standalone source following a lexical const Tuple declaration
+            // may defer bracket admission to the verified static projection reader.
+            // Brackets remain denied everywhere except the tightly scoped
+            // named Boolean literal pack. Reader independently validates
+            // the intrinsic identity, types, arity and literal-only shape.
+            bool booleanPackBracket = false;
+            if (ch == '[' && !insideBooleanLiteralPack && previousToken == "(" &&
+                beforePreviousToken is ("And" or "Or" or "Xor"))
+            {
+                insideBooleanLiteralPack = true;
+                booleanPackBracket = true;
+            }
+            else if (ch == ']' && insideBooleanLiteralPack)
+            {
+                insideBooleanLiteralPack = false;
+                booleanPackBracket = true;
+            }
+            // Only the standalone reader owns the final per-offset proof.
+            // Lexically admit candidate pattern brackets, not general arrays.
+            bool patternBracket = false;
+            if (allowStaticTupleProjection && ch == '[' &&
+                (patternBracketDepth > 0 || previousToken == "in" ||
+                 previousToken == "Pattern" && beforePreviousToken == "const" ||
+                 sawPatternDeclaration && previousToken == "="))
+            {
+                if (++patternBracketDepth > 32)
+                    throw new FormatException($"Pattern bracket nesting limit at offset {offset}");
+                patternBracket = true;
+            }
+            else if (allowStaticTupleProjection && ch == ']' && patternBracketDepth > 0)
+            {
+                patternBracketDepth--;
+                patternBracket = true;
+            }
+            // Admit exactly one candidate selector bracket pair before the
+            // general collection gate; the statement reader validates its contents.
+            bool conditionalSelectorBracket = false;
+            if (!insideConditionalSelectorList && ch == '[' &&
+                previousToken is ("^?=" or "return?="))
+            {
+                insideConditionalSelectorList = true;
+                conditionalSelectorBracket = true;
+            }
+            else if (insideConditionalSelectorList && ch == ']')
+            {
+                insideConditionalSelectorList = false;
+                conditionalSelectorBracket = true;
+            }
+            if (!conditionalSelectorBracket && !patternBracket && !booleanPackBracket && !(allowStaticTupleProjection && sawTupleDeclaration))
+                SafeCollectionSourceAdmission.RejectUnverifiedBracket(ch, offset);
             // Injection changes ownership and lifetime authority. The scalar
             // CIL bootstrap cannot treat an annotation as harmless metadata.
             // Perform this check after comments have been skipped so comment
@@ -985,20 +1258,32 @@ public static partial class OresStructuredParser
             if (ch == '@')
             {
                 int nameEnd = index + 1;
-                while (nameEnd < source.Length &&
-                       (Alpha(source[nameEnd]) || Digit(source[nameEnd]) ||
-                        source[nameEnd] == '_')) nameEnd++;
+                nameEnd = PortableUnicodeIdentifier.End(source, nameEnd);
                 string name = source[(index + 1)..nameEnd];
+                if (name is "requires" or "ensures") { index++; return new Token("@", offset); }
                 if (name is "Inject" or "StateBacked" or "MutableStateContainer" or "StateContainer")
                     throw new FormatException(
                         $"STATE_INJECTION_UNSUPPORTED: @{name} requires typed container ownership, borrow checks and Native AOT lowering at offset {offset}");
+                // Only the local declaration boundary may admit a sigil.
+                if (previousToken is "{" or ";" ||
+                    (previousToken is "int" or "bool" && beforePreviousToken is "{" or ";"))
+                {
+                    beforePreviousToken = previousToken;
+                    previousToken = "@";
+                    Remember(previousToken);
+                    index++;
+                    return new Token("@", offset, newlineBefore);
+                }
                 throw new FormatException(
                     $"Annotations require verified compiler lowering at offset {offset}");
             }
             if (ch is '\'' or '"' or '\u0060')
             {
                 index = QuotedSourceSyntax.Scan(source, offset);
-                return new Token(source[offset..index], offset);
+                beforePreviousToken = previousToken;
+                previousToken = source[offset..index];
+                Remember(previousToken);
+                return new Token(previousToken, offset, newlineBefore);
             }
             if (Digit(ch))
             {
@@ -1020,20 +1305,24 @@ public static partial class OresStructuredParser
                         ((source[index + 1] == '+' || source[index + 1] == '-') &&
                           index + 2 < source.Length && Digit(source[index + 2])))) ||
                      (source[index] == 'd' && (index + 1 == source.Length ||
-                         !(char.IsLetterOrDigit(source[index + 1]) || source[index + 1] == '_')))))
+                         PortableUnicodeIdentifier.PartWidth(source, index + 1) == 0))))
                     throw new FormatException($"Floating-point/decimal literal requires typed numeric lowering at offset {offset}");
             }
-            else if (Alpha(ch) || ch == '_')
+            else if (PortableUnicodeIdentifier.StartWidth(source, index) != 0)
             {
-                do { index++; } while (index < source.Length &&
-                    (Alpha(source[index]) || Digit(source[index]) || source[index] == '_'));
+                index = PortableUnicodeIdentifier.End(source, index);
                 string word = source[offset..index];
+                if (word == "rt")
+                    ContextualTaskBoundary.RejectRemovedRtFail(source, index, offset);
+                ContextualTaskBoundary.CheckBangSeparator(source, word, index, offset);
                 if (word is "trap" or "throw" or "panic" or "raise" && index < source.Length &&
                     source[index] == '!' && (index + 1 == source.Length || source[index + 1] != '=') &&
                     !(index + 2 < source.Length && source[index + 1] == 'e' && source[index + 2] == 'q' &&
                         (index + 3 == source.Length ||
-                        !(Alpha(source[index + 3]) || Digit(source[index + 3]) || source[index + 3] == '_'))))
+                        PortableUnicodeIdentifier.PartWidth(source, index + 3) == 0)))
                     index++;
+                if (word == "nb" && StaticSelectAdmission.FollowedByRetiredSelect(source, index))
+                    throw StaticSelectAdmission.Retired(offset);
                 if (word == "select" &&
                     StaticSelectAdmission.FollowedByStaticSelect(source, offset))
                     throw StaticSelectAdmission.Unsupported(offset);
@@ -1042,16 +1331,25 @@ public static partial class OresStructuredParser
                 // backend has no typed borrow/move/share HIR, so refuse it
                 // before generic '!' or macro syntax can swallow the effect.
                 // 'copy !foo' is not an ownership prefix: the verb must touch '!'.
-                if ((word is "copy" or "take" or "borrow" or "share") &&
+                if ((word is "copy" or "take" or "move" or "borrow" or "share") &&
                     index < source.Length && source[index] == '!' &&
                     !(index + 1 < source.Length && source[index + 1] == '=') &&
                     !(index + 2 < source.Length && source[index + 1] == 'e' &&
                       source[index + 2] == 'q' &&
                       (index + 3 == source.Length ||
-                       !(char.IsLetterOrDigit(source[index + 3]) ||
-                         source[index + 3] == '_'))))
-                    throw new FormatException(
-                        $"OWNERSHIP_BANG_BACKEND_UNSUPPORTED: '{word}!' requires typed ownership and actor-arena Native AOT lowering at offset {offset}");
+                       PortableUnicodeIdentifier.PartWidth(source, index + 3) == 0)))
+                {
+                    // Only the checked structured scalar profile admits copy.
+                    // Borrow, move, share and linked-module ownership still fail closed.
+                    if (!(ownedUnwind && word == "take") && (word != "copy" || moduleMode))
+                        throw new FormatException(
+                            $"OWNERSHIP_BANG_BACKEND_UNSUPPORTED: '{word}!' requires typed ownership and actor-arena Native AOT lowering at offset {offset}");
+                    index++;
+                    if (word == "copy" && index < source.Length && source[index] == '!')
+                        index++;
+                    if (index < source.Length && source[index] == '!')
+                        throw new FormatException($"E_COPY_SYNTAX: at most two adjacent copy bangs at offset {offset}");
+                }
                 // The linked-module lexer also enforces the unsafe keyword
                 // reservation before typed module binding and CIL emission.
                 if (word == "unsafe")
@@ -1078,6 +1376,8 @@ public static partial class OresStructuredParser
             // still rejects arrow syntax outside its admitted grammar.
             else if (ch == '-' && index + 1 < source.Length &&
                      source[index + 1] == '>') index += 2;
+            else if (ch == '\u2022') index++;
+            else if (attachedStructTarget && ch == '<' && index + 1 < source.Length && source[index + 1] == '-') index += 2;
             else if (ch == '~')
                 throw new FormatException(
                     $"TILDE_AGGREGATE_BACKEND_UNSUPPORTED: typed Map/Record literals require a checked AST, key domains, ownership, transactional constructor and NativeAOT layout at offset {offset}");
@@ -1087,13 +1387,14 @@ public static partial class OresStructuredParser
             else if (ch == '^')
             {
                 // The reader admits single caret only in return position.
-                index += index + 1 < source.Length && source[index + 1] == '^' ? 2 : 1;
+                // Longest contiguous caret operator first; trivia cannot synthesize ^^=.
+                index += index + 2 < source.Length && source[index + 1] == '^' && source[index + 2] == '=' ? 3 :
+                    index + 1 < source.Length && source[index + 1] == '^' ? 2 : 1;
             }
             else if (ch == '!' && index + 2 < source.Length &&
                      source[index + 1] == 'e' && source[index + 2] == 'q' &&
                      (index + 3 == source.Length ||
-                      !(Alpha(source[index + 3]) || Digit(source[index + 3]) ||
-                        source[index + 3] == '_')))
+                      PortableUnicodeIdentifier.PartWidth(source, index + 3) == 0))
             {
                 // Contiguous AttoLang !eq alias; never split !equation.
                 // Lower into the existing static typed CIL NotEqualI64 path.
@@ -1109,14 +1410,13 @@ public static partial class OresStructuredParser
             else if (ch == '!' && index + 2 < source.Length &&
                      source[index + 1] == 'e' && source[index + 2] == 'q' &&
                      (index + 3 == source.Length ||
-                      !(char.IsLetterOrDigit(source[index + 3]) ||
-                        source[index + 3] == '_')))
+                      PortableUnicodeIdentifier.PartWidth(source, index + 3) == 0))
                 index += 3;
             else if (ch == '!' && index + 1 < source.Length &&
                      source[index + 1] == '=') index += 2;
             else if (index + 1 < source.Length &&
                 (((ch == '<' || ch == '>') && source[index + 1] == '=') ||
-                 source.Substring(index, 2) is "->" or "::" or "&&" or "||"))
+                 source.Substring(index, 2) is "->" or "=>" or "::" or ":=" or "&&" or "||"))
                 index += 2;
             // Functional value application is a checked expression operator,
             // never an actor graph or a general closure capability.
@@ -1124,18 +1424,37 @@ public static partial class OresStructuredParser
                      ((ch == '|' && source[index + 1] == '>') ||
                       (ch == '<' && source[index + 1] == '|')))
                 index += 2;
-            else if (ch == '|' && !moduleMode && !precededByString)
+            else if (ch == '|' && !moduleMode && !precededByString && !ownedUnwind && !scalarAliasLexicalCandidate)
+            {
+                // A direct file scalar denotation RHS is not a closure.
+                // Keep the lexical gate closed; only refine its diagnostic.
+                var prefix = recentTokens.ToArray();
+                if (prefix.Length == 5 && prefix[0] == "denote" && prefix[1] == "type" &&
+                    PortableUnicodeIdentifier.IsName(prefix[2]) && prefix[3] == "=")
+                    throw new FormatException(
+                        $"E_DENOTE_RHS_UNSUPPORTED: union denotation requires full type lowering at offset {offset}");
                 throw new FormatException(
                     $"Lexical captures require checked closure lowering at offset {offset}");
+            }
             // Prefix logical not already has typed boolean lowering in Unary.
             // Preserve the earlier != / !eq recognition and the separate
             // fail-closed macro and ownership admission gates.
-            else if (ch == '!') index++;
-            else if ("()+-*/{}:;=<>.,?~".IndexOf(ch) >= 0 ||
-                (ch == '|' && precededByString) ||
+            else if (ch is '!' or '¬') index++;
+            else if (ch is '⧖' or '∂') index++;
+            else if (conditionalSelectorBracket || patternBracket || booleanPackBracket || "()+-*/{}:;=<>.,?~&".IndexOf(ch) >= 0 ||
+                (ch == '|' && (precededByString || ownedUnwind || scalarAliasLexicalCandidate)) ||
+                (allowStaticTupleProjection && sawTupleDeclaration && ch is ('[' or ']')) ||
                 (moduleMode && "[]/>!|&".IndexOf(ch) >= 0)) index++;
             else throw new FormatException($"Invalid character at offset {offset}");
+            // Longest contiguous conditional-return marker; no trivia synthesis.
+            if (source[offset..index] is ("return" or "^") &&
+                index < source.Length && source[index] == '?')
+            {
+                index++;
+                if (index < source.Length && source[index] == '=') index++;
+            }
             var tokenText = source[offset..index];
+            if (tokenText is "susp" or "⧖" or "∂") tokenText = "suspends";
             if (tokenText == "import" && !moduleMode)
                 throw new FormatException("source imports require verified module graph lowering");
             if (tokenText == "enum")
@@ -1152,22 +1471,46 @@ public static partial class OresStructuredParser
                 throw new FormatException($"E_LINKED_GUEST_EFFECT_UNSUPPORTED: linked guest effect ABI is not verified at offset {offset}");
             previousWasString = tokenText is "String" or "string";
             previousWasSync = tokenText == "sync";
-            return new Token(tokenText, offset);
+            sawTupleDeclaration |= previousWasConst && tokenText == "Tuple";
+            sawPatternDeclaration |= previousWasConst && tokenText == "Pattern";
+            // A single bar is only a candidate union separator in a
+            // standalone type declaration. Reader checks exact token usage.
+            if (tokenText == ";") scalarAliasLexicalCandidate = false;
+            else if (allowStaticTupleProjection && tokenText == "type" &&
+                (previousToken.Length == 0 || previousToken == ";"))
+                scalarAliasLexicalCandidate = true;
+            previousWasConst = tokenText == "const";
+            beforePreviousToken = previousToken;
+            previousToken = tokenText;
+            Remember(tokenText);
+            return new Token(tokenText, offset, newlineBefore);
         }
     }
 
     private sealed partial class Reader(List<Token> tokens, LinkedModuleContext? linking = null,
         bool allowCoreNamespace = false, bool productionGuard = false,
-        bool strictConditionals = false)
+        bool strictConditionals = false, bool allowDeferredStdout = false, string? sourceText = null)
     {
         private sealed record LocalBinding(IrValueType Type, StructuredBindingKind Kind,
-            long? ConstantValue);
+            long? ConstantValue, string? StorageName = null);
         private readonly List<Dictionary<string, LocalBinding>> scopes = new();
         private readonly List<HashSet<string>> localTypeScopes = new();
+        // File-prefix scalar denotations use exactly the existing checked CIL
+        // type identities; no runtime type object or source-token rewrite.
+        private readonly Dictionary<string, IrValueType> scalarDenotations = new(StringComparer.Ordinal);
         // Constant scalar aggregates are compile-time values only; no hidden
         // managed object, dynamic descriptor or NativeAOT aggregate ABI.
         private sealed record StaticAggregate(ClosedAggregateShape Shape,
-            IReadOnlyDictionary<string, StructuredExpr> Values);
+            IReadOnlyDictionary<string, StructuredExpr> Values, string? Wrapper = null, string? PairKey = null);
+        private sealed record NamedAggregateType(string Wrapper, ClosedAggregateShape Shape);
+        private readonly List<Dictionary<string, NamedAggregateType>> namedAggregateScopes = new();
+
+        private NamedAggregateType? FindNamedAggregateType(string name)
+        {
+            for (int i = namedAggregateScopes.Count - 1; i >= 0; --i)
+                if (namedAggregateScopes[i].TryGetValue(name, out var type)) return type;
+            return null;
+        }
         private readonly List<Dictionary<string, StaticAggregate>> aggregateScopes = new();
         private int aggregateSentinels;
         private StaticAggregate? FindAggregate(string name)
@@ -1183,6 +1526,8 @@ public static partial class OresStructuredParser
             ? new(StringComparer.Ordinal) : new(linking.Bindings, StringComparer.Ordinal);
         private readonly Dictionary<string, StructuredFunction> exports = new(StringComparer.Ordinal);
         private readonly List<string> functionOrder = linking is null ? new() : new(linking.MethodOrder);
+        // Closed source-local single-int generic identity specialization.
+        private readonly Dictionary<string, string> scalarGenericParameters = new(StringComparer.Ordinal);
         private string? declaredModule;
         private bool namespaceHeader;
         private int index, statements, loopDepth;
@@ -1217,6 +1562,16 @@ public static partial class OresStructuredParser
             expressionHeights.Add(node, height);
             return node;
         }
+        // Signed terminal handler literals are distinct from arbitrary checked expressions.
+        private long CatchReturnLiteral(StructuredExpr expression, string diagnostic)
+        {
+            if (expression is StructuredInt integer) return integer.Value;
+            if (expression is StructuredNegate negate &&
+                negate.Value is StructuredInt magnitude && magnitude.Value >= 0)
+                return -magnitude.Value;
+            throw Error(diagnostic);
+        }
+
         private StructuredExpr CheckedNegate(int at, StructuredExpr value)
         {
             int height = Height(value) + 1;
@@ -1243,7 +1598,39 @@ public static partial class OresStructuredParser
         {
             if (depth > MaxDepth) throw Error("Structured syntax nesting exceeds limit");
         }
-        public StructuredProgram ReadProgram() => ReadDeclarations(true);
+        private readonly HashSet<int> verifiedTupleBrackets = new();
+        private readonly HashSet<int> verifiedBooleanPackBrackets = new();
+        private readonly HashSet<int> verifiedConditionalSelectorBrackets = new();
+        public StructuredProgram ReadProgram()
+        {
+            // Preserve existing standalone scalar denotations unless the file
+            // contains a Pattern declaration or a pattern-type union prefix.
+            bool patternPrelude = tokens.Any(t => t.Text == "Pattern") ||
+                tokens.TakeWhile(t => t.Text is not ("fnc" or "routine")).Any(t => t.Text == "|");
+            if (patternPrelude)
+                while (true)
+                {
+                    if (Current.Text == "const" && index + 1 < tokens.Count && tokens[index + 1].Text == "Pattern")
+                        ReadPatternConstant();
+                    else if (Current.Text == "type" && index + 3 < tokens.Count && tokens[index + 2].Text == "=" &&
+                        tokens[index + 3].Text is not ("struct" or "record"))
+                        ReadPatternTypeAlias();
+                    else break;
+                }
+            var program = ReadDeclarations(true);
+            foreach (var token in tokens)
+            {
+                if (token.Text is "[" or "]" && !verifiedTupleBrackets.Contains(token.Offset) &&
+                    !verifiedBooleanPackBrackets.Contains(token.Offset) && !verifiedPatternBrackets.Contains(token.Offset) &&
+                    !verifiedConditionalSelectorBrackets.Contains(token.Offset))
+                    SafeCollectionSourceAdmission.RejectUnverifiedBracket(token.Text[0], token.Offset);
+                if (patternTypeAliases.ContainsKey(token.Text) && !patternAliasUses.Contains(token.Offset))
+                    throw new FormatException($"PATTERN_TYPE: alias requires a resolved pattern type position at offset {token.Offset}");
+                if (patternConstants.ContainsKey(token.Text) && !patternNameUses.Contains(token.Offset))
+                    throw new FormatException($"PATTERN_ESCAPE: compile-time Pattern name cannot escape or be shadowed at offset {token.Offset}");
+            }
+            return program;
+        }
 
         internal IReadOnlyList<SourceImport> ReadImports()
         {
@@ -1507,8 +1894,74 @@ public static partial class OresStructuredParser
                 Array.AsReadOnly(functionOrder.ToArray()));
         }
 
+        private void ReadScalarDenotations(bool entry)
+        {
+            var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+            while (Take("denote"))
+            {
+                if (!entry || linking is not null || frozenProvider || declaredModule is not null || namespaceHeader)
+                    throw Error("E_DENOTE_SCOPE_UNSUPPORTED: denotation requires standalone root source");
+                if (Current.Text is "pub" or "private")
+                    throw Error("E_DENOTE_VISIBILITY_UNSUPPORTED: explicit visibility requires linked type metadata");
+                Expect("type");
+                string name = Name();
+                if (name[0] is < 'A' or > 'Z' ||
+                    name.Any(c => !(c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '_')) ||
+                    CoreTypeRegistry.Lookup(name) is not null ||
+                    CoreTypeRegistry.IsProtectedIdentity(name) ||
+                    name is "Object" or "Actor" or "ActorRef" or "ActorMail" or "Error"
+                        or "String" or "Boolean" or "Float" or "Integer" or "Record" or "Tuple"
+                        or "Array" or "List" or "Vector" or "Slice" or "Map" or "Set" or "Pair"
+                        or "Entry" or "Pointer" or "Channel" or "Future" or "Task" or "Duration"
+                        or "UUID" or "Any" or "Never" or "Sendable" or "Serializable" or "Copyable"
+                        or "DeepCopyable" or "Newable" or "Atomic" or "Mutex" or "RwLock" ||
+                    targets.ContainsKey(name))
+                    throw Error("E_DENOTE_NAME: fresh non-core uppercase type name required");
+                if (targets.Count >= 512)
+                    throw Error("E_DENOTE_LIMIT: file denotation budget exceeded");
+                Expect("=");
+                string target = Current.Text;
+                if (target is not ("int" or "bool") &&
+                    (target.Length == 0 || target[0] is < 'A' or > 'Z' ||
+                     target.Any(c => !(c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '_'))))
+                    throw Error("E_DENOTE_RHS_UNSUPPORTED: expected int, bool or scalar denotation name");
+                index++;
+                Expect(";");
+                targets.Add(name, target);
+            }
+
+            // Validate all aliases, including unused declarations, before
+            // any type enters the checked scalar CIL lowering path.
+            foreach (string name in targets.Keys)
+            {
+                if (scalarDenotations.ContainsKey(name)) continue;
+                string current = name;
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                var path = new List<string>();
+                IrValueType resolved;
+                while (true)
+                {
+                    if (current is "int" or "bool")
+                    {
+                        CoreTypeRegistry.RequireExecutableStructuredNet(current, 0);
+                        resolved = current == "int" ? IrValueType.I64 : IrValueType.Bool;
+                        break;
+                    }
+                    if (scalarDenotations.TryGetValue(current, out resolved)) break;
+                    if (!seen.Add(current))
+                        throw Error("E_DENOTE_CYCLE: cyclic type denotation " + current);
+                    if (!targets.TryGetValue(current, out string? next) || next is null)
+                        throw Error("E_DENOTE_UNKNOWN: unresolved denotation target " + current);
+                    path.Add(current);
+                    current = next;
+                }
+                foreach (string alias in path) scalarDenotations.Add(alias, resolved);
+            }
+        }
+
         private StructuredProgram ReadDeclarations(bool entry)
         {
+            ReadScalarDenotations(entry);
             // Acyclic helper declarations must precede main. The declaration
             // registry only contains *fully typechecked* earlier functions:
             // recursion, mutual recursion and forward references fail closed.
@@ -1537,18 +1990,94 @@ public static partial class OresStructuredParser
                 bool trapped = Take("trap") || Take("trap!");
                 if (Current.Text is "class" or "actor")
                     throw Error("Nominal class/actor methods require receiver-erased method slots, type/borrow checking and Native AOT CIL lowering; unsupported in .NET structured frontend");
-                if (!Take("fnc"))
+                bool ordinaryFunction = Take("fnc");
+                bool marked = ordinaryFunction;
+                if (!ordinaryFunction)
                 {
                     if (frozenProvider) throw Error("E_UNSUPPORTED: frozen provider supports ordinary root functions only");
-                    Expect("routine");
+                    marked = Take("routine");
                 }
                 int at = Current.Offset;
+                IrValueType? prefixResult = null;
+                bool wrapped = Take("<");
+                bool bare = !wrapped && Current.Text is ("int" or "bool" or "void");
+                if (wrapped || bare)
+                {
+                    if (frozenProvider && bare)
+                        throw Error("E_UNSUPPORTED: frozen provider bare prefix requires separate qualification");
+                    prefixResult = Take("void") ? IrValueType.Void : Type();
+                    if (wrapped) Expect(">");
+                    bool separator = Take("•") || Take("<-");
+                    if (!separator && Current.Text == "<" && index + 1 < tokens.Count &&
+                        tokens[index + 1].Text == "-" &&
+                        Current.Offset + 1 == tokens[index + 1].Offset)
+                    {
+                        index += 2;
+                        separator = true;
+                    }
+                    if (frozenProvider && separator)
+                        throw Error("E_UNSUPPORTED: frozen provider prefix separator requires separate qualification");
+                    if (bare && !separator)
+                        throw Error("E_RETURN_ANNOTATION: bare prefix requires contiguous <- or •");
+                }
+                else if (!marked)
+                    throw Error("Expected fnc/routine or typed return prefix");
                 string name = Name();
                 // This NativeAOT slice does not lower once-only initialization
                 // barriers. Do not silently compile a lifecycle hook into an
                 // ordinary public CIL method reachable through imports.
                 if (name == "init")
                     throw Error("module init requires once-only reachable initialization lowering");
+                if (Take("<"))
+                {
+                    if (prefixResult.HasValue)
+                        throw Error("E_GENERIC_UNSUPPORTED: angle return with generic callable binder requires checked generic result resolution");
+                    // Admit only a provably parametric identity body. No
+                    // runtime generic ABI, reflection, or erased fallback.
+                    if (!ordinaryFunction || !entry || exposed || trapped ||
+                        linking is not null || frozenProvider || declaredModule is not null ||
+                        name == "main" || visible.ContainsKey(name) ||
+                        scalarGenericParameters.Count >= 16 || functions.Count >= MaxHelpers)
+                        throw Error("E_GENERIC_UNSUPPORTED: private root identity profile required");
+                    string generic = Name();
+                    if (scalarDenotations.ContainsKey(generic) || generic == name || generic == "_" || generic == "void")
+                        throw Error("E_GENERIC_BINDER: invalid type binder");
+                    Expect(">");
+                    Expect("(");
+                    string parameter;
+                    if (Current.Text == generic &&
+                        index + 1 < tokens.Count && tokens[index + 1].Text != ":")
+                    {
+                        Expect(generic);
+                        parameter = Name();
+                    }
+                    else
+                    {
+                        parameter = Name();
+                        Expect(":");
+                        Expect(generic);
+                    }
+                    if (parameter == generic || parameter == name || parameter == "_")
+                        throw Error("E_GENERIC_BINDER: invalid value binder");
+                    Expect(")");
+                    if (!Take("->")) Expect(":");
+                    Expect(generic);
+                    Expect("{");
+                    Expect("return");
+                    Expect(parameter);
+                    Expect(";");
+                    Expect("}");
+                    var read = new StructuredRead(at, parameter, IrValueType.I64);
+                    var identity = new StructuredFunction(name,
+                        Array.AsReadOnly(new[] { new StructuredParameter(parameter, IrValueType.I64) }),
+                        IrValueType.I64, read,
+                        Array.AsReadOnly<StructuredStmt>(new StructuredStmt[] { new StructuredReturn(at, read) }));
+                    scalarGenericParameters.Add(name, generic);
+                    functions.Add(name, identity);
+                    visible.Add(name, identity);
+                    functionOrder.Add(name);
+                    continue;
+                }
                 Expect("(");
                 if (Current.Text == "(")
                     throw Error("Tuple-v2 shorthand parameter requires typed tuple ownership/ABI lowering");
@@ -1563,6 +2092,11 @@ public static partial class OresStructuredParser
                         // Both x: int and int x use the same static ABI slot.
                         // The name-level '?' in x?: int is a distinct,
                         // as-yet-unlowered omission contract, not Option<T>.
+                        bool rebind = Current.Text == "rebind" && index + 1 < tokens.Count && tokens[index + 1].Text != ":";
+                        if (rebind) index++;
+                        if (rebind && Current.Text == "mut") throw Error("PARAM_REBIND_UNSUPPORTED: mutable reference formal");
+                        if (rebind && Current.Text == "rebind" && index + 1 < tokens.Count && tokens[index + 1].Text != ":")
+                            throw Error("PARAM_REBIND_MODIFIER: duplicate rebind marker");
                         string? nameFirst = null;
                         if (index + 2 < tokens.Count &&
                             tokens[index + 1].Text == "?" &&
@@ -1579,8 +2113,10 @@ public static partial class OresStructuredParser
                         string parameter = nameFirst ?? Name();
                         if (Current.Text is "?" or "=")
                             throw Error("E_OPTIONAL_FORMAL_ABI_UNSUPPORTED: name-level '?' and parameter defaults require checked full-arity binding");
+                        if (rebind && type is not (IrValueType.I64 or IrValueType.Bool))
+                            throw Error("PARAM_REBIND_UNSUPPORTED: only copied scalar formals are admitted");
                         if (!parameterTypes.TryAdd(parameter,
-                            new LocalBinding(type, StructuredBindingKind.Val, null)))
+                            new LocalBinding(type, rebind ? StructuredBindingKind.Let : StructuredBindingKind.Val, null)))
                             throw Error("Duplicate typed helper parameter");
                         parameters.Add(new StructuredParameter(parameter, type));
                     }
@@ -1590,11 +2126,22 @@ public static partial class OresStructuredParser
                 if (parameters.Sum(p => p.Type == IrValueType.OptionI64 ? 2 : 1)
                     > OresCfgVerifier.MaxMethodParameters)
                     throw Error("E_OPTION_ABI_BUDGET: flattened parameters exceed the verified method slot limit");
-                bool arrowReturn = Take("->");
-                if (!arrowReturn) Expect(":");
-                if (Current.Text == "(")
-                    throw Error("Tuple-v2 shorthand return requires typed tuple ownership/ABI lowering");
-                IrValueType resultType = Take("void") ? IrValueType.Void : Type();
+                bool arrowReturn = false;
+                IrValueType resultType;
+                if (prefixResult is IrValueType prefix)
+                {
+                    if (Current.Text is ":" or "->")
+                        throw Error("E_RETURN_ANNOTATION: duplicate return type");
+                    resultType = prefix;
+                }
+                else
+                {
+                    arrowReturn = Take("->");
+                    if (!arrowReturn) Expect(":");
+                    if (Current.Text == "(")
+                        throw Error("Tuple-v2 shorthand return requires typed tuple ownership/ABI lowering");
+                    resultType = Take("void") ? IrValueType.Void : Type();
+                }
                 if (resultType == IrValueType.FixedArrayI64)
                     throw Error("E_ARRAY_ABI_UNSUPPORTED: fixed array method results need verified scalar layout ABI");
                 if (name == "main" && entry)
@@ -1604,7 +2151,7 @@ public static partial class OresStructuredParser
                     if (trapped || parameters.Count != 0 || resultType != IrValueType.I64)
                         throw new FormatException($"main must have signature ():int at offset {at}");
                     var (body, returns) = arrowReturn && Current.Text == "::"
-                        ? CommaBody(0) : Block(0);
+                        ? CommaBody(0) : CallableBlock(prefixResult.HasValue);
                     if (!returns) throw Error("RETURN_EXPLICIT_REQUIRED: not every main path returns int");
                     return Finish("main", body);
                 }
@@ -1619,7 +2166,7 @@ public static partial class OresStructuredParser
                 activeReturnType = resultType;
                 scopes.Add(parameterTypes);
                 var (helperBody, helperReturns) = arrowReturn && Current.Text == "::"
-                    ? CommaBody(0) : Block(0);
+                    ? CommaBody(0) : CallableBlock(prefixResult.HasValue);
                 scopes.RemoveAt(scopes.Count - 1);
                 if (!helperReturns && resultType != IrValueType.Void)
                     throw Error("RETURN_EXPLICIT_REQUIRED: not every non-void helper path returns");
@@ -1659,6 +2206,8 @@ public static partial class OresStructuredParser
             Expect("::");
             scopes.Add(new Dictionary<string, LocalBinding>(StringComparer.Ordinal));
             localTypeScopes.Add(new HashSet<string>(StringComparer.Ordinal));
+            aggregateScopes.Add(new Dictionary<string, StaticAggregate>(StringComparer.Ordinal));
+            namedAggregateScopes.Add(new Dictionary<string, NamedAggregateType>(StringComparer.Ordinal));
             var body = new List<StructuredStmt>();
             bool terminated = false;
             while (Current.Text != "end")
@@ -1668,7 +2217,7 @@ public static partial class OresStructuredParser
                 if (terminated) throw Error("Unreachable comma expression body item");
                 if (++statements > MaxStatements)
                     throw Error("Structured statement budget exceeded");
-                if (Current.Text is "let" or "val" or "const" or "int" or "bool")
+                if ((Current.Text is "let" or "val" or "const") || StartsScalarTypeFirst())
                 {
                     bool previous = commaBindingTerminator;
                     commaBindingTerminator = true;
@@ -1725,22 +2274,52 @@ public static partial class OresStructuredParser
             Expect("end");
             scopes.RemoveAt(scopes.Count - 1);
             localTypeScopes.RemoveAt(localTypeScopes.Count - 1);
+            aggregateScopes.RemoveAt(aggregateScopes.Count - 1);
+            namedAggregateScopes.RemoveAt(namedAggregateScopes.Count - 1);
             if (!terminated) throw Error("Non-void comma body requires terminal expression");
             return (Array.AsReadOnly(body.ToArray()), true);
         }
 
-        private (IReadOnlyList<StructuredStmt> Body, bool Returns) Block(int depth)
+        private (IReadOnlyList<StructuredStmt> Body, bool Returns) CallableBlock(bool prefixResult)
+        {
+            if (Current.Text != "begin") return Block(0);
+            string text = sourceText ?? throw Error("E_RETURN_FIRST_BEGIN: source text required");
+            if (!prefixResult || linking is not null || frozenProvider)
+                throw Error("E_RETURN_FIRST_BEGIN: standalone typed prefix required");
+            var begin = Current;
+            var preceding = tokens[index - 1];
+            bool LineBreak(int from, int to)
+            {
+                for (int i = from; i < to; ++i)
+                    if (text[i] is '\n' or '\r' or '\u0085' or '\u2028' or '\u2029') return true;
+                return false;
+            }
+            if (!LineBreak(preceding.Offset + preceding.Text.Length, begin.Offset))
+                throw Error("E_RETURN_FIRST_BEGIN: begin must start on the next line");
+            if (index + 1 >= tokens.Count ||
+                !LineBreak(begin.Offset + begin.Text.Length, tokens[index + 1].Offset))
+                throw Error("E_RETURN_FIRST_BEGIN: begin must be alone on its line");
+            var result = Block(0, "begin", "end");
+            if (!Take(".")) Take(";");
+            return result;
+        }
+
+        private (IReadOnlyList<StructuredStmt> Body, bool Returns) Block(int depth,
+            string opening = "{", string closing = "}")
         {
             Budget(depth);
-            Expect("{");
+            Expect(opening);
             scopes.Add(new Dictionary<string, LocalBinding>(StringComparer.Ordinal));
             localTypeScopes.Add(new HashSet<string>(StringComparer.Ordinal));
             aggregateScopes.Add(new Dictionary<string, StaticAggregate>(StringComparer.Ordinal));
+            namedAggregateScopes.Add(new Dictionary<string, NamedAggregateType>(StringComparer.Ordinal));
             var body = new List<StructuredStmt>();
             bool terminated = false;
-            while (Current.Text != "}")
+            while (Current.Text != closing)
             {
                 if (Current.Text.Length == 0) throw Error("Unterminated block");
+                if (closing == "done" && Current.Text is ("}" or "else" or "fi" or "end"))
+                    throw Error("Unterminated keyword while: expected 'done'");
                 if (terminated) throw Error("Unreachable statement");
                 if (++statements > MaxStatements)
                     throw Error("Structured statement budget exceeded");
@@ -1748,10 +2327,11 @@ public static partial class OresStructuredParser
                 body.Add(statement);
                 terminated = returns;
             }
-            Expect("}");
+            Expect(closing);
             scopes.RemoveAt(scopes.Count - 1);
             localTypeScopes.RemoveAt(localTypeScopes.Count - 1);
             aggregateScopes.RemoveAt(aggregateScopes.Count - 1);
+            namedAggregateScopes.RemoveAt(namedAggregateScopes.Count - 1);
             return (Array.AsReadOnly(body.ToArray()), terminated);
         }
         // The existing bracketed CFG path remains available. Canonical ores.core
@@ -1762,6 +2342,8 @@ public static partial class OresStructuredParser
             Budget(depth);
             scopes.Add(new Dictionary<string, LocalBinding>(StringComparer.Ordinal));
             localTypeScopes.Add(new HashSet<string>(StringComparer.Ordinal));
+            aggregateScopes.Add(new Dictionary<string, StaticAggregate>(StringComparer.Ordinal));
+            namedAggregateScopes.Add(new Dictionary<string, NamedAggregateType>(StringComparer.Ordinal));
             var body = new List<StructuredStmt>();
             bool terminated = false;
             while (Current.Text is not ("else" or "fi"))
@@ -1771,12 +2353,14 @@ public static partial class OresStructuredParser
                 if (terminated) throw Error("Unreachable statement");
                 if (++statements > MaxStatements)
                     throw Error("Structured statement budget exceeded");
-                var (statement, returns) = Statement(depth + 1, outerElse);
+                var (statement, returns) = Statement(depth + 1, outerElse, keywordArm: true);
                 body.Add(statement);
                 terminated = returns;
             }
             scopes.RemoveAt(scopes.Count - 1);
             localTypeScopes.RemoveAt(localTypeScopes.Count - 1);
+            aggregateScopes.RemoveAt(aggregateScopes.Count - 1);
+            namedAggregateScopes.RemoveAt(namedAggregateScopes.Count - 1);
             return (Array.AsReadOnly(body.ToArray()), terminated);
         }
 
@@ -1789,6 +2373,7 @@ public static partial class OresStructuredParser
             scopes.Add(new Dictionary<string, LocalBinding>(StringComparer.Ordinal));
             localTypeScopes.Add(new HashSet<string>(StringComparer.Ordinal));
             aggregateScopes.Add(new Dictionary<string, StaticAggregate>(StringComparer.Ordinal));
+            namedAggregateScopes.Add(new Dictionary<string, NamedAggregateType>(StringComparer.Ordinal));
             try
             {
                 var body = new List<StructuredStmt>();
@@ -1812,13 +2397,444 @@ public static partial class OresStructuredParser
                 scopes.RemoveAt(scopes.Count - 1);
                 localTypeScopes.RemoveAt(localTypeScopes.Count - 1);
                 aggregateScopes.RemoveAt(aggregateScopes.Count - 1);
+                namedAggregateScopes.RemoveAt(namedAggregateScopes.Count - 1);
             }
         }
 
-        private (StructuredStmt Statement, bool Returns) Statement(int depth, bool outerElse = false)
+        // Type-first aggregate binder, limited to the existing checked scalar
+        // structured CIL profile. Tuple slots use decimal keys internally;
+        // their wrapper kind is separate from Record and struct.
+        private bool StartsNamedAggregate()
+        {
+            if (Current.Text != "const" || index + 3 >= tokens.Count) return false;
+            string kind = tokens[index + 1].Text;
+            if (kind is not ("Record" or "Tuple" or "struct"))
+            {
+                if (tokens[index + 2].Text != "=") return false;
+                if (tokens[index + 3].Text == "{") return true;
+                if (tokens[index + 3].Text == "." && index + 4 < tokens.Count && tokens[index + 4].Text == "{") return true;
+                if (index + 5 < tokens.Count && tokens[index + 4].Text == "with" && tokens[index + 5].Text == "{") return true;
+                // Do not reinterpret an ordinary grouped scalar expression.
+                return tokens[index + 3].Text == "(" &&
+                    (tokens[index + 4].Text is (")" or ":") ||
+                     index + 5 < tokens.Count && tokens[index + 5].Text is (":" or "=" or ":="));
+            }
+            if (tokens[index + 2].Text == "<") return true;
+            return index + 4 < tokens.Count && tokens[index + 3].Text == "=" &&
+                (kind == "Record" ? (tokens[index + 4].Text is ("{" or "(") ||
+                    tokens[index + 4].Text == "." && index + 5 < tokens.Count && tokens[index + 5].Text == "{")
+                    : tokens[index + 4].Text == (kind == "struct" ? "{" : "("));
+        }
+
+        // Aggregate names are erased by static scalar lowering. Do not let
+        // this path accept language keywords that the ordinary parser rejects
+        // (or that belong to unsupported statement forms).
+        private string NamedAggregateIdentifier(bool typeAlias = false)
+        {
+            string name = Current.Text;
+            if (name is "infer" or "unsafe" or "sync" or "task" or "pipe" or "rpipe"
+                or "def" or "namespace" or "contract" or "conforms" or "interface"
+                or "trait" or "types" or "typeof" or "abstract" or "extends" or "implements"
+                or "impl" or "using" or "pure" or "suspends" or "generator" or "yield"
+                or "nlex" or "begin" or "self" or "super" or "static" or "private" or "mut"
+                or "then" or "elif" or "elseif" or "done" or "for" or "of" or "block"
+                or "switch" or "maybe" or "matches" or "over" or "default" or "recover"
+                or "defer" or "persistent" or "durable" or "shared" or "untrusted"
+                or "spawn" or "stop" or "rt" or "await" or "nb" or "cb" or "select"
+                or "readch" or "writech" or "eq" or "neq" or "null" or "void"
+                or "obj" or "arr" or "cpu" or "gpu" or "quantum")
+                throw Error("E_TYPE_NAME: reserved aggregate identifier");
+            if (typeAlias && (CoreTypeRegistry.Lookup(name) is not null ||
+                CoreTypeRegistry.IsProtectedIdentity(name) ||
+                name is "Record" or "Tuple" or "Pointer" or "ActorRef" or "ActorMail"
+                    or "ReadLoan" or "WriteLoan" or "AtomicInt" or "AtomicBool"
+                    or "RwLock" or "Mutex" or "boolean"))
+                throw Error("E_TYPE_NAME: compiler-owned aggregate type name");
+            return Name();
+        }
+
+        private (StructuredStmt Statement, bool Returns) NamedAggregate(int depth, int at)
+        {
+            Expect("const");
+            bool explicitWrapper = Current.Text is "Record" or "Tuple" or "struct";
+            string wrapper = explicitWrapper ? Current.Text : "Record";
+            if (explicitWrapper) index++;
+            string? alias = null;
+            bool introduce = false;
+            NamedAggregateType? expected = null;
+            if (Take("<"))
+            {
+                introduce = Take("infer");
+                alias = NamedAggregateIdentifier(typeAlias: true);
+                if (alias is "infer" or "Record" or "Tuple" or "Map" or "Set" or "String" or "string"
+                    or "Integer" or "Bool" or "Any" or "Unknown" or "void" or "null" or "self"
+                    or "List" or "Vector" or "Slice" or "Pair" or "Entry" or "Future" or "Channel")
+                    throw Error("E_TYPE_NAME: reserved aggregate alias");
+                Expect(">");
+                expected = FindNamedAggregateType(alias);
+                if (introduce && (expected is not null || scalarDenotations.ContainsKey(alias) ||
+                    localTypeScopes.Any(scope => scope.Contains(alias))))
+                    throw Error("E_DUPLICATE_TYPE: inferred aggregate alias already declared");
+                if (!introduce && expected is not null && expected.Wrapper != wrapper)
+                    throw Error("E_AGGREGATE_KIND: incompatible named aggregate");
+            }
+            string rowName = NamedAggregateIdentifier();
+            if (scopes.Any(scope => scope.ContainsKey(rowName)) ||
+                aggregateScopes.Any(scope => scope.ContainsKey(rowName)))
+                throw Error("Duplicate aggregate binding");
+            Expect("=");
+            if (Take("infer"))
+            {
+                if (wrapper != "Record" || alias is null || introduce)
+                    throw Error("E_TYPE_INFER_AMBIGUOUS: infer requires Record<T>");
+                if (expected is null)
+                {
+                    if (scopes.Any(scope => scope.ContainsKey(alias)) ||
+                        aggregateScopes.Any(scope => scope.ContainsKey(alias)) ||
+                        localTypeScopes.Any(scope => scope.Contains(alias)) || alias == rowName)
+                        throw Error("E_DUPLICATE_TYPE: inferred aggregate alias collides");
+                    introduce = true;
+                }
+            }
+            if (alias is not null && !introduce && expected is null)
+                throw Error("E_UNKNOWN_TYPE: missing inferred aggregate alias");
+            if (introduce && (alias == rowName || scopes.Any(scope => scope.ContainsKey(alias!)) ||
+                aggregateScopes.Any(scope => scope.ContainsKey(alias!))))
+                throw Error("E_DUPLICATE_TYPE: inferred aggregate alias collides");
+            StaticAggregate? withBase = null;
+            if (wrapper == "Record" && index + 1 < tokens.Count && tokens[index + 1].Text == "with")
+            {
+                string originName = NamedAggregateIdentifier();
+                Expect("with");
+                withBase = FindAggregate(originName);
+                if (withBase is null || withBase.Shape.Kind != ClosedAggregateKind.ReadonlyRecord ||
+                    withBase.Wrapper is ("Tuple" or "Pair") || scopes.Any(scope => scope.ContainsKey(originName)) ||
+                    withBase.Values.Values.Any(v => v is not StructuredInt and not StructuredBool))
+                    throw Error("WITH_BACKEND_UNSUPPORTED: E_RECORD_WITH: requires earlier immutable scalar Record");
+                if (Current.Text != "{") throw Error("E_RECORD_WITH: expected braces");
+            }
+            bool dottedRecord = wrapper == "Record" && Current.Text == "." && index + 1 < tokens.Count && tokens[index + 1].Text == "{";
+            if (dottedRecord) Expect(".");
+            if (!explicitWrapper && Current.Text == "(")
+            {
+                if (tokens[index + 1].Text == ")") wrapper = "Tuple";
+                else if (tokens[index + 1].Text == ":") { /* explicit marked Record */ }
+                else if (tokens[index + 2].Text == ":=")
+                    throw Error("E_PAIR_UNSUPPORTED: grouped Pair and Tuple of Pairs require nominal product lowering");
+                else if (tokens[index + 2].Text != ":")
+                    throw Error("E_RECORD_CONTEXT: inferred parenthesized Record fields require colon");
+            }
+            string open = wrapper == "struct" || (wrapper == "Record" && Current.Text == "{") ? "{" : "(";
+            string close = open == "{" ? "}" : ")";
+            Expect(open);
+            bool recordMarker = false;
+            if (wrapper == "Record" && Current.Text == ":" &&
+                index + 1 < tokens.Count && (tokens[index + 1].Text == "," || tokens[index + 1].Text == close))
+            {
+                Expect(":");
+                recordMarker = true;
+                if (Take(",") && Current.Text == close)
+                    throw Error("E_LITERAL_KIND: empty marked Record cannot have a comma");
+            }
+            var plan = new ClosedAggregateSpreadPlan(wrapper == "struct"
+                ? ClosedAggregateKind.ExactStruct : ClosedAggregateKind.ReadonlyRecord);
+            var values = new Dictionary<string, StructuredExpr>(StringComparer.Ordinal);
+            var explicitFields = new HashSet<string>(StringComparer.Ordinal);
+            var overlap = new HashSet<string>(StringComparer.Ordinal);
+            if (withBase is not null)
+            {
+                plan.AddCheckedSpread(withBase.Shape);
+                foreach (var entry in withBase.Values) values.Add(entry.Key, entry.Value);
+            }
+            int entries = 0;
+            if (Current.Text == close && !explicitWrapper && wrapper == "Record" && !recordMarker && !dottedRecord)
+                throw Error("E_EMPTY_AGGREGATE: untyped empty braces are ambiguous");
+            if (Current.Text == close && wrapper == "struct")
+                throw Error("E_EMPTY_AGGREGATE: empty Struct is not admitted in this scalar profile");
+            while (Current.Text != close)
+            {
+                if (++entries > 64) throw Error("AGGREGATE_FIELD_BUDGET");
+                if (wrapper == "Record" && open == "{" && Take("."))
+                {
+                    Expect("."); Expect(".");
+                    string originName = NamedAggregateIdentifier();
+                    var origin = FindAggregate(originName);
+                    if (origin is null || scopes.Any(scope => scope.ContainsKey(originName)) || origin.Shape.Kind != ClosedAggregateKind.ReadonlyRecord ||
+                        origin.Wrapper is ("Tuple" or "Pair") || origin.Values.Values.Any(v => v is not StructuredInt and not StructuredBool))
+                        throw Error("E_RECORD_SPREAD: requires an earlier constant Record");
+                    foreach (var entry in origin.Values)
+                    {
+                        if (explicitFields.Contains(entry.Key))
+                            throw Error("E_RECORD_SPREAD: spread overrides explicit field");
+                        if (values.ContainsKey(entry.Key)) overlap.Add(entry.Key);
+                        values[entry.Key] = entry.Value;
+                    }
+                    plan.AddCheckedSpread(origin.Shape);
+                    if (values.Count > 64) throw Error("AGGREGATE_FIELD_BUDGET");
+                    if (!Take(",") || Current.Text == close) break;
+                    continue;
+                }
+                bool colonCapture = wrapper == "Record" && Take(":");
+                int offset = Current.Offset;
+                string field = wrapper == "Tuple"
+                    ? values.Count.ToString(CultureInfo.InvariantCulture) : NamedAggregateIdentifier();
+                bool capture = colonCapture || (recordMarker && (Current.Text == "," || Current.Text == close));
+                bool pairEntry = false;
+                if (wrapper == "Record" && !capture)
+                {
+                    if (!explicitWrapper && open == "(")
+                    {
+                        if (!Take(":"))
+                            throw Error("E_LITERAL_KIND: inferred parenthesized Record fields require colon");
+                    }
+                    else
+                    {
+                        pairEntry = Take(":=");
+                        if (pairEntry && dottedRecord) throw Error("E_LITERAL_KIND: dotted Record Pair storage is unsupported");
+                        if (!pairEntry && !Take(":")) Expect("=");
+                    }
+                }
+                else if (wrapper == "struct") Expect(":");
+                if (!explicitFields.Add(field)) throw Error("E_DUPLICATE_FIELD: duplicate aggregate field");
+                overlap.Remove(field);
+                StructuredExpr expr;
+                if (capture)
+                {
+                    var binding = Lookup(field, offset);
+                    if (binding.Kind != StructuredBindingKind.Const || !binding.ConstantValue.HasValue ||
+                        binding.Type is not (IrValueType.Bool or IrValueType.I64))
+                        throw Error("E_RECORD_CAPTURE: requires initialized constexpr scalar binding");
+                    long scalar = binding.ConstantValue.Value;
+                    expr = binding.Type == IrValueType.Bool
+                        ? new StructuredBool(offset, scalar != 0) : new StructuredInt(offset, scalar);
+                }
+                else expr = Expr(depth + 1);
+                if (expr.Type is not (IrValueType.Bool or IrValueType.I64))
+                    throw Error("E_TYPE_INFER_AMBIGUOUS: only bool/int constant fields admitted");
+                long value;
+                try { value = ConstantValue(expr); }
+                catch (OverflowException) { throw Error("Aggregate const field overflow"); }
+                catch (DivideByZeroException) { throw Error("Aggregate const field division by zero"); }
+                plan.AddNamed(field, expr.Type == IrValueType.Bool ? "bool" : "int");
+                values[field] = expr.Type == IrValueType.Bool
+                    ? new StructuredBool(offset, value != 0) : new StructuredInt(offset, value);
+                if (values.Count > 64) throw Error("AGGREGATE_FIELD_BUDGET");
+                if (!Take(","))
+                {
+                    if (pairEntry && !recordMarker && open == "{" && Current.NewlineBefore &&
+                        PortableUnicodeIdentifier.IsName(Current.Text)) continue;
+                    break;
+                }
+                if (Current.Text == close) break;
+            }
+            Expect(close);
+            Expect(";");
+            if (overlap.Count > 0) throw Error("E_RECORD_SPREAD: unresolved overlapping spreads");
+            var shape = plan.InferShape();
+            if (!introduce && expected is not null &&
+                !shape.Fields.SequenceEqual(expected.Shape.Fields))
+                throw Error("E_TYPE_MISMATCH: named aggregate shape differs");
+            if (introduce)
+            {
+                localTypeScopes[^1].Add(alias!);
+                namedAggregateScopes[^1].Add(alias!, new NamedAggregateType(wrapper, shape));
+            }
+            aggregateScopes[^1].Add(rowName, new StaticAggregate(shape,
+                new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredExpr>(values),
+                wrapper));
+            return (new StructuredLet(at, "$aggregate_" + aggregateSentinels++, IrValueType.I64,
+                new StructuredInt(at, 0), StructuredBindingKind.Const), false);
+        }
+
+        // Nonescaping compile-time integer Pair. Keep nominal kind and key
+        // metadata; only explicit int projections reach checked scalar CIL.
+        private bool StartsLocalPair()
+        {
+            if (Current.Text != "const" || index + 3 >= tokens.Count) return false;
+            if (tokens[index + 1].Text == "Pair" && tokens[index + 2].Text == "<") return true;
+            if (tokens[index + 2].Text == ":=") return true;
+            return tokens[index + 2].Text == "=" && index + 4 < tokens.Count &&
+                (tokens[index + 4].Text == ":=" ||
+                 (tokens[index + 3].Text == "Pair" && tokens[index + 4].Text == "."));
+        }
+
+        private string PairLiteralKey()
+        {
+            string text = Current.Text;
+            if (text.Length >= 2 && (text[0] is '"' or '\'') && text[^1] == text[0])
+            {
+                string key = text[1..^1];
+                if (key.Any(c => c < ' ' || c > '~' || c == '\\' || c == (char)36))
+                    throw Error("E_PAIR_KEY_UNSUPPORTED: plain static string required");
+                index++;
+                return key;
+            }
+            return NamedAggregateIdentifier();
+        }
+
+        private (StructuredStmt Statement, bool Returns) LocalPair(int depth, int at)
+        {
+            if (linking is not null || frozenProvider)
+                throw Error("E_PAIR_SCOPE_UNSUPPORTED: standalone scalar Pair only");
+            Expect("const");
+            bool typed = Take("Pair");
+            if (typed) { Expect("<"); Expect("int"); Expect(">"); }
+            string name = NamedAggregateIdentifier();
+            if (scopes.Any(scope => scope.ContainsKey(name)) ||
+                aggregateScopes.Any(scope => scope.ContainsKey(name)) ||
+                localTypeScopes.Any(scope => scope.Contains(name)))
+                throw Error("E_DUPLICATE: duplicate Pair binding");
+            string key;
+            StructuredExpr payload;
+            if (typed)
+            {
+                Expect("=");
+                string origin = NamedAggregateIdentifier();
+                var pair = FindAggregate(origin);
+                if (pair is null || pair.Wrapper != "Pair" || pair.PairKey is null ||
+                    !pair.Values.TryGetValue("value", out var prior) || prior is not StructuredInt)
+                    throw Error("E_PAIR_TYPE: expected initialized Pair<int>");
+                key = pair.PairKey;
+                payload = prior;
+            }
+            else if (Take(":="))
+            {
+                key = name;
+                payload = Expr(depth + 1);
+            }
+            else
+            {
+                Expect("=");
+                if (Take("Pair"))
+                {
+                    Expect("."); Expect("of"); Expect("(");
+                    if (Current.Text.Length < 2 || Current.Text[0] is not ('"' or '\''))
+                        throw Error("E_PAIR_KEY_TYPE: factory requires a string literal");
+                    key = PairLiteralKey();
+                    Expect(","); payload = Expr(depth + 1); Expect(")");
+                }
+                else
+                {
+                    key = PairLiteralKey();
+                    Expect(":="); payload = Expr(depth + 1);
+                }
+            }
+            Expect(";");
+            Require(payload, IrValueType.I64, "E_PAIR_TYPE: bounded Pair requires int payload");
+            if (!IsCompileTimeScalar(payload))
+                throw Error("E_PAIR_CONSTEXPR: const Pair requires proven compile-time value");
+            long value;
+            try { value = ConstantValue(payload); }
+            catch (OverflowException) { throw Error("E_CONST_OVERFLOW: Pair payload overflow"); }
+            catch (DivideByZeroException) { throw Error("E_PAIR_CONSTEXPR: division by zero"); }
+            var plan = new ClosedAggregateSpreadPlan(ClosedAggregateKind.ReadonlyRecord);
+            plan.AddNamed("value", "int");
+            var values = new Dictionary<string, StructuredExpr>(StringComparer.Ordinal)
+            {
+                ["value"] = new StructuredInt(at, value)
+            };
+            aggregateScopes[^1].Add(name, new StaticAggregate(plan.InferShape(),
+                new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredExpr>(values),
+                "Pair", key));
+            return (new StructuredLet(at, "$aggregate_" + aggregateSentinels++, IrValueType.I64,
+                new StructuredInt(at, 0), StructuredBindingKind.Const), false);
+        }
+
+        // Scalar capture only: no arbitrary RHS, reference payload, runtime
+        // aggregate allocation, mutable loan or recursive projection.
+        private (StructuredStmt Statement, bool Returns) ScalarDestructureCapture(int at)
+        {
+            Expect("const");
+            string open = Current.Text;
+            string kind = open == "(" ? "Tuple" : "Record";
+            string close = open == "(" ? ")" : "}";
+            Expect(open);
+            var names = new List<string>();
+            var unique = new HashSet<string>(StringComparer.Ordinal);
+            while (Current.Text != close)
+            {
+                if (names.Count >= 64) throw Error("E_DESTRUCTURE_LIMIT");
+                if (Current.Text is "let" or "val" or "mut" or "take" or "borrow" or "copy" or "share")
+                    throw Error("E_DESTRUCTURE_POLICY_UNSUPPORTED: scalar readonly const leaves only");
+                Take("const");
+                string name = NamedAggregateIdentifier();
+                if (name == "_" || !unique.Add(name))
+                    throw Error("E_DESTRUCTURE_DUPLICATE_OR_DISCARD");
+                names.Add(name);
+                if (!Take(",")) break;
+            }
+            Expect(close);
+            Expect("as");
+            string target = kind;
+            if (Current.Text is "Tuple" or "Record" or "Array")
+            {
+                target = Current.Text;
+                index++;
+            }
+            string capture = NamedAggregateIdentifier();
+            if (!unique.Add(capture)) throw Error("E_DESTRUCTURE_DUPLICATE: capture collides with leaf");
+            Expect("=");
+            string sourceName = NamedAggregateIdentifier();
+            Expect(";");
+            var source = FindAggregate(sourceName);
+            if (source is null || source.Wrapper != kind || scopes.Any(scope => scope.ContainsKey(sourceName)))
+                throw Error("E_DESTRUCTURE_KIND: expected initialized " + kind);
+            if (target != kind && !(kind == "Tuple" && target == "Record"))
+                throw Error("E_DESTRUCTURE_CONVERSION_UNSUPPORTED");
+            if ((kind == "Tuple" && names.Count != source.Values.Count) ||
+                (names.Count == 0 && source.Values.Count != 0))
+                throw Error("E_DESTRUCTURE_ARITY");
+            if (source.Values.Values.Any(v => v is not StructuredInt and not StructuredBool))
+                throw Error("E_DESTRUCTURE_SOURCE_UNSUPPORTED: constant scalar fields only");
+            foreach (var name in unique)
+                if (scopes.Any(scope => scope.ContainsKey(name)) ||
+                    aggregateScopes.Any(scope => scope.ContainsKey(name)) ||
+                    localTypeScopes.Any(scope => scope.Contains(name)) ||
+                    namedAggregateScopes.Any(scope => scope.ContainsKey(name)))
+                    throw Error("E_DESTRUCTURE_DUPLICATE: " + name);
+            var values = new Dictionary<string, StructuredExpr>(StringComparer.Ordinal);
+            var writes = new List<StructuredAggregateScalarWrite>();
+            var pending = new Dictionary<string, LocalBinding>(StringComparer.Ordinal);
+            for (int i = 0; i < names.Count; ++i)
+            {
+                string name = names[i];
+                string key = kind == "Tuple" ? i.ToString(CultureInfo.InvariantCulture) : name;
+                if (!source.Values.TryGetValue(key, out var value))
+                    throw Error("E_DESTRUCTURE_FIELD: missing field " + key);
+                values.Add(name, value);
+                pending.Add(name, new LocalBinding(value.Type, StructuredBindingKind.Const, ConstantValue(value)));
+                writes.Add(new StructuredAggregateScalarWrite(name, value.Type, value));
+            }
+            var shape = source.Shape;
+            IReadOnlyDictionary<string, StructuredExpr> captured = source.Values;
+            if (target != kind)
+            {
+                var plan = new ClosedAggregateSpreadPlan(ClosedAggregateKind.ReadonlyRecord);
+                foreach (var name in names)
+                    plan.AddNamed(name, values[name].Type == IrValueType.Bool ? "bool" : "int");
+                shape = plan.InferShape();
+                captured = new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredExpr>(values);
+            }
+            // Commit all bindings only after checking every path and policy.
+            foreach (var entry in pending) scopes[^1].Add(entry.Key, entry.Value);
+            aggregateScopes[^1].Add(capture, new StaticAggregate(shape, captured, target));
+            if (writes.Count == 0)
+                return (new StructuredLet(at, "$aggregate_" + aggregateSentinels++, IrValueType.I64,
+                    new StructuredInt(at, 0), StructuredBindingKind.Const), false);
+            return (new StructuredAggregateRuntimeLet(at, Array.AsReadOnly(writes.ToArray())), false);
+        }
+
+        private (StructuredStmt Statement, bool Returns) Statement(int depth, bool outerElse = false, bool keywordArm = false)
         {
             Budget(depth);
             int at = Current.Offset;
+            if (StartsLocalPair()) return LocalPair(depth, at);
+            if (Current.Text == "const" && index + 1 < tokens.Count &&
+                tokens[index + 1].Text is ("(" or "{"))
+                return ScalarDestructureCapture(at);
+            if (Current.Text == "const" && index + 1 < tokens.Count && tokens[index + 1].Text == "[")
+                throw Error("E_DESTRUCTURE_ARRAY_UNSUPPORTED: checked array capture layout required");
+            if (StartsNamedAggregate()) return NamedAggregate(depth, at);
             if (Current.Text is "class" or "actor" ||
                 (Current.Text == "define" && index + 1 < tokens.Count &&
                  (tokens[index + 1].Text is "class" or "actor")))
@@ -1832,7 +2848,7 @@ public static partial class OresStructuredParser
                 index++;
                 int nameAt = Current.Offset;
                 string name = Name();
-                if (localTypeScopes.Any(scope => scope.Contains(name)))
+                if (scalarDenotations.ContainsKey(name) || localTypeScopes.Any(scope => scope.Contains(name)))
                     throw new FormatException(
                         $"Duplicate local value type '{name}' at offset {nameAt}");
                 Expect("{");
@@ -1899,6 +2915,7 @@ public static partial class OresStructuredParser
                         if (source is null)
                             throw new FormatException(
                                 $"Aggregate spread requires an immutable earlier row at offset {sourceAt}");
+                        if (source.Wrapper is "Tuple" or "Pair") throw Error("Product cannot spread into a named row");
                         plan.AddCheckedSpread(source.Shape);
                         // Iterate canonical checked source shape, never a dynamic dictionary.
                         foreach (var field in source.Shape.Fields)
@@ -1980,6 +2997,8 @@ public static partial class OresStructuredParser
                         if (origin is null)
                             throw new FormatException(
                                 $"Aggregate spread requires a previous immutable closed local at offset {offset}");
+                        if (origin.Wrapper is "Tuple" or "Pair")
+                            throw Error("Product cannot spread into a named row");
                         // A const value requires every spread field to be a
                         // compile-time scalar. A runtime val row may only be
                         // spread into another runtime val aggregate.
@@ -2084,6 +3103,8 @@ public static partial class OresStructuredParser
                 // A guard does not itself terminate the success continuation.
                 return (new StructuredIf(at, inverted, failure, null), false);
             }
+            if (Current.Text is ("^?" or "return?" or "^?=" or "return?="))
+                return ConditionalScalarReturn(depth, at);
             if (Take("return") || Take("^"))
             {
                 if (localReturn is { } scope) return (ReadLocalExit(at, depth, scope), true);
@@ -2125,8 +3146,56 @@ public static partial class OresStructuredParser
                 Expect(";");
                 return (new StructuredSignal(at, value, effect), true);
             }
+            if (Current.Text == "defer" && lexicalDeferScope == scopes.Count &&
+                inlineTaskDepth == 1 && trapOperandDepth == 1 && guardFailureDepth == 0)
+            {
+                index++;
+                if (Current.Text is "stdio" or "process")
+                {
+                    if (!allowDeferredStdout)
+                        throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: E_PERMISSION: deferred stdout requires explicit host compile grant");
+                    string receiver = Current.Text;
+                    // Never reinterpret a lexical binding as a privileged process endpoint.
+                    if (scopes.Any(scope => scope.ContainsKey(receiver)) ||
+                        aggregateScopes.Any(scope => scope.ContainsKey(receiver)) ||
+                        localTypeScopes.Any(scope => scope.Contains(receiver)) ||
+                        namedAggregateScopes.Any(scope => scope.ContainsKey(receiver)) ||
+                        visible.ContainsKey(receiver) || frozenNamespaceBindings.ContainsKey(receiver) ||
+                        scalarDenotations.ContainsKey(receiver) || scalarGenericParameters.ContainsKey(receiver))
+                        throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: deferred stdout requires an unshadowed endpoint");
+                    bool processStdout = Current.Text == "process";
+                    Expect(processStdout ? "process" : "stdio"); Expect("."); Expect(processStdout ? "stdout" : "out"); Expect("."); Expect("write"); Expect("(");
+                    string literal = ErrorMessage();
+                    if (literal.Length > 256 || literal.Any(ch => ch < ' ' || ch > '~'))
+                        throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: deferred stdout slice accepts bounded printable ASCII literals");
+                    Expect(")"); Expect(";");
+                    return (new StructuredLexicalDefer(at, new StructuredStmt[] { new StructuredDeferredStdout(at, literal) }), false);
+                }
+                // Both forms share one root-registration ledger. A block is
+                // an ordered group, not multiple independent registrations.
+                if (Current.Text == "{")
+                {
+                    var (statements, blockTerminal) = Block(depth + 1);
+                    if (blockTerminal || statements.Count == 0 || statements.Count > 16 ||
+                        statements.Any(stmt => stmt is not StructuredSet set || !TrapInlinePure(set.Value)))
+                        throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: block must contain only nonthrowing scalar assignments");
+                    Take(";");
+                    return (new StructuredLexicalDefer(at, statements.Cast<StructuredSet>().ToArray()), false);
+                }
+                if (index + 1 >= tokens.Count || tokens[index + 1].Text != "=")
+                    throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: expected nonthrowing scalar assignment");
+                var (cleanup, terminal) = Statement(depth + 1);
+                if (terminal || cleanup is not StructuredSet set || !TrapInlinePure(set.Value))
+                    throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: expected nonthrowing scalar assignment");
+                return (new StructuredLexicalDefer(at, new[] { set }), false);
+            }
             if ((localReturn is not null || guardFailureDepth != 0) && Current.Text is ("defer" or "using"))
                 throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: resource cleanup requires a verified unwind continuation");
+            // The scalar/tagged CFG has no cleanup registration or recovery
+            // continuation ABI. Never treat a pipeline as a delayed call or
+            // accept a factory whose callback would be discarded.
+            if (Current.Text is ("defer" or "recover"))
+                throw Error("E_LEXICAL_CLEANUP_UNSUPPORTED: defer/recover requires checked registration, capture lifetime and unwind lowering");
             if (Take("try"))
             {
                 if (localReturn is not null)
@@ -2152,44 +3221,42 @@ public static partial class OresStructuredParser
 
                 string? typeTest = null;
                 long matchValue;
-                long fallbackValue;
+                long? fallbackValue;
                 if (Take("if"))
                 {
                     if (Name() != catchBinding)
                         throw Error("Error type test must use catch catchBinding");
                     Expect("is");
                     Expect("type");
-                    typeTest = Name();
-                    if (typeTest is not ("ArithmeticOverflowError" or "Error"))
-                        throw Error(
-                            "Error catch v1 supports only ArithmeticOverflowError or Error");
+                    // Inspect the nominal type token before declaration-name validation.
+                    // Error is compiler-owned, but here it is a type use, not a declaration.
+                    if (Current.Text != "ArithmeticOverflowError")
+                        throw Error("Error catch v1 supports only ArithmeticOverflowError");
+                    typeTest = Current.Text;
+                    Expect("ArithmeticOverflowError");
                     Expect("{");
                     Expect("return");
                     var matched = Expr(depth + 1);
-                    if (matched is not StructuredInt matchedInt)
-                        throw Error("Error type-match return must be integer literal");
-                    matchValue = matchedInt.Value;
+                    matchValue = CatchReturnLiteral(matched, "Error type-match return must be integer literal");
                     Expect(";");
                     Expect("}");
                     Expect("else");
                     Expect("{");
-                    Expect("return");
-                    var fallback = Expr(depth + 1);
-                    if (fallback is not StructuredInt fallbackInt)
-                        throw Error("Error type-mismatch return must be integer literal");
-                    fallbackValue = fallbackInt.Value;
+                    // A nonmatching error propagates. Never erase an explicit return.
+                    Expect("throw");
+                    if (Name() != catchBinding)
+                        throw Error("Error mismatch must rethrow the caught binding");
+                    fallbackValue = null;
                     Expect(";");
                     Expect("}");
-                    Expect("fi");
+                    Take("fi");
                 }
                 else
                 {
                     Expect("return");
                     var handled = Expr(depth + 1);
-                    if (handled is not StructuredInt handledInt)
-                        throw Error("Error catch v1 handler must be integer literal");
-                    matchValue = handledInt.Value;
-                    fallbackValue = handledInt.Value;
+                    matchValue = CatchReturnLiteral(handled, "Error catch v1 handler must be integer literal");
+                    fallbackValue = matchValue;
                     Expect(";");
                 }
                 Expect("}");
@@ -2201,12 +3268,12 @@ public static partial class OresStructuredParser
                 return (new StructuredOverflowCatchReturn(
                     at, protectedValue, typeTest, matchValue, fallbackValue), true);
             }
-            if (Current.Text is "let" or "val" or "const" or "int" or "bool")
+            if ((Current.Text is "let" or "val" or "const" or "@") || StartsScalarTypeFirst())
             {
-                // In the v1 scalar subset, a type-first local is exactly const:
-                // both spellings need a statically evaluable initializer.
-                // val is the fixed runtime binding; let is rebindable.
-                bool typeFirstImmutable = Current.Text is "int" or "bool";
+                bool sigil = Current.Text == "@";
+                // Type-first scalar locals are exactly const. All ordinary
+                // scalar const forms permit eager, once-only runtime initialization.
+                bool typeFirstImmutable = StartsScalarTypeFirst();
                 StructuredBindingKind kind = typeFirstImmutable
                     ? StructuredBindingKind.Const
                     : Current.Text switch
@@ -2215,10 +3282,20 @@ public static partial class OresStructuredParser
                         "val" => StructuredBindingKind.Val,
                         _ => StructuredBindingKind.Const
                     };
+                // Local const mut and val share one fixed-binding representation.
                 if (!typeFirstImmutable && kind == StructuredBindingKind.Const &&
                     index + 1 < tokens.Count && tokens[index + 1].Text == "mut")
-                    throw new FormatException(
-                        $"E_CONST_MUT_UNSUPPORTED: mutable constant instances require owned object lowering at offset {at}");
+                {
+                    kind = StructuredBindingKind.Val;
+                    index++; // ordinary explicit-qualifier branch consumes mut
+                }
+
+                if (!typeFirstImmutable && Current.Text == "val" &&
+                    index + 1 < tokens.Count && tokens[index + 1].Text == "mut")
+                {
+                    index++;
+                    Console.Error.WriteLine($"warning[redundant_mut] offset={Current.Offset}: 'val' already implies mutable contents");
+                }
 
                 bool annotated;
                 IrValueType type = IrValueType.I64;
@@ -2228,15 +3305,25 @@ public static partial class OresStructuredParser
                 {
                     annotated = true;
                     type = Type();
+                    if (Take("@"))
+                    {
+                        sigil = true;
+                        if (Take("mut")) kind = StructuredBindingKind.Val;
+                    }
                     nameAt = Current.Offset;
                     name = Name();
                 }
                 else
                 {
                     index++;
+                    // Canonical explicit mutable scalar local. Do not admit
+                    // inferred or aggregate mut qualifiers through this lane.
+                    if (kind == StructuredBindingKind.Let && Take("mut") &&
+                        Current.Text is not ("int" or "bool"))
+                        throw Error("E_MUT_LOCAL_SCALAR_ONLY: explicit mut local requires int or bool");
                     // Prefix forms admit const int x=e, const x:int=e, const x=e.
                     // A declaration's type is a check; it is not a cast.
-                    annotated = Current.Text is "int" or "bool" or "Option" or "Array" or "Result" or "Error";
+                    annotated = StartsScalarTypeFirst() || Current.Text is "Option" or "Array" or "Result" or "Error";
                     if (annotated)
                     {
                         type = Type();
@@ -2247,25 +3334,39 @@ public static partial class OresStructuredParser
                     {
                         nameAt = Current.Offset;
                         name = Name();
-                        if (Take(":"))
+                        if (Take(":") || Take("as"))
                         {
                             type = Type();
                             annotated = true;
                         }
                     }
                 }
-                if (scopes.Any(scope => scope.ContainsKey(name)) ||
+                // Root scalar let-over-let only. Preserve parameter, capability,
+                // aggregate, task and nested-scope admission restrictions.
+                bool shadow = scopes[^1].TryGetValue(name, out var previous) &&
+                    previous.Kind == StructuredBindingKind.Let &&
+                    kind == StructuredBindingKind.Let && depth == 1 &&
+                    !commaBindingTerminator && inlineValueBindingFloor is null &&
+                    previous.Type is (IrValueType.I64 or IrValueType.Bool) &&
+                    !tokens.Any(token => token.Text is "task" or "sync" or "await");
+                if ((!shadow && scopes.Any(scope => scope.ContainsKey(name))) ||
                     aggregateScopes.Any(scope => scope.ContainsKey(name)))
                     throw new FormatException($"Duplicate local binding at offset {nameAt}");
-                Expect("=");
+                bool transfer = TakeBindingArrow();
+                if (transfer && kind != StructuredBindingKind.Let)
+                    throw Error("E_OWNERSHIP: transfer arrow requires explicit let");
+                if (!transfer) Expect("=");
                 // Only complete unconditional statement values publish
                 // writes. Conditional expression joins remain fail-closed.
                 var initializer = ReadStatementValue(depth + 1, annotated ? type : null,
-                    allowWriteback: kind != StructuredBindingKind.Const && !commaBindingTerminator);
+                    allowWriteback: !transfer && kind != StructuredBindingKind.Const && !commaBindingTerminator);
+                if (transfer) RequireBindingTransferScalar(initializer);
                 if (annotated)
                     Require(initializer, type, "Local initializer has wrong type");
                 else
                     type = initializer.Type; // No i64 fallback for bool or unsupported types.
+                if (sigil && type is not (IrValueType.I64 or IrValueType.Bool))
+                    throw Error("E_SIGIL_SCALAR_ONLY: this sigil profile supports int and bool");
                 if (type == IrValueType.FixedArrayI64 && kind != StructuredBindingKind.Val)
                     throw Error("E_ARRAY_IMMUTABLE_ONLY: fixed Array<int> requires val; mutable borrow, resize and const folding are unsupported");
                 long? constantValue = null;
@@ -2273,15 +3374,9 @@ public static partial class OresStructuredParser
                 if (kind == StructuredBindingKind.Const && type is not (IrValueType.I64 or IrValueType.Bool))
                     throw new FormatException(
                         $"E_OPTION_CONST_UNSUPPORTED: non-scalar const folding needs a typed proof at offset {at}");
-                // Typed scalar const (type-first `int x=e`, `const int x=e`,
-                // `const x:int=e`) must be compile-time evaluable (spec #49,
-                // java #3066). Untyped `const x=e` keeps java's stage-one
-                // meaning: folded when constant, otherwise a fixed readonly
-                // runtime binding.
-                if (kind == StructuredBindingKind.Const && annotated &&
-                    !IsCompileTimeScalar(initializer))
-                    throw new FormatException(
-                        $"E_NON_CONST_INITIALIZER: typed const scalar initializer must be compile-time evaluable at offset {initializer.Offset}");
+                // Local const v2: fixed runtime binding regardless of type
+                // annotation position. Proven scalar literals may still fold;
+                // checked calls and runtime reads remain ordinary initializers.
                 if (kind == StructuredBindingKind.Const && IsCompileTimeScalar(initializer))
                 {
                     try { constantValue = ConstantValue(initializer); }
@@ -2300,8 +3395,15 @@ public static partial class OresStructuredParser
                 }
                 if (!commaBindingTerminator || Current.Text != ",") Expect(";");
                 // Bind only after checking initializer (no self-reference).
-                scopes[^1].Add(name, new LocalBinding(type, kind, constantValue));
-                return (new StructuredLet(at, name, type, initializer, kind), false);
+                if (shadow && type is not (IrValueType.I64 or IrValueType.Bool))
+                    throw new FormatException($"Unsupported scalar let shadow at offset {nameAt}");
+                // Source cannot spell '$'; offsets uniquely identify declarations
+                // within this source. Preserve the old SSA name for earlier reads.
+                string storage = shadow ? "$let_shadow_" + nameAt.ToString(CultureInfo.InvariantCulture) : name;
+                var local = new LocalBinding(type, kind, constantValue, storage);
+                if (shadow) scopes[^1][name] = local;
+                else scopes[^1].Add(name, local);
+                return (new StructuredLet(at, storage, type, initializer, kind), false);
             }
             bool explicitDo = Take("do");
             if (Current.Text is "if" or "ifnot" or "unless")
@@ -2323,6 +3425,9 @@ public static partial class OresStructuredParser
                     throw Error("E_CONDITIONAL_STATEMENT: use 'do if' (or do ifnot/unless) with then/fi, or a brace statement");
                 if (explicitDo && !delimited)
                     throw Error("do if/ifnot/unless requires 'then'");
+                // Suffix do is first-class in strict and migration profiles.
+                if (!explicitDo && !delimited && !semicolon)
+                    delimited = Take("do");
                 // Preserve modern-main legacy if/ifnot/unless ... then ...
                 // imperative acceptance; a separate spec migration must not
                 // silently break older compiled source.
@@ -2337,13 +3442,16 @@ public static partial class OresStructuredParser
                 else (yes, yesReturns) = Block(depth + 1);
                 IReadOnlyList<StructuredStmt>? no = null;
                 bool noReturns = false;
-                if (Take("else"))
+                // A completed brace arm leaves an enclosing keyword else/fi
+                // untouched. A braced else must itself begin with a brace.
+                if ((delimited || !keywordArm ||
+                        (index + 1 < tokens.Count && tokens[index + 1].Text == "{")) && Take("else"))
                 {
                     if (delimited) (no, noReturns) = DelimitedArm(depth + 1);
                     else (no, noReturns) = Block(depth + 1);
                 }
                 if (delimited) Expect("fi");
-                else if (Take("fi") && strictConditionals)
+                else if (!keywordArm && Take("fi") && strictConditionals)
                     throw Error("E_CONDITIONAL_STATEMENT: brace statements must not end with fi"); // Legacy entry points retain the optional fi.
                 return (new StructuredIf(at, condition, yes, no),
                     yesReturns && noReturns);
@@ -2362,6 +3470,14 @@ public static partial class OresStructuredParser
                 var task = ReadInlineTask(depth + 1, imperative: true);
                 Take(";");
                 return (new StructuredDoSyncTask(at, task), task.ExitsScope);
+            }
+            if (Take("switch"))
+            {
+                if (guardFailureDepth != 0)
+                    throw Error("E_GUARD: switch inside failure arm requires verified callable-return analysis");
+                var switched = ReadScalarSwitch(depth + 1, explicitDo);
+                Take(";");
+                return (new StructuredDoMatch(at, switched), !switched.Completes);
             }
             if (explicitDo && Current.Text == "match")
             {
@@ -2409,6 +3525,52 @@ public static partial class OresStructuredParser
                 Expect(";");
                 return (new StructuredContinue(at), true);
             }
+            if (Take("for"))
+            {
+                // First bounded slice: one scalar local or explicit existing-local
+                // initializer; mandatory bool predicate and explicit scalar update.
+                // The loop scope is independent of the body scope.
+                bool parenthesized = Take("(");
+                scopes.Add(new Dictionary<string, LocalBinding>(StringComparer.Ordinal));
+                localTypeScopes.Add(new HashSet<string>(StringComparer.Ordinal));
+                aggregateScopes.Add(new Dictionary<string, StaticAggregate>(StringComparer.Ordinal));
+                namedAggregateScopes.Add(new Dictionary<string, NamedAggregateType>(StringComparer.Ordinal));
+                try
+                {
+                    StructuredStmt? initializer = null;
+                    if (Take(";")) { }
+                    else if (Current.Text == "let")
+                    {
+                        var (decl, _) = Statement(depth + 1);
+                        if (decl is not StructuredLet { ValueType: IrValueType.I64 or IrValueType.Bool })
+                            throw Error("E_FOR_SCALAR_ONLY: expected scalar let initializer");
+                        initializer = decl;
+                    }
+                    else
+                    {
+                        initializer = ReadLocalUpdate(depth + 1, Current.Offset, true);
+                        Expect(";");
+                    }
+                    var condition = Expr(depth + 1);
+                    Require(condition, IrValueType.Bool, "For condition must be bool");
+                    Expect(";");
+                    var update = ReadLocalUpdate(depth + 1, Current.Offset, true);
+                    if (parenthesized) Expect(")");
+                    if (loopDepth >= MaxDepth) throw Error("Loop nesting limit exceeded");
+                    loopDepth++;
+                    IReadOnlyList<StructuredStmt> body;
+                    try { (body, _) = Block(depth + 1); }
+                    finally { loopDepth--; }
+                    return (new StructuredWhile(at, condition, body, initializer, update), false);
+                }
+                finally
+                {
+                    scopes.RemoveAt(scopes.Count - 1);
+                    localTypeScopes.RemoveAt(localTypeScopes.Count - 1);
+                    aggregateScopes.RemoveAt(aggregateScopes.Count - 1);
+                    namedAggregateScopes.RemoveAt(namedAggregateScopes.Count - 1);
+                }
+            }
             if (Take("while") || Take("loop"))
             {
                 bool unconditional = tokens[index - 1].Text == "loop";
@@ -2421,10 +3583,66 @@ public static partial class OresStructuredParser
                 if (loopDepth >= MaxDepth) throw Error("Loop nesting limit exceeded");
                 loopDepth++;
                 IReadOnlyList<StructuredStmt> body;
-                try { (body, _) = Block(depth + 1); }
+                try
+                {
+                    // The canonical while ... do ... done spelling shares the
+                    // exact braced-loop scope, statement budget and typed CFG.
+                    // Do not expand the unconditional loop or for grammar here.
+                    (body, _) = !unconditional && Current.Text == "do"
+                        ? Block(depth + 1, "do", "done")
+                        : Block(depth + 1);
+                }
                 finally { loopDepth--; }
                 // Even a constant-true loop is not accepted as a return proof.
                 return (new StructuredWhile(at, condition, body), false);
+            }
+            var assignment = ReadLocalUpdate(depth, at, false);
+            Expect(";");
+            return (assignment, false);
+        }
+
+        // Contextual contiguous ownership arrow; no changes to comparison lexing.
+        private bool TakeBindingArrow()
+        {
+            if (Take("<-")) return true;
+            if (Current.Text != "<" || index + 1 >= tokens.Count ||
+                tokens[index + 1].Text != "-" ||
+                Current.Offset + 1 != tokens[index + 1].Offset) return false;
+            index += 2;
+            return true;
+        }
+
+        private void RequireBindingTransferScalar(StructuredExpr value)
+        {
+            if (value.Type is not (IrValueType.I64 or IrValueType.Bool))
+                throw Error("E_OWNERSHIP: transfer of non-scalar storage requires lifecycle qualification");
+        }
+
+        private StructuredSet ReadLocalUpdate(int depth, int at, bool forHeader)
+        {
+            // Contextual explicit update, using existing typed local authority.
+            // A local actually named set followed by '=' remains compatible.
+            bool Pair(string a, string b)
+            {
+                if (index + 1 >= tokens.Count || Current.Text != a ||
+                    tokens[index + 1].Text != b ||
+                    Current.Offset + a.Length != tokens[index + 1].Offset) return false;
+                index += 2;
+                return true;
+            }
+            bool explicitSet = Current.Text == "set" && index + 1 < tokens.Count &&
+                tokens[index + 1].Text is { Length: > 0 } following &&
+                (Alpha(following[0]) || following[0] == '_' || following is "!" or "+" or "-");
+            if (forHeader && !explicitSet) throw Error("E_EXPLICIT_REBIND: for clause requires set");
+            bool wrapped = false, increment = false, bang = false;
+            StructuredOperator? compound = null;
+            if (explicitSet)
+            {
+                index++;
+                bang = Take("!");
+                if (bang) wrapped = Take("(");
+                if (Pair("+", "+")) { compound = StructuredOperator.Add; increment = true; }
+                else if (Pair("-", "-")) { compound = StructuredOperator.Subtract; increment = true; }
             }
             int variableAt = Current.Offset;
             string variable = Name();
@@ -2434,14 +3652,76 @@ public static partial class OresStructuredParser
                     $"E_IMMUTABLE_REBIND: Cannot reassign {binding.Kind.ToString().ToLowerInvariant()} binding '{variable}' at offset {variableAt}");
             if (inlineValueBindingFloor is int floor && scopes.Take(floor).Any(scope => scope.ContainsKey(variable)))
                 throw Error("E_SYNC_TASK_WRITEBACK_UNSUPPORTED: value-context sync task cannot yet assign a surrounding local");
-            Expect("=");
-            var assigned = ReadStatementValue(depth + 1, binding.Type, allowWriteback: true);
+            if (!increment && explicitSet)
+            {
+                if (Pair("+", "+")) { compound = StructuredOperator.Add; increment = true; }
+                else if (Pair("-", "-")) { compound = StructuredOperator.Subtract; increment = true; }
+                else if (Pair("+", "=")) compound = StructuredOperator.Add;
+                else if (Pair("-", "=")) compound = StructuredOperator.Subtract;
+                else if (Pair("*", "=")) compound = StructuredOperator.Multiply;
+                // The lexer retains comparison tokens <= and >=. Match the
+                // three contiguous tokens only in the explicit update clause,
+                // never by rewriting comparisons or stream operators.
+                else if (Current.Text is "<" or ">" &&
+                    AdjacentTokenAt(index + 1, Current.Text) &&
+                    AdjacentTokenAt(index + 2, Current.Text + "="))
+                {
+                    compound = Current.Text == "<" ? StructuredOperator.ShiftLeft
+                        : StructuredOperator.ShiftRightLogical;
+                    index += 3;
+                }
+                else if (Pair("ashr", "=")) compound = StructuredOperator.ShiftRightArithmetic;
+            }
+            if (!increment && compound is null && Take("^^=")) compound = StructuredOperator.BitXor;
+            bool transfer = !increment && compound is null && TakeBindingArrow();
+            if (transfer && (!explicitSet || bang || forHeader))
+                throw Error("E_OWNERSHIP: transfer arrow requires plain set statement");
+            if (compound is null && !transfer) Expect("=");
+            if (compound is not null && binding.Type != IrValueType.I64)
+                throw Error(compound == StructuredOperator.BitXor
+                    ? "Compound XOR requires a mutable int local"
+                    : "Compound update requires a mutable int local");
+            // A compound RHS must not acquire complete-statement writeback permission.
+            if (forHeader && binding.Type is not (IrValueType.I64 or IrValueType.Bool))
+                throw Error("E_FOR_SCALAR_ONLY: expected scalar update");
+            StructuredExpr assigned = increment ? new StructuredInt(variableAt, 1) :
+                forHeader ? Expr(depth + 1) : ReadStatementValue(depth + 1, binding.Type, allowWriteback: !transfer && compound is null);
+            if (transfer)
+            {
+                RequireBindingTransferScalar(assigned);
+                // Reads carry the resolved storage identity, including scalar let shadows.
+                if (assigned is StructuredRead read && read.Name == (binding.StorageName ?? variable))
+                    throw Error("E_OWNERSHIP: cannot transfer a binding into itself");
+            }
             Require(assigned, binding.Type, "Assignment has wrong type");
-            Expect(";");
-            return (new StructuredSet(at, variable, assigned), false);
+            if (compound is { } op)
+                assigned = CheckedBinary(variableAt, op,
+                    new StructuredRead(variableAt, binding.StorageName ?? variable, IrValueType.I64), assigned, IrValueType.I64);
+            if (wrapped) Expect(")");
+            return new StructuredSet(at, binding.StorageName ?? variable, assigned);
         }
+        // The compatibility spelling remains a contextual type name. A value
+        // named boolean followed by = or : retains its existing interpretation.
+        private bool StartsScalarTypeFirst() => Current.Text is "int" or "bool" ||
+            ((Current.Text == "boolean" || scalarDenotations.ContainsKey(Current.Text) ||
+              Current.Text == "String" && linking?.AllowsHostedText == true) && index + 1 < tokens.Count &&
+             tokens[index + 1].Text is { Length: > 0 } next &&
+             PortableUnicodeIdentifier.StartWidth(next, 0) != 0);
+
         private IrValueType Type()
         {
+            if (linking?.AllowsHostedText == true && Take("String"))
+            {
+                CoreTypeRegistry.RequireProfile("String", CoreTypeRegistry.Profile.Hosted);
+                return IrValueType.GuestText;
+            }
+            if (scalarDenotations.TryGetValue(Current.Text, out var denoted))
+            {
+                index++;
+                if (Current.Text is "?" or "<" or "|" or "[")
+                    throw Error("E_DENOTE_RHS_UNSUPPORTED: compound denotation use requires full type lowering");
+                return denoted;
+            }
             if (Current.Text == "Error" && linking is null)
             {
                 CoreTypeRegistry.Require("Error", 0);
@@ -2491,7 +3771,7 @@ public static partial class OresStructuredParser
                     throw Error("E_OPTION_NESTED_UNSUPPORTED: int?? requires verified nested Option ABI");
                 return IrValueType.OptionI64;
             }
-            if (Take("bool"))
+            if (Take("bool") || Take("boolean"))
             {
                 CoreTypeRegistry.RequireExecutableStructuredNet("bool", 0);
                 if (Take("?"))
@@ -2543,8 +3823,7 @@ public static partial class OresStructuredParser
             if (CoreTypeRegistry.IsProtectedIdentity(name))
                 throw new FormatException($"E_PRELUDE_SPOOF: {name} is a compiler-owned type/constructor identity at offset {at}");
             if (name.Length is < 1 or > MaxIdentifier ||
-                !(Alpha(name[0]) || name[0] == '_') ||
-                !name.Skip(1).All(c => Alpha(c) || Digit(c) || c == '_') ||
+                !PortableUnicodeIdentifier.IsName(name) ||
                 name.StartsWith(TrappedBodyPrefix, StringComparison.Ordinal) ||
                 name is "if" or "ifnot" or "unless" or "else" or "while" or "loop" or "break" or "continue" or "return" or "let"
                     or "int" or "bool" or "true" or "false" or "and" or "or" or "xor"
@@ -2615,6 +3894,9 @@ public static partial class OresStructuredParser
                         StructuredOperator.Divide => checked(left / right),
                         StructuredOperator.Remainder => Ores.Net.Runtime.StrictSigned64Arithmetic.Rem(left, right),
                         StructuredOperator.Modulo => Ores.Net.Runtime.StrictSigned64Arithmetic.Mod(left, right),
+                        StructuredOperator.BitXor => left ^ right,
+                        StructuredOperator.BitAnd => left & right,
+                        StructuredOperator.BitOr => left | right,
                         StructuredOperator.ShiftLeft => left << ConstantShiftDistance(right),
                         StructuredOperator.ShiftRightLogical => (long)((ulong)left >> ConstantShiftDistance(right)),
                         StructuredOperator.ShiftRightArithmetic => left >> ConstantShiftDistance(right),
@@ -2904,7 +4186,7 @@ public static partial class OresStructuredParser
         {
             Budget(depth);
             var left = LogicalAnd(depth + 1);
-            while (Current.Text is "xor" or "^^")
+            while (Current.Text == "xor")
             {
                 int at = Current.Offset;
                 index++;
@@ -2919,12 +4201,12 @@ public static partial class OresStructuredParser
         private StructuredExpr LogicalAnd(int depth)
         {
             Budget(depth);
-            var left = Equal(depth + 1);
+            var left = IntegerOr(depth + 1);
             while (Current.Text is "and" or "&&")
             {
                 int at = Current.Offset;
                 index++;
-                var right = Equal(depth + 1);
+                var right = IntegerOr(depth + 1);
                 Require(left, IrValueType.Bool, "Logical operator requires bool operands");
                 Require(right, IrValueType.Bool, "Logical operator requires bool operands");
                 left = CheckedBinary(at, StructuredOperator.LogicalAnd,
@@ -2960,6 +4242,54 @@ public static partial class OresStructuredParser
             Expect(")");
             return OptionPostfix(new StructuredArrayGet(at, array, atIndex), depth);
         }
+        // Equality binds more tightly than integer XOR, which binds more
+        // tightly than logical conjunction. Boolean punctuation XOR is invalid.
+        private StructuredExpr IntegerOr(int depth)
+        {
+            Budget(depth);
+            var left = IntegerXor(depth + 1);
+            while (Current.Text == "|")
+            {
+                int at = Current.Offset;
+                index++;
+                var right = IntegerXor(depth + 1);
+                Require(left, IrValueType.I64, "Integer OR requires int operands");
+                Require(right, IrValueType.I64, "Integer OR requires int operands");
+                left = CheckedBinary(at, StructuredOperator.BitOr, left, right, IrValueType.I64);
+            }
+            return left;
+        }
+        private StructuredExpr IntegerXor(int depth)
+        {
+            Budget(depth);
+            var left = IntegerAnd(depth);
+            while (Current.Text == "^^")
+            {
+                int at = Current.Offset;
+                index++;
+                var right = IntegerAnd(depth);
+                Require(left, IrValueType.I64, "Integer XOR requires int operands");
+                Require(right, IrValueType.I64, "Integer XOR requires int operands");
+                left = CheckedBinary(at, StructuredOperator.BitXor, left, right, IrValueType.I64);
+            }
+            return left;
+        }
+        // Integer & binds below equality and above integer ^^; && remains lazy Boolean conjunction.
+        private StructuredExpr IntegerAnd(int depth)
+        {
+            Budget(depth);
+            var left = Equal(depth + 1);
+            while (Current.Text == "&")
+            {
+                int at = Current.Offset;
+                index++;
+                var right = Equal(depth + 1);
+                Require(left, IrValueType.I64, "Integer AND requires int operands");
+                Require(right, IrValueType.I64, "Integer AND requires int operands");
+                left = CheckedBinary(at, StructuredOperator.BitAnd, left, right, IrValueType.I64);
+            }
+            return left;
+        }
         private StructuredExpr Equal(int depth)
         {
             var left = Compare(depth + 1);
@@ -2968,7 +4298,8 @@ public static partial class OresStructuredParser
                 int at = Current.Offset;
                 bool notEqual = Current.Text is "!=" or "neq" or "!eq";
                 index++;
-                var right = left.Type == IrValueType.GuestText && IsOrdinaryText(Current.Text)
+                var right = linking?.AllowsHostedText != true &&
+                    left.Type == IrValueType.GuestText && IsOrdinaryText(Current.Text)
                     ? new StructuredGuestText(Current.Offset, ErrorMessage()) : Compare(depth + 1);
                 if (left.Type == IrValueType.OptionI64 ||
                     right.Type == IrValueType.OptionI64)
@@ -3005,7 +4336,7 @@ public static partial class OresStructuredParser
                 {
                     Require(left, IrValueType.GuestError, "Type inspection requires Error in this backend");
                     string name = Current.Text;
-                    if (name is not ("Error" or "ArithmeticOverflowError" or "DivisionByZeroError"))
+                    if (name is not ("Error" or "ArithmeticOverflowError" or "DivisionByZeroError" or "OptionUnwrapError" or "ResultUnwrapError" or "OptionAbsentError"))
                         throw Error("Unsupported nominal Error type test");
                     index++;
                     left = TypedNode(new StructuredErrorTest(left.Offset, left, name, IsType: true), left);
@@ -3018,7 +4349,7 @@ public static partial class OresStructuredParser
                     if (Take("?"))
                         throw new FormatException(
                             $"Optional cast as? requires verified Option<T> lowering at offset {castAt}");
-                    if (Current.Text is not ("int" or "bool"))
+                    if (Current.Text is not ("int" or "bool" or "boolean"))
                         throw new FormatException(
                             $"Checked cast requires a reifiable supported scalar target at offset {castAt}");
                     IrValueType target = Type();
@@ -3102,6 +4433,12 @@ public static partial class OresStructuredParser
                     (Take("-") ? StructuredOperator.Subtract :
                     throw Error("Invalid additive operator"));
                 var right = Multiply(depth + 1);
+                if (linking?.AllowsHostedText == true && op == StructuredOperator.Add &&
+                    left.Type == IrValueType.GuestText && right.Type == IrValueType.GuestText)
+                {
+                    left = CheckedBinary(at, StructuredOperator.ConcatGuestText, left, right, IrValueType.GuestText);
+                    continue;
+                }
                 Require(left, IrValueType.I64, "Arithmetic requires int operands");
                 Require(right, IrValueType.I64, "Arithmetic requires int operands");
                 left = CheckedBinary(at, op, left, right, IrValueType.I64);
@@ -3125,10 +4462,65 @@ public static partial class OresStructuredParser
             }
             return left;
         }
+        // The only admitted anonymous call is an immediate zero-argument
+        // invocation of literal checked i64 arithmetic, with no closure ABI.
+        private StructuredExpr ClosedNullary(int depth)
+        {
+            Budget(depth);
+            try
+            {
+                Expect("||");
+                bool annotated = false;
+                if (Take("("))
+                {
+                    annotated = true;
+                    if (!Take(":")) Expect("=>");
+                    Expect("int");
+                    Expect(")");
+                }
+                else if (Take(":") || Take("=>")) { annotated = true; Expect("int"); }
+                Expect("->");
+                bool braced = Take("{");
+                if (braced) Expect("return");
+                int nesting = 0;
+                for (int j = index; j < tokens.Count; j++)
+                {
+                    string t = tokens[j].Text;
+                    if (nesting == 0 && (t == (braced ? ";" : ")") || (!braced && t == "as"))) break;
+                    if (t == "(") nesting++;
+                    else if (t == ")") nesting--;
+                    else if (t is not ("+" or "-" or "*") &&
+                             (t.Length == 0 || t[0] is < '0' or > '9'))
+                        throw Error("closed body requires literal i64 arithmetic");
+                    if (nesting < 0) throw Error("unbalanced closed body");
+                }
+                var body = Add(depth + 1);
+                Require(body, IrValueType.I64, "closed nullary result requires int");
+                if (braced) { Expect(";"); Expect("}"); }
+                if (Take("as"))
+                {
+                    if (annotated) throw new FormatException("duplicate lambda result annotation");
+                    Expect("<"); Expect("int"); Expect(">");
+                }
+                Expect(")");
+                Expect("(");
+                Expect(")");
+                return body;
+            }
+            catch (FormatException ex)
+            {
+                throw new FormatException("NET_CLOSED_NULLARY: " + ex.Message, ex);
+            }
+        }
+
         private StructuredExpr Unary(int depth)
         {
             Budget(depth);
             int offset = Current.Offset;
+            if (linking?.AllowsHostedText == true && IsOrdinaryText(Current.Text))
+                return TaggedPostfix(new StructuredGuestText(offset, ReadTextLiteral()), depth);
+            if (Current.Text == "spawn")
+                throw new FormatException($"E_SPAWN_OPTIONS_UNSUPPORTED: actor spawn requires typed initialization, resource admission and runtime lowering at offset {offset}");
             if (Take("match")) return ReadMatchValue(offset, depth);
             if (AtSyncTask())
             {
@@ -3142,6 +4534,8 @@ public static partial class OresStructuredParser
                 throw Error("E_SYNC_TASK_SUSPEND: this suspension lacks a same-thread continuation");
             if (Take("await"))
             {
+                if (Current.Text == "task")
+                    throw Error("E_SUSPENDS_UNSUPPORTED: scheduled task await requires typed continuation lowering");
                 var operand = Unary(depth + 1);
                 Require(operand, IrValueType.I64, "E_SUSPENDS_UNSUPPORTED: immediate await requires int");
                 return operand;
@@ -3158,9 +4552,14 @@ public static partial class OresStructuredParser
                 return TaggedPostfix(new StructuredGuestError(offset, message), depth);
             }
             if (Current.Text == "Integer" && index + 2 < tokens.Count &&
-                tokens[index + 1].Text == "." && tokens[index + 2].Text is "rem" or "mod")
+                tokens[index + 1].Text == "." && tokens[index + 2].Text is "rem" or "mod" or "bitXor")
             {
-                var operation = tokens[index + 2].Text == "rem" ? StructuredOperator.Remainder : StructuredOperator.Modulo;
+                var operation = tokens[index + 2].Text switch
+                {
+                    "rem" => StructuredOperator.Remainder,
+                    "mod" => StructuredOperator.Modulo,
+                    _ => StructuredOperator.BitXor
+                };
                 index += 3;
                 Expect("(");
                 var left = Expr(depth + 1);
@@ -3197,6 +4596,16 @@ public static partial class OresStructuredParser
                 throw new FormatException(
                     $"Runtime ownership operation requires typed lowering; unsupported in the .NET structured backend at offset {at}");
             }
+            if (Take("copy!") || Take("copy!!"))
+            {
+                // I64 and Bool are identity-free values. Lower their copy to
+                // the existing typed expression exactly once; no reference
+                // or ownership capability is manufactured.
+                var operand = Unary(depth + 1);
+                if (operand.Type is not (IrValueType.I64 or IrValueType.Bool))
+                    throw new FormatException($"E_COPY_UNSUPPORTED_TYPE: non-scalar copy needs checked ownership lowering at offset {offset}");
+                return operand;
+            }
             if (Take("+"))
             {
                 var operand = Unary(depth + 1);
@@ -3205,7 +4614,7 @@ public static partial class OresStructuredParser
             }
             // Prefix logical not on a bool operand. Lowered as a typed
             // conditional (operand ? false : true) over the existing bool CFG.
-            if (Current.Text == "!")
+            if (Current.Text is "!" or "¬")
             {
                 int at = Current.Offset;
                 index++;
@@ -3229,6 +4638,8 @@ public static partial class OresStructuredParser
             }
             if (Take("("))
             {
+                if (Current.Text == "||")
+                    return ClosedNullary(depth + 1);
                 var inner = Expr(depth + 1);
                 Expect(")");
                 return TaggedPostfix(inner, depth);
@@ -3279,8 +4690,27 @@ public static partial class OresStructuredParser
             var aggregate = FindAggregate(name);
             if (aggregate is not null)
             {
-                if (!Take(".")) throw Error("Aggregate value cannot escape its compile-time local");
-                string field = Name();
+                string field;
+                if (aggregate.Wrapper == "Tuple")
+                {
+                    int openAt = Current.Offset;
+                    Expect("[");
+                    if (!int.TryParse(Current.Text, NumberStyles.None, CultureInfo.InvariantCulture,
+                        out int slot) || slot < 0)
+                        throw Error("Tuple projection requires a nonnegative constant index");
+                    index++;
+                    int closeAt = Current.Offset;
+                    Expect("]");
+                    field = slot.ToString(CultureInfo.InvariantCulture);
+                    if (!aggregate.Values.ContainsKey(field)) throw Error("Tuple projection outside checked static shape");
+                    verifiedTupleBrackets.Add(openAt);
+                    verifiedTupleBrackets.Add(closeAt);
+                }
+                else
+                {
+                    if (!Take(".")) throw Error("Aggregate value cannot escape its compile-time local");
+                    field = Name();
+                }
                 if (!aggregate.Values.TryGetValue(field, out var exact))
                     throw Error("Unknown inferred aggregate field");
                 return exact switch
@@ -3312,10 +4742,73 @@ public static partial class OresStructuredParser
                     if (localBinding) throw Error("Qualified access on local values requires nominal type lowering");
                     name += "." + Name();
                 }
-            if (Take("("))
+            bool explicitGeneric = false;
+            bool scalarGeneric = scalarGenericParameters.TryGetValue(name, out string? genericParameter);
+            if (scalarGeneric && !localBinding && Take("<"))
+            {
+                explicitGeneric = true;
+                if (index + 1 < tokens.Count && tokens[index + 1].Text == "=")
+                {
+                    string label = Name();
+                    Expect("=");
+                    if (label != genericParameter)
+                        throw Error("E_GENERIC_BINDER: unknown named generic parameter");
+                }
+                Expect("int");
+                Expect(">");
+                Expect("(");
+            }
+            if (explicitGeneric || Take("("))
             {
                 if (localBinding) throw Error("Local value is not a statically bound callable");
                 var target=frozenTarget;
+                // Only the unqualified, unshadowed core gates are admitted.
+                // Frozen/linking profiles keep ordinary resolved dispatch.
+                if (target is null && linking is null && !frozenProvider &&
+                    (name is "And" or "Or" or "Xor") && !visible.ContainsKey(name))
+                {
+                    int packOpen = Current.Offset;
+                    bool pack = Take("[");
+                    var operands = new List<StructuredExpr>();
+                    if (Current.Text != (pack ? "]" : ")"))
+                    {
+                        do
+                        {
+                            if (operands.Count >= 32)
+                                throw Error("Boolean reduction operand budget exceeded");
+                            var operand = Expr(depth + 1);
+                            Require(operand, IrValueType.Bool, name + " requires bool operands");
+                            // Only literal packs in this profile. No premature
+                            // lazy evaluation of effectful array construction.
+                            if (pack && operand is not StructuredBool)
+                                throw Error("Boolean array pack requires bool literals");
+                            operands.Add(operand);
+                        }
+                        while (Take(","));
+                    }
+                    if (pack)
+                    {
+                        int packClose = Current.Offset;
+                        Expect("]");
+                        verifiedBooleanPackBrackets.Add(packOpen);
+                        verifiedBooleanPackBrackets.Add(packClose);
+                    }
+                    Expect(")");
+                    if (!pack && operands.Count < 2)
+                        throw Error(name + " requires at least two scalar operands");
+                    if (operands.Count == 0)
+                        return new StructuredBool(offset, name == "And");
+                    var op = name switch
+                    {
+                        "And" => StructuredOperator.LogicalAnd,
+                        "Or" => StructuredOperator.LogicalOr,
+                        _ => StructuredOperator.LogicalXor
+                    };
+                    var result = operands[0];
+                    for (int i = 1; i < operands.Count; i++)
+                        result = CheckedBinary(offset, op, result, operands[i], IrValueType.Bool);
+                    return result;
+                }
                 if (target is null&&!visible.TryGetValue(name, out target))
                     throw new FormatException(
                         $"Undefined, recursive or forward typed helper call at offset {offset}");
@@ -3326,6 +4819,13 @@ public static partial class OresStructuredParser
                     {
                         if (args.Count >= MaxParameters)
                             throw Error("Typed helper call argument budget exceeded");
+                        if (scalarGeneric && index + 1 < tokens.Count && tokens[index + 1].Text == ":")
+                        {
+                            string label = Name();
+                            Expect(":");
+                            if (args.Count != 0 || label != target.Parameters[0].Name)
+                                throw Error("E_GENERIC_BINDER: invalid named runtime argument");
+                        }
                         args.Add(args.Count < target.Parameters.Count
                             ? ExpectedExpr(depth + 1, target.Parameters[args.Count].Type)
                             : Expr(depth + 1));
@@ -3354,8 +4854,119 @@ public static partial class OresStructuredParser
                     ? new StructuredBool(offset, constant != 0)
                     : new StructuredInt(offset, constant);
             }
-            return new StructuredRead(offset, name, binding.Type);
+            return new StructuredRead(offset, binding.StorageName ?? name, binding.Type);
         }
+        private int conditionalReturnPlaces;
+        // Runtime-valued scalar slice: one private typed SSA snapshot.
+        // Reuse normal checked CFG branches and returns, never a second emitter.
+        // Do not admit local task/match exits or cleanup-bearing scopes here.
+        private (StructuredStmt Statement, bool Returns) ConditionalScalarReturn(int depth, int at)
+        {
+            if (localReturn is not null || inlineTaskDepth != 0 || guardFailureDepth != 0 ||
+                trapOperandDepth != 0 || lexicalDeferScope is not null)
+                throw Error("E_CONDITIONAL_RETURN_SCOPE_UNSUPPORTED");
+            bool explicitSelector = Current.Text is "^?=" or "return?=";
+            index++;
+            var selectors = new HashSet<(IrValueType Type, long Bits)>();
+            if (explicitSelector)
+            {
+                int openingOffset = Current.Offset;
+                bool list = Take("[");
+                do
+                {
+                    if (selectors.Count >= 64)
+                        throw Error("E_CONDITIONAL_SELECTOR_LIMIT");
+                    var item = ReadConditionalSelector();
+                    if (!selectors.Add(item))
+                        throw Error("E_CONDITIONAL_SELECTOR_DUPLICATE");
+                } while (list && Take(","));
+                if (list)
+                {
+                    int closingOffset = Current.Offset;
+                    Expect("]");
+                    // Only this successfully parsed selector pair is exempted.
+                    // The full-program collection gate still rejects every unrelated bracket.
+                    verifiedConditionalSelectorBrackets.Add(openingOffset);
+                    verifiedConditionalSelectorBrackets.Add(closingOffset);
+                }
+            }
+            var value = Expr(depth + 1);
+            bool option = value.Type == IrValueType.OptionI64;
+            bool result = value.Type is IrValueType.ResultI64 or IrValueType.ResultI64Text;
+            if ((option || result) && (explicitSelector || activeReturnType != IrValueType.I64))
+                throw Error("E_CONDITIONAL_TAGGED_RETURN_TYPE");
+            if (!option && !result && (value.Type is not (IrValueType.I64 or IrValueType.Bool) ||
+                value.Type != activeReturnType))
+                throw Error("E_CONDITIONAL_RETURN_TYPE");
+            if (selectors.Any(s => s.Type != value.Type))
+                throw Error("E_CONDITIONAL_SELECTOR_TYPE");
+            Expect(";");
+            // Unspellable compiler-private binding. The enclosing true arm
+            // confines its lifetime to this statement and prevents a hidden
+            // local from entering any later loop/join environment.
+            string place = "$atto_conditional_return_" + conditionalReturnPlaces++;
+            var read = new StructuredRead(at, place, value.Type);
+            StructuredExpr approval;
+            if (option)
+                approval = new StructuredOptionPresent(at, read);
+            else if (result)
+                approval = new StructuredResultInspect(at, read, CfgOpcode.ResultIsOk, IrValueType.Bool);
+            else if (!explicitSelector)
+                approval = value.Type == IrValueType.Bool ? read :
+                    CheckedBinary(at, StructuredOperator.NotEqualI64, read,
+                        new StructuredInt(at, 0), IrValueType.Bool);
+            else
+            {
+                // Canonical order gives deterministic artifacts; predicates
+                // read only the already-evaluated operand. Because admission
+                // rejects duplicate typed keys, equality leaves are mutually
+                // exclusive. Eager XOR is therefore union membership, without
+                // two short-circuit CFG blocks per internal OR node. All leaves
+                // are nonfaulting comparisons of the saved scalar and literals.
+                var ordered = selectors.OrderBy(s => s.Bits).ToArray();
+                StructuredExpr Membership(int start, int count)
+                {
+                    if (count == 1)
+                    {
+                        StructuredExpr constant = value.Type == IrValueType.Bool
+                            ? new StructuredBool(at, ordered[start].Bits != 0)
+                            : new StructuredInt(at, ordered[start].Bits);
+                        return CheckedBinary(at, value.Type == IrValueType.Bool
+                            ? StructuredOperator.EqualBool : StructuredOperator.EqualI64,
+                            read, constant, IrValueType.Bool);
+                    }
+                    int left = count / 2;
+                    return CheckedBinary(at, StructuredOperator.LogicalXor,
+                        Membership(start, left), Membership(start + left, count - left),
+                        IrValueType.Bool);
+                }
+                approval = Membership(0, ordered.Length);
+            }
+            // Only the true tag edge may project the payload. Some(0)
+            // returns zero; None never reaches the checked unwrap.
+            StructuredExpr returned = option ? new StructuredOptionUnwrap(at, read) :
+                result ? new StructuredResultInspect(at, read, CfgOpcode.ResultUnwrap, IrValueType.I64) : read;
+            var gated = new StructuredIf(at, approval,
+                new StructuredStmt[] { new StructuredReturn(at, returned) }, null);
+            return (new StructuredIf(at, new StructuredBool(at, true),
+                new StructuredStmt[] { new StructuredLet(at, place, value.Type, value, StructuredBindingKind.Val), gated },
+                null), false);
+        }
+
+        private (IrValueType Type, long Bits) ReadConditionalSelector()
+        {
+            if (Take("true")) return (IrValueType.Bool, 1L);
+            if (Take("false")) return (IrValueType.Bool, 0L);
+            bool negative = Take("-");
+            string raw = Current.Text;
+            if (raw.Length == 0 || !Digit(raw[0]) ||
+                !long.TryParse((negative ? "-" : "") + raw.Replace("_", "", StringComparison.Ordinal),
+                    NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long bits))
+                throw Error("E_CONDITIONAL_SELECTOR_LITERAL");
+            index++;
+            return (IrValueType.I64, bits);
+        }
+
         private static void Require(StructuredExpr expression,
             IrValueType expected, string reason)
         {

@@ -5,8 +5,10 @@ internal static class ActorRuntimeSelfTest
 {
     public static void Run()
     {
+        SpawnQuotaTracksPhysicalOwnership();
         DemandBackedActorRuntimeReusesQuotaAfterStop();
         ThreeKindsUseAssignedDomainsAndActorArenas();
+        DispatcherNeverExecutesActorWorkInlineOnProducer();
         UnknownActorKindFailsBeforeNativeAllocation();
         AsyncVoidHostHandlerFailsBeforeNativeAllocation();
         RejectedMessagesDoNotStartCarriers();
@@ -41,6 +43,87 @@ internal static class ActorRuntimeSelfTest
         Console.WriteLine("ACTOR_IO_HOST_INTEGRATION_PASS");
         Console.WriteLine(
             "PASS .NET integrated actor runtime mailbox, arena, domains, stop and fault isolation");
+    }
+
+    private static void SpawnQuotaTracksPhysicalOwnership()
+    {
+        var charge = new ActorSpawnQuotaGate.Charge(4608, 1024, 1024 * 1024, 256);
+        var gate = new ActorSpawnQuotaGate(charge, 2, 1);
+        using (var tiny = new ActorRuntime(Options(quota: gate, nativeBytes: 1)))
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                try
+                {
+                    tiny.Spawn(ActorKind.Private, (_, _) => { });
+                    throw new Exception("native allocation should fail");
+                }
+                catch (InvalidOperationException e) when (e.Message.Contains("budget")) { }
+                Require(tiny.LiveActors == 0 && gate.Usage == default &&
+                    tiny.NativeReservedBytes == 0, "failed allocation refunded spawn");
+            }
+        }
+
+        using var first = new ActorRuntime(Options(quota: gate));
+        using var peer = new ActorRuntime(Options(quota: gate));
+        using var pinned = new ManualResetEventSlim();
+        ActorArenaLifetimePin? pin = null;
+        var actor = first.Spawn(ActorKind.Private, (context, _) =>
+        {
+            pin = context.PinLifetime();
+            pinned.Set();
+        });
+        var terminated = first.ObserveTermination(actor);
+        try
+        {
+            first.Send(actor, new byte[] { 42 });
+            Require(pinned.Wait(TimeSpan.FromSeconds(5)), "pin acquired");
+            first.Stop(actor);
+            Require(WaitUntil(() => first.LiveActors == 0), "logical retirement");
+            Require(!terminated.IsCompleted && gate.Usage == charge, "pin retains spawn charge");
+            try
+            {
+                peer.SpawnWithIo(ActorKind.Shared, (_, _) => { });
+                throw new Exception("pinned capacity reused");
+            }
+            catch (InvalidOperationException e) when (e.Message == "E_SPAWN_QUOTA") { }
+            Require(peer.NativeReservedBytes == 0 && peer.LiveActors == 0, "denied before allocation");
+        }
+        finally { pin?.Dispose(); }
+        Require(terminated.Wait(TimeSpan.FromSeconds(5)) && gate.Usage == default,
+            "terminal observation follows quota refund");
+        var successor = peer.SpawnWithIo(ActorKind.Shared, (_, _) => { }).Actor;
+        Require(gate.Usage == charge, "replacement charged");
+        var done = peer.ObserveTermination(successor);
+        peer.Stop(successor);
+        Require(done.Wait(TimeSpan.FromSeconds(5)) && gate.Usage == default, "replacement refunded");
+        using var borrowed = new ActorRuntime(Options(quota: gate, nativeSlotBytes: 16));
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var busy = borrowed.SpawnBorrowed(ActorKind.Private, (_, payload) =>
+        {
+            if (payload.Length == 1 && payload[0] == 42) entered.Set();
+            if (!resume.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+        });
+        var idle = borrowed.ObserveTermination(busy);
+        try
+        {
+            borrowed.Send(busy, new byte[] { 42 });
+            Require(entered.Wait(TimeSpan.FromSeconds(5)), "borrowed turn started");
+            borrowed.Stop(busy);
+            Require(gate.Usage == charge && !idle.IsCompleted, "active turn retains quota");
+        }
+        finally { resume.Set(); }
+        Require(idle.Wait(TimeSpan.FromSeconds(5)) && gate.Usage == default &&
+            borrowed.NativeReservedBytes == 0, "native mailbox and turn refunded");
+
+        var fault = peer.Spawn(ActorKind.Shared, (_, _) => throw new Exception("synthetic fault"));
+        var failed = peer.ObserveTermination(fault);
+        peer.Send(fault, new byte[] { 1 });
+        Require(WaitUntil(() => failed.IsCompleted) && failed.IsFaulted &&
+            failed.Exception!.InnerException is InvalidOperationException &&
+            gate.Usage == default, "fault releases quota before notification");
+        Console.WriteLine("ACTOR_SPAWN_PHYSICAL_QUOTA_PASS");
     }
 
     // Real actor runtime paths: one actor handler sends to a second mailbox.
@@ -790,6 +873,31 @@ internal static class ActorRuntimeSelfTest
         Require(staleDenied, "retired actor must not reissue termination authority");
     }
 
+    private static void DispatcherNeverExecutesActorWorkInlineOnProducer()
+    {
+        using var dispatcher = new ActorDispatchDomains(new ActorDispatcherOptions
+        {
+            PrivateWorkers = 2,
+            SharedWorkers = 2,
+            UntrustedWorkers = 1,
+            QueueCapacityPerDomain = 16
+        });
+        using var completed = new ManualResetEventSlim(false);
+        int submitterThreadId = Environment.CurrentManagedThreadId;
+        int executingThreadId = 0;
+        Require(dispatcher.TryDispatch(ActorKind.Shared, () =>
+        {
+            Volatile.Write(ref executingThreadId, Environment.CurrentManagedThreadId);
+            completed.Set();
+        }), "runtime accepts bounded shared-domain dispatch");
+        Require(completed.Wait(TimeSpan.FromSeconds(5)),
+            "worker executes admitted shared-domain work");
+        Require(Volatile.Read(ref executingThreadId) != submitterThreadId,
+            "producer/completion callback must not execute actor work inline");
+        Require(dispatcher.CompletedWorkItems <= 1,
+            "completed-work accounting may lag but cannot duplicate dispatch");
+    }
+
     private static void UnknownActorKindFailsBeforeNativeAllocation()
     {
         using var runtime = new ActorRuntime(Options());
@@ -864,7 +972,9 @@ internal static class ActorRuntimeSelfTest
     }
 
     private static ActorRuntimeOptions Options(
-        int ioBytes = 64 * 1024 * 1024, int ioRecords = 65_536) => new()
+        int ioBytes = 64 * 1024 * 1024, int ioRecords = 65_536,
+        ActorSpawnQuotaGate? quota = null, long nativeBytes = 1024 * 1024,
+        int nativeSlotBytes = 0) => new()
     {
         MaxIoQueuedBytes = ioBytes,
         MaxIoQueuedRecords = ioRecords,
@@ -877,7 +987,9 @@ internal static class ActorRuntimeSelfTest
         ActorMaxAllocations = 64,
         ActorMaxLifetimePins = 16,
         ActorMaxReadLoans = 16,
-        NativeBudgetBytes = 1024 * 1024,
+        NativeMailboxSlotBytes = nativeSlotBytes,
+        SpawnQuota = quota,
+        NativeBudgetBytes = nativeBytes,
         Dispatcher = new ActorDispatcherOptions
         {
             PrivateWorkers = 2,
@@ -1165,10 +1277,13 @@ internal static class ActorRuntimeSelfTest
     {
         using var runtime = new ActorRuntime(Options());
         using var pinned = new ManualResetEventSlim();
+        using var successorDone = new ManualResetEventSlim();
         ActorArenaLifetimePin? lifetimePin = null;
+        ActorArenaHandle? retiredHandle = null;
 
         var actor = runtime.Spawn(ActorKind.Private, (context, _) =>
         {
+            retiredHandle = context.AllocatePersistent(1);
             lifetimePin = context.PinLifetime();
             pinned.Set();
         });
@@ -1188,10 +1303,42 @@ internal static class ActorRuntimeSelfTest
         Require(runtime.NativeReservedBytes == reserved,
             "lifetime pin delays physical arena reclaim after actor stop");
 
-        Task.Run(() => lifetimePin!.Dispose()).GetAwaiter().GetResult();
-        lifetimePin!.Dispose();
+        try
+        {
+            var successor = runtime.Spawn(ActorKind.Private, (context, _) =>
+            {
+                Span<byte> value = stackalloc byte[1];
+                bool foreignDenied = false;
+                try { context.Read(retiredHandle!, 0, value); }
+                catch (InvalidOperationException) { foreignDenied = true; }
+                Require(foreignDenied, "successor cannot read the pinned old arena");
+                var own = context.AllocatePersistent(1);
+                value[0] = 42;
+                context.Write(own, 0, value);
+                value[0] = 0;
+                context.Read(own, 0, value);
+                Require(value[0] == 42, "successor can use its own native arena");
+                successorDone.Set();
+            });
+            runtime.Send(successor, new byte[] { 2 });
+            Require(successorDone.Wait(TimeSpan.FromSeconds(5)) &&
+                    WaitUntil(() => runtime.CompletedMessages == 2),
+                "successor finishes while the old backing remains pinned");
+            Require(runtime.NativeReservedBytes == 2 * reserved,
+                "successor and pinned old backing have separate charges");
+            runtime.Stop(successor);
+            Require(WaitUntil(() => runtime.LiveActors == 0 &&
+                                  runtime.NativeReservedBytes == reserved),
+                "successor retires without releasing the old backing charge");
+        }
+        finally
+        {
+            Task.Run(() => lifetimePin!.Dispose()).GetAwaiter().GetResult();
+            lifetimePin!.Dispose();
+        }
         Require(WaitUntil(() => runtime.NativeReservedBytes == 0),
             "off-carrier pin release performs final physical reclaim");
+        Console.WriteLine("NET_STOP_PINNED_PEER_PASS own_value=42 foreign_denied=1 outstanding_bytes=0");
     }
 
     private static void HandlerFaultRetiresOnlyThatActor()
