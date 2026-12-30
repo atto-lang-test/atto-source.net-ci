@@ -76,6 +76,8 @@ internal static class OwnedNominalBorrowReportTests
             Array.IndexOf(temporaryOps, ended) >= Array.IndexOf(temporaryOps, dropped))
             throw new Exception("Temporary call loan must retain the checked owner until its loan expires");
 
+        ArgumentUnwind();
+
         JsonElement moved = Report(Item + "pub fnc main() -> int { val p = new Item(21); loop { if p.value eq 21 do val q = take! p; break; fi } return p.value; }").Single();
         RequireVerdict(moved, "reject", "E_MOVED"); RequireOps(moved, "Move", "Read", "DropIfOwned");
         JsonElement unsupported = Report(Item + "pub fnc main() -> int { let p = new Item(21); set p <- new Item(42); return p.value; }").Single();
@@ -88,4 +90,46 @@ internal static class OwnedNominalBorrowReportTests
         if (deferred.Any(row => !row.TryGetProperty("mirUnavailable", out _)))
             throw new Exception("Retained borrowed call requires source-level contract verification");
     }
+    private static void ArgumentUnwind()
+    {
+        const string program = Item + """
+            fnc inspect(take! Item first, Item second, int third): int {
+                return first.value + second.value + third;
+            }
+            fnc fail(take! Item other): int { throw! new Error("expected"); }
+            pub fnc main(): int {
+                val x = new Item(21);
+                val y = new Item(21);
+                try { return inspect(first: take! x, second: new Item(21), third: fail(take! y)); }
+                catch (e) { return 42; }
+            }
+            """;
+        JsonElement row = Report(program)[^1];
+        RequireVerdict(row, "accept");
+        JsonElement[] blocks = row.GetProperty("mir").GetProperty("blocks").EnumerateArray().ToArray();
+        static JsonElement[] Ops(JsonElement block) => block.GetProperty("instructions").EnumerateArray()
+            .Select(instruction => instruction.GetProperty("op")).ToArray();
+        static string Kind(JsonElement op) => op.GetProperty("op").GetString()!;
+        int catchId = blocks[0].GetProperty("successors")[1].GetInt32();
+        JsonElement[] transfers = blocks.SelectMany(Ops).Where(op => Kind(op) == "Move").ToArray();
+        int firstMoved = transfers[0].GetProperty("into").GetInt32();
+        int lastMoved = transfers[1].GetProperty("into").GetInt32();
+        JsonElement borrow = blocks.SelectMany(Ops).Single(op => Kind(op) == "Borrow");
+        int owner = borrow.GetProperty("owner").GetInt32();
+        int loan = borrow.GetProperty("loan").GetInt32();
+        JsonElement[] unwind = blocks.Where(block => block.GetProperty("successors").EnumerateArray()
+                .Any(successor => successor.GetInt32() == catchId))
+            .Select(Ops).Single(ops => ops.Any(op => Kind(op) == "EndBorrow"));
+        if (unwind.Length != 4 ||
+            Kind(unwind[0]) != "EndBorrow" || unwind[0].GetProperty("loan").GetInt32() != loan ||
+            Kind(unwind[1]) != "Drop" || unwind[1].GetProperty("owner").GetInt32() != lastMoved ||
+            Kind(unwind[2]) != "DropIfOwned" || unwind[2].GetProperty("owner").GetInt32() != owner ||
+            Kind(unwind[3]) != "Drop" || unwind[3].GetProperty("owner").GetInt32() != firstMoved)
+            throw new Exception("Exceptional call edge must end the operand loan and retire unpublished owners in reverse order before catch");
+
+        string negative = program.Replace("catch (e) { return 42; }",
+            "catch (e) { return x.value; }", StringComparison.Ordinal);
+        RequireVerdict(Report(negative)[^1], "reject", "E_MOVED");
+    }
+
 }

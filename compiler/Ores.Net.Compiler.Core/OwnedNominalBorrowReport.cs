@@ -281,14 +281,32 @@ public static partial class OresStructuredParser
                 if (handlers.Count == 0) { Return(activeLoans, node); return; }
                 Handler handler = handlers.Peek(); ExitScopes(scopes, handler.ScopeCount, node); Link(handler.Catch);
             }
-            internal void ExceptionalMove(IReadOnlyList<Dictionary<string, Binding>> scopes, int node)
+            internal void ExitCallTemporaries(IEnumerable<CallTemporary> temporaries, int node)
+            {
+                foreach (CallTemporary temporary in temporaries.Reverse())
+                {
+                    if (temporary.BorrowedOwner is { } owner) LeaveScope([owner], node);
+                    else DropTemporary(temporary.TransferredOwner, node);
+                }
+            }
+
+            internal void ExceptionalMove(IReadOnlyList<Dictionary<string, Binding>> scopes,
+                IEnumerable<Loan> callLoans, IEnumerable<CallTemporary> temporaries, int movedOwner, int node)
             {
                 if (!Active || handlers.Count == 0) return;
                 Handler handler = handlers.Peek();
                 Block normal = NewBlock(), failed = NewBlock();
                 trace!.Current!.Successors.Add(normal.Id);
                 trace.Current.Successors.Add(failed.Id);
-                Select(failed.Id); ExitScopes(scopes, handler.ScopeCount, node); Link(handler.Catch);
+                Select(failed.Id);
+                // No invocation can outlive failure of its argument evaluation.
+                // End caller-owned temporary loans and retire unpublished
+                // moved operands before unwinding enclosing lexical scopes.
+                foreach (Loan loan in callLoans.Reverse()) EndLoan(loan, node);
+                DropTemporary(movedOwner, node);
+                ExitCallTemporaries(temporaries, node);
+                ExitScopes(scopes, handler.ScopeCount, node);
+                Link(handler.Catch);
                 Select(normal.Id);
             }
             internal Handler? TryCatch()

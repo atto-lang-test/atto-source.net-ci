@@ -180,6 +180,8 @@ public static partial class OresStructuredParser
         private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
         private readonly List<Dictionary<string, Binding>> scopes = [];
         private readonly List<Loan> callLoans = [];
+        internal sealed record CallTemporary(Binding? BorrowedOwner, int TransferredOwner);
+        private readonly List<CallTemporary> callTemporaries = [];
         private readonly List<Loan> localLoans = [];
         private IEnumerable<Loan> ActiveLocalLoans => localLoans.Where(loan => loan.Active);
         private bool HasActiveLocalLoans => ActiveLocalLoans.Any();
@@ -1311,6 +1313,7 @@ public static partial class OresStructuredParser
             localLoans.Clear();
             returnedReadLastMention = null;
             callLoans.Clear();
+            callTemporaries.Clear();
             loops.Clear();
             exceptionalFlows.Clear();
             loopBreakFloor = 0;
@@ -1575,12 +1578,12 @@ public static partial class OresStructuredParser
         // An exception may leave immediately after a move, even where a branch
         // subsequently returns or restores the owner. Keep its conservative
         // state in every enclosing catch's entry snapshot.
-        private void RecordExceptionalMove(Binding binding)
+        private void RecordExceptionalMove(Binding binding, int movedOwner = 0)
         {
             foreach (var exceptional in exceptionalFlows)
                 if (exceptional.TryGetValue(binding, out var previous))
                     exceptional[binding] = previous.Join(BindingLiveness.Capture(binding));
-            borrowObserver?.ExceptionalMove(scopes, Current.Offset);
+            borrowObserver?.ExceptionalMove(scopes, callLoans, callTemporaries, movedOwner, Current.Offset);
         }
 
         private bool Statements(int indentation, params string[] terminators)
@@ -2240,7 +2243,7 @@ public static partial class OresStructuredParser
                 if (HasConflictingLoan(operand, mutable: true))
                     throw Error("BORROW", "cannot move an owner borrowed by an active loan");
                 binding.Live = false;
-                RecordExceptionalMove(binding);
+                RecordExceptionalMove(binding, reportOwner);
                 return new Value(operand.Type, Access.Owned, $"OwnedMove.Take(ref {operand.Code})",
                     Writable: !operand.Type.Shared, ReportOwner: reportOwner, ExplicitOwnershipTransfer: true);
             }
@@ -2943,7 +2946,7 @@ public static partial class OresStructuredParser
             var supplied = new bool[formal.Count];
             bool sawNamed = false;
             var loans = new List<Loan>();
-            var temporaries = new List<Binding>();
+            int firstTemporary = callTemporaries.Count;
             void Borrow(Value? value, bool mutable, bool explicitArgument = false)
             {
                 if (value is null) return;
@@ -2966,12 +2969,12 @@ public static partial class OresStructuredParser
                     if (retainsTemporaryLoan)
                         borrowObserver?.Unavailable("owned temporary retained by a managed continuation requires its task-lifetime graph");
                     source = new Binding("_call_temporary", value.Type, owns: true, mutable: false, writable: value.Writable);
-                    temporaries.Add(source);
                     if (borrowObserver is { } observer)
                     {
                         if (!ReportTypeSupported(value.Type))
                             observer.Unavailable("temporary owner type outside the ownership report profile");
                         observer.Bind(source, Current.Offset, value.ReportOwner);
+                        callTemporaries.Add(new CallTemporary(source, 0));
                     }
                 }
                 if (mutable) EnsureWritable(value);
@@ -3018,8 +3021,13 @@ public static partial class OresStructuredParser
                             scopedLoan |= value.Mode != Access.Owned;
                             Borrow(value, parameter.Mode != ParameterMode.Borrow, explicitArgument: true);
                         }
-                        if (terminalTransfer || parameter.Mode is ParameterMode.Take or ParameterMode.ImplicitTake)
-                            borrowObserver?.DropTemporary(value.ReportOwner, Current.Offset);
+                        if (value.ReportOwner != 0 &&
+                            (terminalTransfer || parameter.Mode is ParameterMode.Take or ParameterMode.ImplicitTake))
+                        {
+                            // Caller owns already evaluated operands until the
+                            // complete argument packet can be delivered.
+                            callTemporaries.Add(new CallTemporary(null, value.ReportOwner));
+                        }
                         // C# evaluates named actuals once in their lexical order
                         // while binding them to the statically selected formal slots.
                         actual.Add(named ? BindingIdentifier(parameter.Name, slot) + ": " + value.Code : value.Code);
@@ -3032,13 +3040,13 @@ public static partial class OresStructuredParser
             }
             finally
             {
-                foreach (Loan loan in loans)
+                foreach (Loan loan in loans.AsEnumerable().Reverse())
                 {
                     borrowObserver?.EndLoan(loan, Current.Offset);
                     callLoans.Remove(loan);
                 }
-                foreach (Binding temporary in temporaries)
-                    borrowObserver?.LeaveScope([temporary], Current.Offset);
+                borrowObserver?.ExitCallTemporaries(callTemporaries.Skip(firstTemporary), Current.Offset);
+                callTemporaries.RemoveRange(firstTemporary, callTemporaries.Count - firstTemporary);
             }
         }
 
@@ -3057,7 +3065,7 @@ public static partial class OresStructuredParser
                 throw Error("OWNERSHIP", "consuming operation requires an unborrowed owning receiver");
             int reportOwner = borrowObserver?.Move(binding, Current.Offset) ?? 0;
             binding.Live = false;
-            RecordExceptionalMove(binding);
+            RecordExceptionalMove(binding, reportOwner);
             return new Value(value.Type, Access.Owned, $"OwnedMove.Take(ref {value.Code})",
                 Writable: !value.Type.Shared, ReportOwner: reportOwner);
         }
