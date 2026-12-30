@@ -21,6 +21,22 @@ expect_42() {
   echo "ATTO_DIRECT_CIL_$label"_PASS exit=42
 }
 dotnet build "$compiler" -c Release
+
+# The integer exit42 guest alone cannot check the generated float ABI.
+# The float host calls quotient and passthrough and checks overflow before
+# widening. Rebuild it so incremental outputs cannot mask a stale reference.
+float_host=tests/Atto.Cil.Float.Guest.Host/Atto.Cil.Float.Guest.Host.csproj
+dotnet run --no-build -c Release --project "$compiler" -- fixtures/cil/float-division.atto "$guest"
+test -s "$guest"
+dotnet build "$float_host" -c Release --no-incremental
+expect_42 FLOAT_CORECLR dotnet run --no-build -c Release --project "$float_host"
+float_dir="$(mktemp -d)"
+dotnet publish "$float_host" -c Release -r linux-x64 -p:PublishAot=true \
+  --self-contained true -o "$float_dir"
+expect_42 FLOAT_NATIVEAOT "$float_dir/Atto.Cil.Float.Guest.Host"
+rm -rf "$float_dir"
+rm -f "$guest"
+
 dotnet run --no-build -c Release --project "$compiler" -- fixtures/cil/exit42.atto "$guest"
 test -s "$guest"
 

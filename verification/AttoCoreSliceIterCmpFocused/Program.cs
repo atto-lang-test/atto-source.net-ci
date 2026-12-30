@@ -46,10 +46,12 @@ internal static class AttoCoreSliceIterCmpFocused
                 string identity = "@atto.core/" + stem + ".atto";
                 var matches = compiled.Sources.Where(x => x.Path == identity).ToArray();
                 Check(matches.Length == 1, identity + " canonical unique identity");
-                byte[] bytes = File.ReadAllBytes(Path.Combine("core", stem + ".atto"));
-                byte[] embeddedBytes = File.ReadAllBytes(
-                    Path.Combine("library", "atto.core", stem + ".atto"));
-                Check(bytes.AsSpan().SequenceEqual(embeddedBytes),
+                // cmp is owned by the layered library; slice and iter also keep a core/ copy.
+                byte[] bytes = File.ReadAllBytes(stem == "cmp"
+                    ? Path.Combine("library", "core", "cmp.atto")
+                    : Path.Combine("library", "atto.core", stem + ".atto"));
+                Check(stem == "cmp" || bytes.AsSpan().SequenceEqual(
+                    File.ReadAllBytes(Path.Combine("core", stem + ".atto"))),
                     stem + " source and embedded resource provenance");
                 string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
                 Check(matches[0].Sha256 == digest, identity + " pinned source SHA-256");

@@ -566,6 +566,18 @@ try
     }
     if ((validEmitSource && args[0] == "emit-csharp") || validCheck || validStructuredCheck)
     {
+        if (!validStructuredCheck && Path.GetExtension(args[1]) == ".atto" &&
+            OresParser.TryEmitActorLifecycle(source) is { } lifecycle)
+        {
+            if (validEmitSource)
+            {
+                if (!string.Equals(Path.GetExtension(args[3]), ".cs", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Actor lifecycle source output requires .cs extension");
+                WriteAtomicSource(args[3], lifecycle);
+            }
+            Console.WriteLine("Verified single-turn actor lifecycle");
+            return 0;
+        }
         var guest = OresParser.TryEmitVerifiedProtocolGuest(source);
         if (guest is not null)
         {

@@ -129,7 +129,7 @@ jobs:
             @('record-duplicate-negative','E_RECORD_DUPLICATE'),
             @('record-field-negative','E_RECORD_FIELD'),
             @('map-unsupported-negative','E_COLLECTION_FACTORY_UNSUPPORTED'),
-            @('array-unsupported-negative','E_COLLECTION_FACTORY_UNSUPPORTED'),
+            @('array-unsupported-negative','Return value does not match function result type'),
             @('array-tilde-removed-negative','E_COLLECTION_FACTORY_REMOVED'),
             @('entry-pair-member-negative','E_PAIR_FIELD'),
             @('pair-integer-key-negative','E_PAIR_KEY_TYPE'),

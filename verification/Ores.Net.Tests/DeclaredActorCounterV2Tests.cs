@@ -50,6 +50,50 @@ internal static class DeclaredActorCounterV2Tests
             "generated actor " + label + " did not reclaim all native arena bytes");
     }
 
+    internal static void VerifyGeneratedSpawnQuota()
+    {
+        // One observer plus one generated counter. The runtime has spare
+        // actor slots so only the shared resource limit can deny the third.
+        var unit = new ActorSpawnQuotaGate.Charge(4608, 1024, 4096, 8);
+        var limit = new ActorSpawnQuotaGate.Charge(9216, 2048, 8192, 16);
+        var gate = new ActorSpawnQuotaGate(limit, 3, 1);
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = 3, ActorPersistentBytes = 4096, ActorScratchBytes = 512,
+            ActorMaxAllocations = 64, MailboxBytes = 4096, MailboxMessages = 8,
+            SpawnQuota = gate
+        });
+        using var replies = new System.Collections.Concurrent.BlockingCollection<byte[]>(2);
+        var observer = runtime.Spawn(ActorKind.Shared, (_, data) => replies.Add(data.ToArray()));
+        var observerDone = runtime.ObserveTermination(observer);
+        Span<byte> stop = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(stop, 4);
+        for (int round = 0; round < 2; ++round)
+        {
+            var actor = DeclaredActor_Counter.SpawnRuntime(runtime, observer);
+            var done = runtime.ObserveTermination(actor);
+            long before = runtime.NativeReservedBytes;
+            try
+            {
+                DeclaredActor_Counter.SpawnRuntime(runtime, observer);
+                throw new Exception("over-budget counter admitted");
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "E_SPAWN_QUOTA") { }
+            Require(gate.Usage == limit && runtime.LiveActors == 2 &&
+                runtime.NativeReservedBytes == before, "denial changed live resources");
+            runtime.Send(actor, stop);
+            Require(replies.TryTake(out var reply, 5000) && reply.Length == 16 &&
+                System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(reply) == actor.Id &&
+                System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(reply.AsSpan(8)) == 4,
+                "generated actor must reply from fresh state");
+            Require(done.Wait(5000) && gate.Usage == unit, "counter self-stop did not refund");
+        }
+        runtime.Stop(observer);
+        Require(observerDone.Wait(5000) && gate.Usage == default && runtime.NativeReservedBytes == 0,
+            "final reservation did not settle");
+        Console.WriteLine("GENERATED_COUNTER_SPAWN_QUOTA_PASS");
+    }
+
     public static void Run()
     {
         using var corpus = JsonDocument.Parse(File.ReadAllText(
@@ -253,6 +297,7 @@ internal static class DeclaredActorCounterV2Tests
         // runtime, not a host-side simulated Counter. Malformed mailbox input
         // must terminate with a fault; checked overflow must not publish a
         // clean actor completion or retain actor-owned native state.
+        VerifyGeneratedSpawnQuota();
         AssertGeneratedFaultTerminates("malformed-mail", (runtime, worker) =>
             runtime.Send(worker, new byte[] { 0xAB }));
         AssertGeneratedFaultTerminates("checked-overflow", (runtime, worker) =>

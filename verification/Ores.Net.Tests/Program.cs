@@ -916,6 +916,7 @@ SuiteLedger.Run("AttoActorCohortV1Tests.Run", () => AttoActorCohortV1Tests.Run()
 SuiteLedger.Run("ShiftOperatorTests.Run", () => ShiftOperatorTests.Run()); // atto-spec bitwise-and-stream-operators-v1 shifts on the real CLR
 SuiteLedger.Run("DeclaredActorCounterV2Tests.Run", () => DeclaredActorCounterV2Tests.Run());
 SuiteLedger.Run("CounterMainV2Tests.Run", () => CounterMainV2Tests.Run());
+SuiteLedger.Run("ActorSpawnQuotaGateSelfTest.Run", () => ActorSpawnQuotaGateSelfTest.Run());
 SuiteLedger.Run("SourceByteBudgetTests.Run", () => SourceByteBudgetTests.Run());
 SuiteLedger.Run("ExecutionGraphV1Tests.Run", () => ExecutionGraphV1Tests.Run());
 SuiteLedger.Run("OwnedF32RegionV1Tests.Run", () => OwnedF32RegionV1Tests.Run());
