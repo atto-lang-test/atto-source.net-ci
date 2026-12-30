@@ -19,3 +19,15 @@ ATTO_NET_GUEST=native sh /path/to/check.sh "$PWD/verification/actor-lifecycle/ad
 ```
 
 The sibling fixture exercises root-mediated forwarding. It does not certify direct actor-to-actor addressing or overlapping receives.
+
+## Hosted child budget
+
+The launcher reads `ATTO_WORKERS_MAX_CHILDREN` before starting the group.
+An absent setting retains the profile's existing bounds. Accept one ASCII
+digit from 1 through 8. A malformed setting yields `E_SPAWN_POLICY` and
+excess children yield `E_SPAWN_QUOTA`, both with exit 1 before readiness.
+A serial counter consumes one slot across all turns. This policy cannot
+increase compiler limits or supply a missing supervisor.
+
+This is hosted behavior. Environment access, output and scheduling stay
+outside portable core and alloc. No guest environment capability is granted.
