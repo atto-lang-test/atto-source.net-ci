@@ -77,6 +77,9 @@ public sealed class ActorHttpExchange
     public void Respond(ActorContext actor, int status, string contentType, string body) =>
         _lease.Respond(actor, _generation, status, contentType, body);
 
+    internal void RespondBytes(ActorContext actor, int status, string contentType, IEnumerable<long> values) =>
+        _lease.RespondBytes(actor, _generation, status, contentType, values);
+
     internal CancellationToken SourceCancellation => _lease.SourceCancellation;
     internal string SourceTiming(ActorContext actor) => _lease.ServerTiming(actor, _generation);
     internal long MoveToClaimNs(ActorContext actor) => _lease.MoveToClaimNs(actor, _generation);
@@ -380,6 +383,38 @@ internal sealed class HttpExchangeLease
         }
     }
 
+    internal void RespondBytes(ActorContext actor, ulong generation, int status, string contentType, IEnumerable<long> values)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            if (_pending) throw new InvalidOperationException("HTTP response already started");
+            ValidateResponse(status, contentType, "");
+            var pin = actor.PinLifetime();
+            byte[]? bytes = null;
+            try
+            {
+                if (!values.TryGetNonEnumeratedCount(out int count) || count > _maxResponseBytes)
+                    throw GuestResults.Throw(new GuestError("ResourceLimitError", "HTTP response byte quota exceeded"));
+                bytes = new byte[count];
+                int offset = 0;
+                foreach (long value in values)
+                {
+                    if (value is < 0 or > 255) throw GuestResults.Throw(new GuestError("HttpError", "Invalid response octet"));
+                    bytes[offset++] = (byte)value;
+                }
+                _physicalOperation = _scheduler.Run(() => WritePinnedResponseAsync(status, contentType, bytes, pin, guestErrors: true));
+                _pending = true;
+            }
+            catch
+            {
+                if (bytes is not null) CryptographicOperations.ZeroMemory(bytes);
+                pin.Dispose();
+                throw;
+            }
+        }
+    }
+
     private void ValidateResponse(int status, string contentType, string body)
     {
         if (status is < 200 or > 599 || string.IsNullOrWhiteSpace(contentType) ||
@@ -613,7 +648,7 @@ internal sealed class HttpExchangeLease
     }
 
     private async Task WritePinnedResponseAsync(int status, string contentType, byte[] bytes,
-        ActorArenaLifetimePin pin)
+        ActorArenaLifetimePin pin, bool guestErrors = false)
     {
         Exception? failure = null;
         try { await WriteResponseAsync(status, contentType, bytes); }
@@ -622,7 +657,8 @@ internal sealed class HttpExchangeLease
         // Publish only after the physical write and pin retirement, on the
         // same shared carrier scheduler that executes transport work.
         if (failure is null) _completion.TrySetResult();
-        else _completion.TrySetException(failure);
+        else _completion.TrySetException(guestErrors && failure is IOException
+            ? GuestResults.Throw(new GuestError("HttpError", failure.Message)) : failure);
     }
 
     internal async Task CloseAsync()

@@ -30,6 +30,7 @@
     <EmbeddedResource Include="../../library/std/stream.atto" LogicalName="Atto.Lib.Std.NativeStream" />
     <EmbeddedResource Include="../../library/std/rx.atto" LogicalName="Atto.Lib.Std.NativeRx" />
     <EmbeddedResource Include="../../library/std/flow.atto" LogicalName="Atto.Lib.Std.NativeFlow" />
+    <EmbeddedResource Include="../../library/std/http.atto" LogicalName="Atto.Lib.Std.NativeHttp" />
     <EmbeddedResource Include="../../library/std/fs.atto" LogicalName="Atto.Lib.Std.NativeFs" />
     <EmbeddedResource Include="../../library/std/db/sqlite.atto" LogicalName="Atto.Lib.Std.NativeSqlite" />
   </ItemGroup>

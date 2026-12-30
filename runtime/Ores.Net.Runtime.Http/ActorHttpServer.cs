@@ -76,6 +76,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private readonly Func<string, string, ActorHttpEndpoint>? _resolve;
     private readonly Action<SourceHttpExchange>? _publishSource;
     private readonly SourceStdout? _sourceStdout;
+    private readonly SourceHttpClientHost? _sourceClient;
     private long _accepted, _rejected, _completed, _retirementAdmissionWaits;
     private int _active, _peakActive;
     private readonly SemaphoreSlim _admission;
@@ -101,9 +102,9 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private readonly HashSet<SourceHttpHandler> _sourcePools = [];
 
     private ActorHttpServer(ActorRuntime actors, ActorHttpServerOptions options,
-        Func<string, string, ActorHttpEndpoint>? resolve, Action<SourceHttpExchange>? publishSource = null, SourceStdout? sourceStdout = null)
+        Func<string, string, ActorHttpEndpoint>? resolve, Action<SourceHttpExchange>? publishSource = null, SourceStdout? sourceStdout = null, SourceHttpClientHost? sourceClient = null)
     {
-        _actors = actors; _options = options; _resolve = resolve; _publishSource = publishSource; _sourceStdout = sourceStdout;
+        _actors = actors; _options = options; _resolve = resolve; _publishSource = publishSource; _sourceStdout = sourceStdout; _sourceClient = sourceClient;
         _reactor = actors.SharedSocketReactor ??
             throw new InvalidOperationException("HTTP transport requires a socket reactor on the actor runtime's shared carrier pool");
         // One outstanding accept, one request task, its response completion
@@ -223,12 +224,12 @@ public sealed class ActorHttpServer : IAsyncDisposable
     }
 
     internal static ActorHttpServer StartSource(ActorRuntime actors,
-        Action<SourceHttpExchange> publish, ActorHttpServerOptions options, SourceStdout stdout)
+        Action<SourceHttpExchange> publish, ActorHttpServerOptions options, SourceStdout stdout, SourceHttpClientHost? client)
     {
         ArgumentNullException.ThrowIfNull(actors);
         ArgumentNullException.ThrowIfNull(publish);
         options.Validate();
-        var server = new ActorHttpServer(actors, options, null, publish, stdout);
+        var server = new ActorHttpServer(actors, options, null, publish, stdout, client);
         server._acceptLoop = server._scheduler.Run(server.AcceptAsync);
         return server;
     }
@@ -335,7 +336,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
             ActorHttpEndpoint endpoint;
             if (_publishSource is not null)
             {
-                metadata = new SourceHttpMetadata(http, _sourceStdout);
+                metadata = new SourceHttpMetadata(http, _sourceStdout, _sourceClient);
                 sourceExchange = new SourceHttpExchange(metadata, timeout.Token);
                 _publishSource(sourceExchange);
                 SourceHttpSelection selected = await sourceExchange.Selection.WaitAsync(timeout.Token);

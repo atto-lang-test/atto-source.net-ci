@@ -153,6 +153,23 @@ internal static class AsyncIoBoundarySelfTest
                 throw new Exception("FAILED: readiness syscall exception escaped reviewed boundary");
         if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedReadySocketCode(readyTransfer, "runtime/Other.cs"))))
             throw new Exception("FAILED: readiness syscall exception allowed in unrelated provider");
+        const string connect = """
+            internal bool BeginConnect(Socket socket, System.Net.IPEndPoint endpoint)
+            {
+                if (socket.Blocking) throw new InvalidOperationException("guard");
+                try { socket.Connect(endpoint); return true; }
+                catch (SocketException error) when (error.SocketErrorCode is SocketError.WouldBlock or
+                    SocketError.InProgress or SocketError.AlreadyInProgress) { return false; }
+            }
+            """;
+        if (Forbidden.Any(r => r.Pattern.IsMatch(ReviewedNonblockingConnectCode(connect, reactorPath))))
+            throw new Exception("FAILED: guarded nonblocking connect rejected");
+        foreach (string invalid in new[] { connect.Replace("if (socket.Blocking)", "if (!socket.Blocking)"),
+            connect.Replace("socket.Connect(endpoint)", "other.Connect(endpoint)"), connect + socket, connect + connect })
+            if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedNonblockingConnectCode(invalid, reactorPath))))
+                throw new Exception("FAILED: unreviewed connect escaped socket audit");
+        if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedNonblockingConnectCode(connect, "runtime/Other.cs"))))
+            throw new Exception("FAILED: connect exception allowed in unrelated provider");
         string root = FindRepositoryRoot();
         string runtime = Path.Combine(root, "runtime");
         int scanned = 0;
@@ -170,6 +187,7 @@ internal static class AsyncIoBoundarySelfTest
             string relativePath = Path.GetRelativePath(root, path).Replace('\\', '/');
             code = ReviewedWakeSocketCode(code, relativePath);
             code = ReviewedReadySocketCode(code, relativePath);
+            code = ReviewedNonblockingConnectCode(code, relativePath);
             code = ReviewedCompletedTaskCode(code, Path.GetFileName(path));
             foreach (var rule in Forbidden)
             {
@@ -254,6 +272,14 @@ internal static class AsyncIoBoundarySelfTest
         foreach (string helper in reviewed)
             code = Regex.Replace(code, helper, "VerifiedNonblockingDataSyscall()");
         return code;
+    }
+
+    private static string ReviewedNonblockingConnectCode(string code, string relativePath)
+    {
+        if (relativePath != "runtime/Ores.Net.Runtime/SocketReadinessReactor.cs") return code;
+        const string pattern = @"\binternal\s+bool\s+BeginConnect\s*\(\s*Socket\s+socket,\s*System\.Net\.IPEndPoint\s+endpoint\s*\)\s*\{\s*if\s*\(socket\.Blocking\)\s*throw\s+new\s+InvalidOperationException\s*\([^)]*\)\s*;\s*try\s*\{\s*socket\.Connect\(endpoint\)\s*;\s*return\s+true;\s*\}\s*catch\s*\(SocketException\s+error\)\s*when\s*\(error\.SocketErrorCode\s+is\s+SocketError\.WouldBlock\s+or\s+SocketError\.InProgress\s+or\s+SocketError\.AlreadyInProgress\)\s*\{\s*return\s+false;\s*\}\s*\}";
+        return Regex.Matches(code, pattern).Count == 1
+            ? Regex.Replace(code, pattern, "VerifiedNonblockingConnect()") : code;
     }
 
     internal static string AuditCompletedTaskObservations(string source) =>

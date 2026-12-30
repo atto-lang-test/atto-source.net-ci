@@ -228,6 +228,7 @@ public static partial class OresStructuredParser
             if (Take("Error")) return ErrorValue;
             if (Take("IoError")) return IoErrorValue;
             if (Take("RequestError")) return RequestErrorType;
+            if (TryReadHttpClientType(out NominalType clientType)) return clientType;
             if (TryReadProcessType(out NominalType processType)) return processType;
             if (Take("ActorRef"))
             {
@@ -293,6 +294,8 @@ public static partial class OresStructuredParser
             { Name: "Observable", Argument: { } payload } => $"SourceObservable<{TypeCode(payload)}>",
             { Name: "Flow", Argument: { } payload } => $"SourceFlow<{TypeCode(payload)}>",
             { Name: "FlowSubscription", Argument: { } payload } => $"SourceFlowSubscription<{TypeCode(payload)}>",
+            { Name: "SourceClientResponse" } => "SourceClientResponse",
+            { Name: "SourceClientBody" } => "SourceClientBody",
             { Name: "SourceTextTail" } => "SourceTextTail",
             { Name: "SourceSqliteConnection" } => "SourceSqliteConnection",
             { Name: "SourceSqliteStatement" } => "SourceSqliteStatement",
@@ -305,7 +308,7 @@ public static partial class OresStructuredParser
                 $"GuestTuple{type.Arity}<{TypeCode(element)}>",
             { Name: "Option", Argument: { } element } => $"GuestOption<{TypeCode(element)}>",
             { Name: "Result", Argument: { } success, Error: { } failure } =>
-                $"GuestResult<{TypeCode(success)}, {TypeCode(failure)}>",
+                $"GuestResult<{(success.Void ? "GuestUnit" : TypeCode(success))}, {TypeCode(failure)}>",
             { Name: "Future", Argument: { } payload } => payload.Void
                 ? "System.Threading.Tasks.Task" : $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>",
             { Name: "TaskFuture", Argument: { } payload } => $"SourceTaskHandle<{TypeCode(payload)}>",
@@ -340,6 +343,7 @@ public static partial class OresStructuredParser
                 if (type.Name == "Union") ValidateType(type.Error!);
                 return;
             }
+            if (IsHttpClientType(type)) { usesOutboundHttp = true; usesProcessIo = true; return; }
             if (IsProcessNativeType(type)) { usesProcessIo = true; return; }
             if (type.Name is "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "HttpRequest" or "HttpTicket")
             {
@@ -358,7 +362,7 @@ public static partial class OresStructuredParser
             }
             if (type.Array || type.Option || type.Result)
             {
-                ValidateType(type.Argument!);
+                ValidateType(type.Argument!, allowVoid: type.Result);
                 if (type.Result) ValidateType(type.Error!);
                 return;
             }
@@ -858,6 +862,8 @@ public static partial class OresStructuredParser
         internal string Emit(bool allowLibrary = false)
         {
             ReadDeclarations(allowLibrary);
+            usesOutboundHttp |= sourceScopes.Any(scope => scope.Imports.Values.Any(imported => imported.TargetIdentity == HttpClientModule));
+            usesProcessIo |= usesOutboundHttp;
             usesTasks |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "task"));
             usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "readch") ||
                 Enumerable.Range(0, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "stdio" &&
@@ -877,6 +883,7 @@ public static partial class OresStructuredParser
             }
             Line(0, "namespace Oreslang.Generated;");
             EmitCoreTypes();
+            if (usesOutboundHttp) EmitHttpClientCoreTypes();
             Line(0, "internal sealed class SharedIdentity<T> where T : class");
             Line(0, "{");
             Line(1, "private readonly T payload;");
@@ -907,7 +914,7 @@ public static partial class OresStructuredParser
                     {
                         string processEntry = entry.Result.Void
                             ? $"async () => {{ await {invocation}; return 0L; }}" : $"() => {invocation}";
-                        Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry});");
+                        Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")});");
                     }
                     else if (entry.Result.Void)
                         Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync(() => {invocation}); return 0L; }}");
@@ -1028,6 +1035,8 @@ public static partial class OresStructuredParser
                         return result;
                     }
                 }
+
+                internal readonly struct GuestUnit { }
 
                 internal sealed class GuestResult<T, E>
                 {
@@ -2033,7 +2042,7 @@ public static partial class OresStructuredParser
                         Value element = Expression(expected: elementType);
                         elementType ??= element.Type;
                         element = CheckArgument(element, elementType,
-                            elementType.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                            elementType.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
                         elements.Add(element.Code);
                     } while (Take(","));
                     Expect(")");
@@ -2156,6 +2165,11 @@ public static partial class OresStructuredParser
                 {
                     Expect(".");
                     return StreamModuleCall(imported.TargetIdentity, Name());
+                }
+                if (imported.TargetIdentity == HttpClientModule)
+                {
+                    Expect(".");
+                    return HttpClientModuleCall(Name());
                 }
                 if (IsProcessModule(imported.TargetIdentity))
                 {
@@ -2285,6 +2299,11 @@ public static partial class OresStructuredParser
                     receiver = StreamMember(receiver, member);
                     continue;
                 }
+                if (IsHttpClientType(receiver.Type))
+                {
+                    receiver = HttpClientMember(receiver, member);
+                    continue;
+                }
                 if (IsProcessNativeType(receiver.Type))
                 {
                     receiver = ProcessNativeMember(receiver, member);
@@ -2406,14 +2425,14 @@ public static partial class OresStructuredParser
                     EnsureWritable(receiver);
                     NominalType element = receiver.Type.Argument!;
                     string added = Arguments([new Parameter("value", element,
-                        element.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake)], receiver, mutableReceiver: true);
+                        element.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)], receiver, mutableReceiver: true);
                     return new Value(Void, Access.Value, $"{receiver.Code}.Add({added})");
                 case "set":
                     EnsureWritable(receiver);
                     NominalType replacedType = receiver.Type.Argument!;
                     string replaced = Arguments([new Parameter("index", Int, ParameterMode.Value),
                         new Parameter("value", replacedType,
-                            replacedType.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake)], receiver, mutableReceiver: true);
+                            replacedType.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)], receiver, mutableReceiver: true);
                     return new Value(Void, Access.Value, $"{receiver.Code}.Set({replaced})");
                 case "pop":
                     EnsureWritable(receiver);

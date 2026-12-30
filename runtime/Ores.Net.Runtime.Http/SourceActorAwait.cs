@@ -95,3 +95,55 @@ public readonly struct SourceContextAwait<T>(Task<T> task, SourceHttpMail? mail)
         }
     }
 }
+
+// Trap observation runs on the same authenticated source receive turn.
+// Only ordinary guest throws are captured; cancellation and panic escape.
+public readonly record struct SourceTrapOutcome<T>(T Value, GuestError? Error);
+
+public readonly struct SourceActorTrapAwait<T>
+{
+    private readonly SourceHttpMail _mail;
+    private readonly Task<T> _task;
+    internal SourceActorTrapAwait(SourceHttpMail mail, Func<Task<T>> start)
+    {
+        _mail = mail;
+        try { _task = start(); }
+        catch (GuestThrowSignal error) { _task = Task.FromException<T>(error); }
+    }
+    public Awaiter GetAwaiter() => new(_mail, _task);
+    public readonly struct Awaiter(SourceHttpMail mail, Task<T> task) : ICriticalNotifyCompletion
+    {
+        public bool IsCompleted => task.IsCompleted;
+        public SourceTrapOutcome<T> GetResult()
+        {
+            try { return new(GuestAwaitResults.ReadCompleted(task), null); }
+            catch (GuestThrowSignal error) { return new(default!, error.Error); }
+        }
+        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+    }
+}
+
+public readonly struct SourceActorTrapAwait
+{
+    private readonly SourceHttpMail _mail;
+    private readonly Task _task;
+    internal SourceActorTrapAwait(SourceHttpMail mail, Func<Task> start)
+    {
+        _mail = mail;
+        try { _task = start(); }
+        catch (GuestThrowSignal error) { _task = Task.FromException(error); }
+    }
+    public Awaiter GetAwaiter() => new(_mail, _task);
+    public readonly struct Awaiter(SourceHttpMail mail, Task task) : ICriticalNotifyCompletion
+    {
+        public bool IsCompleted => task.IsCompleted;
+        public SourceTrapOutcome<bool> GetResult()
+        {
+            try { GuestAwaitResults.ObserveCompleted(task); return new(true, null); }
+            catch (GuestThrowSignal error) { return new(false, error.Error); }
+        }
+        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+    }
+}

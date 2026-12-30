@@ -95,6 +95,7 @@ public static class OresSourceModuleCompiler
             ["std/stream"] = ("std", "Atto.Lib.Std.NativeStream", "ff048925228490045d1979582bc1d591ecef3f0e8b8ccdae8336dec7a1f2cc8f"),
             ["std/rx"] = ("std", "Atto.Lib.Std.NativeRx", "468bef841546327fc6772ec622e06f10d35c11428a8411a0a7e2614b4b99cfba"),
             ["std/flow"] = ("std", "Atto.Lib.Std.NativeFlow", "6aa0456f69f2285c00f4e7d3ee72c1e5ea5f3a30334d30abc6aafcaac009ec72"),
+            ["std/http"] = ("std", "Atto.Lib.Std.NativeHttp", "0a950fa32297169c49fc59c666c738cff202f1ac0f360947738682b948a25cae"),
             ["std/fs"] = ("std", "Atto.Lib.Std.NativeFs", "900fa1ad8244dd24a13208a0b0fcbd9e1f87aa86fd4d11af9fb0157748d01b70"),
             ["std/db/sqlite"] = ("std", "Atto.Lib.Std.NativeSqlite", "9dd8934d6b0366e7d49eec36d5677da7d998c602abe3c0ef6502c581b2b474ba"),
         };

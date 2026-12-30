@@ -507,6 +507,16 @@ public static partial class OresStructuredParser
                         new Parameter("operation", Text, ParameterMode.Value),
                         new Parameter("pipeline", Int, ParameterMode.Value),
                         new Parameter("contract", Int, ParameterMode.Value)]);
+                case "respond_bytes":
+                {
+                    EnsureWritable(receiver);
+                    string arguments = Arguments([
+                        new Parameter("status", Int, ParameterMode.Value),
+                        new Parameter("content_type", Text, ParameterMode.Value),
+                        new Parameter("body", new NominalType("Array", Int), ParameterMode.Borrow)], receiver, mutableReceiver: true);
+                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.RespondBytes({arguments}.Entries)",
+                        ResponseFuture: true);
+                }
                 case "respond":
                 {
                     EnsureWritable(receiver);

@@ -9,7 +9,7 @@ namespace Ores.Net.Runtime.Http;
 /// symbolic links in any component.</summary>
 public static class SourceProcessLaunch
 {
-    private sealed record LaunchPolicy(string Root, string[] Arguments, HashSet<string> Allowed, HashSet<string> Denied);
+    private sealed record LaunchPolicy(string Root, string[] Arguments, HashSet<string> Allowed, HashSet<string> Denied, HashSet<string> Listen, HashSet<string> Connect);
     private static readonly Lazy<LaunchPolicy> Policy = new(ParseLaunch);
     public static long ArgumentCount => Policy.Value.Arguments.LongLength;
     public static string Argument(long index) => index >= 0 && index < ArgumentCount
@@ -22,7 +22,12 @@ public static class SourceProcessLaunch
         int separator = Array.IndexOf(arguments, "--");
         var allowed = new HashSet<string>(StringComparer.Ordinal);
         var denied = new HashSet<string>(StringComparer.Ordinal);
-        if (separator < 0) return new(root, arguments, allowed, denied);
+        var listen = new HashSet<string>(StringComparer.Ordinal);
+        var connect = new HashSet<string>(StringComparer.Ordinal);
+        bool optionsOnly = separator < 0 && arguments.Length > 0 &&
+            arguments.All(arg => arg.StartsWith("--allow-net", StringComparison.Ordinal));
+        if (separator < 0 && !optionsOnly) return new(root, arguments, allowed, denied, listen, connect);
+        if (optionsOnly) separator = arguments.Length;
         for (int at = 0; at < separator; at++)
         {
             string option = arguments[at];
@@ -39,6 +44,12 @@ public static class SourceProcessLaunch
                 if (++at >= separator) throw new ArgumentException("A read grant requires an exact path");
                 scope = arguments[at];
             }
+            if (flag is "--allow-net" or "--allow-net-listen" or "--allow-net-connect")
+            {
+                var endpoint = ParseEndpoint(scope);
+                (flag == "--allow-net-connect" ? connect : listen).Add(endpoint);
+                continue;
+            }
             HashSet<string> destination = flag switch
             {
                 "--allow-read" => allowed,
@@ -48,7 +59,27 @@ public static class SourceProcessLaunch
             foreach (string path in scope.Split(','))
                 destination.Add(Normalize(path, root));
         }
-        return new(root, arguments[(separator + 1)..], allowed, denied);
+        return new(root, optionsOnly ? [] : arguments[(separator + 1)..], allowed, denied, listen, connect);
+    }
+
+    internal static string ParseEndpoint(string scope)
+    {
+        if (!scope.StartsWith("127.0.0.1:", StringComparison.Ordinal) ||
+            !int.TryParse(scope.AsSpan(10), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int port) ||
+            port is < 0 or > 65535 || scope != $"127.0.0.1:{port}")
+            throw new UnauthorizedAccessException("Invalid numeric loopback network scope");
+        return scope;
+    }
+
+    internal static bool CanConnect(string endpoint) => Policy.Value.Connect.Contains(endpoint);
+
+    internal static void AuthorizeListen(string address, long port, bool required)
+    {
+        var policy = Policy.Value;
+        if ((required || policy.Listen.Count != 0) &&
+            !policy.Listen.Contains($"{address}:{port}"))
+            throw new UnauthorizedAccessException("Source listener was not granted");
     }
 
     private static string Normalize(string path, string root)

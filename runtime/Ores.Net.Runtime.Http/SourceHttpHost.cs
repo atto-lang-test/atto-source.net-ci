@@ -20,6 +20,7 @@ public sealed class SourceHttpEnvironment
     private readonly HostContinuationScheduler _scheduler;
     private readonly SocketReadinessReactor _reactor;
     private readonly CancellationTokenSource _rootCancellation;
+    private readonly SourceHttpClientHost? _client;
     private readonly object _inputGate = new();
     private SourceLineInput? _stdin;
     private readonly List<IDisposable> _processResources = [];
@@ -36,17 +37,17 @@ public sealed class SourceHttpEnvironment
     private int _stopping;
 
     private SourceHttpEnvironment(ActorRuntime runtime, SourceStdout stdout, SourceStdout? stderr,
-        HostContinuationScheduler scheduler, SocketReadinessReactor reactor, CancellationTokenSource rootCancellation)
+        HostContinuationScheduler scheduler, SocketReadinessReactor reactor, CancellationTokenSource rootCancellation, SourceHttpClientHost? client)
     {
         _runtime = runtime; _stdout = stdout; _stderr = stderr; _scheduler = scheduler;
-        _reactor = reactor; _rootCancellation = rootCancellation;
+        _reactor = reactor; _rootCancellation = rootCancellation; _client = client;
     }
 
     public static Task RunAsync(Func<Task> main) => RunCoreAsync(main, processIo: false);
 
     public static Task RunAsync(Func<Task> main, bool processIo) => RunCoreAsync(main, processIo);
 
-    public static async Task<long> RunProcessAsync(Func<Task<long>> main)
+    public static async Task<long> RunProcessAsync(Func<Task<long>> main, bool outboundHttp = false)
     {
         ArgumentNullException.ThrowIfNull(main);
         long result = 0;
@@ -58,11 +59,11 @@ public sealed class SourceHttpEnvironment
                 await ErrorLineAsync(failure.Error.Message);
                 result = 2;
             }
-        }, processIo: true);
+        }, processIo: true, outboundHttp: outboundHttp);
         return terminated ? 143L : result;
     }
 
-    private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo)
+    private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false)
     {
         ArgumentNullException.ThrowIfNull(main);
         int? configuredCarriers = ReadConfiguredCarriers();
@@ -88,7 +89,9 @@ public sealed class SourceHttpEnvironment
             maximumRecordBytes: processIo ? 1_048_577 : 65_536);
         await using var stderr = processIo ? new SourceStdout(reactor, outputScheduler, 2) : null;
         using var rootCancellation = new CancellationTokenSource();
-        var environment = new SourceHttpEnvironment(runtime, stdout, stderr, scheduler, reactor, rootCancellation);
+        using var clientScheduler = outboundHttp ? runtime.CreateHostContinuationScheduler(1024) : null;
+        var client = clientScheduler is null ? null : new SourceHttpClientHost(reactor, clientScheduler, rootCancellation.Token);
+        var environment = new SourceHttpEnvironment(runtime, stdout, stderr, scheduler, reactor, rootCancellation, client);
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int terminated = 0;
         // The OS signal publisher only publishes an event. The root
@@ -111,6 +114,7 @@ public sealed class SourceHttpEnvironment
             {
                 await environment.StopListenersAsync();
                 await environment.RetireSourceChildrenAsync();
+                if (client is not null) await client.DisposeAsync();
                 CurrentEnvironment.Value = prior;
             }
         });
@@ -402,11 +406,25 @@ public sealed class SourceHttpEnvironment
     public static long UnixMilliseconds() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     public static string UniqueId() => Guid.NewGuid().ToString("D");
 
+    public static GuestError? ConfigureHttpPool(string origin, long connections, long waiters, long idle,
+        long age, long timeout) =>
+        (CurrentEnvironment.Value?._client ?? throw new InvalidOperationException("HTTP pool requires root capability"))
+            .Configure(origin, connections, waiters, idle, age, timeout);
+
+    public static Task<SourceClientResponse> HttpRequest(string method, string url,
+        IReadOnlyList<KeyValuePair<string, string>> headers, SourceHttpMail? mail)
+    {
+        SourceHttpClientHost client = mail?.HttpClient ??
+            (CurrentEnvironment.Value?._client ?? throw new InvalidOperationException("No HTTP client capability"));
+        return client.Request(method, url, headers, mail, mail?.OutputCancellation ?? CurrentSourceCancellation());
+    }
+
     public static SourceHttpListener Listen(string address, long port,
         long backlog, long maximumBody, long requestTimeoutMilliseconds)
     {
         var environment = CurrentEnvironment.Value ??
             throw new InvalidOperationException("http.listen requires the root supervisor");
+        SourceProcessLaunch.AuthorizeListen(address, port, environment._client is not null);
         var options = new ActorHttpServerOptions
         {
             Address = IPAddress.Parse(address), Port = checked((int)port),
@@ -417,7 +435,7 @@ public sealed class SourceHttpEnvironment
         {
             if (Volatile.Read(ref environment._stopping) != 0)
                 throw new OperationCanceledException("Source root is stopping");
-            var listener = SourceHttpListener.Start(environment._runtime, options, environment._stdout, environment._scheduler);
+            var listener = SourceHttpListener.Start(environment._runtime, options, environment._stdout, environment._scheduler, environment._client);
             environment._listeners.Add(listener);
             return listener;
         }
@@ -445,10 +463,10 @@ public sealed class SourceHttpListener : IAsyncDisposable
     }
 
     internal static SourceHttpListener Start(ActorRuntime runtime, ActorHttpServerOptions options,
-        SourceStdout stdout, HostContinuationScheduler scheduler)
+        SourceStdout stdout, HostContinuationScheduler scheduler, SourceHttpClientHost? client)
     {
         var listener = new SourceHttpListener(options.MaxRequests, scheduler);
-        listener._server = ActorHttpServer.StartSource(runtime, listener.Publish, options, stdout);
+        listener._server = ActorHttpServer.StartSource(runtime, listener.Publish, options, stdout, client);
         return listener;
     }
 
@@ -529,9 +547,10 @@ public sealed class SourceHttpListener : IAsyncDisposable
 
 internal sealed record SourceHttpSelection(SourceHttpHandler? Handler, ActorHttpResponse? Direct);
 
-internal sealed class SourceHttpMetadata(CarrierHttpConnection http, SourceStdout? output)
+internal sealed class SourceHttpMetadata(CarrierHttpConnection http, SourceStdout? output, SourceHttpClientHost? client)
 {
     internal SourceStdout? Output { get; } = output;
+    internal SourceHttpClientHost? Client { get; } = client;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     internal string RequestId { get; } = Guid.NewGuid().ToString("D");
     internal long AdmittedNs { get; } = http.AdmittedNs;
@@ -632,6 +651,7 @@ public sealed class SourceHttpExchange
     private readonly CancellationToken _cancellation;
     private int _consumed;
     private bool _directSelected;
+    private bool _byteResponseAttempt;
 
     internal SourceHttpExchange(SourceHttpMetadata metadata, CancellationToken cancellation)
     {
@@ -773,7 +793,8 @@ public sealed class SourceHttpExchange
 
     public void Abort()
     {
-        RequireLive();
+        if (!_byteResponseAttempt || _actorExchange?.SourceResponseCompletion.IsFaulted != true)
+            RequireLive();
         if (_actorExchange is null) throw new InvalidOperationException("Abort requires receiving actor");
         _actorExchange.Abort(Actor);
         Interlocked.Exchange(ref _consumed, 1);
@@ -793,6 +814,17 @@ public sealed class SourceHttpExchange
         _directSelected = true;
         _selection!.TrySetResult(new SourceHttpSelection(null, response));
         return _response!.Task;
+    }
+
+    public Task RespondBytes(long status, string contentType, IEnumerable<long> values)
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Byte response requires receiving actor");
+        try { _actorExchange.RespondBytes(Actor, checked((int)status), contentType, values); }
+        catch (ArgumentException error) { throw GuestResults.Throw(new GuestError("HttpError", error.Message)); }
+        _byteResponseAttempt = true;
+        Interlocked.Exchange(ref _consumed, 1);
+        return _actorExchange.SourceResponseCompletion;
     }
 
     internal void Dispatch(SourceHttpHandler handler)
@@ -947,6 +979,26 @@ public sealed class SourceHttpMail
                 throw new InvalidOperationException("No source process output capability");
         }
     }
+
+    internal void ValidateHttpClientOwner()
+    {
+        _actor.ValidateActiveTurn();
+        (_claimed ?? _exchange ?? throw new InvalidOperationException("No HTTP invocation"))
+            .ValidateSourceOwner(_actor);
+    }
+
+    internal SourceHttpClientHost HttpClient
+    {
+        get
+        {
+            ValidateHttpClientOwner();
+            return (_claimed ?? _exchange)!.SourceMetadata(_actor).Client ??
+                throw new InvalidOperationException("HTTP client was not admitted");
+        }
+    }
+
+    public SourceActorTrapAwait TrapAwait(Func<Task> start) => new(this, start);
+    public SourceActorTrapAwait<T> TrapAwait<T>(Func<Task<T>> start) => new(this, start);
 
     public SourceActorCooperate Cooperate() => new(this);
     public SourceActorAwait Await(Task task) => new(this, task);

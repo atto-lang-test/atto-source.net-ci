@@ -375,6 +375,27 @@ public static partial class OresStructuredParser
         private Value ReadTrapExpression()
         {
             bool suspending = Current.Text == "await";
+            if (suspending && method!.ActorKey is { } actorKey && httpActors.TryGetValue(actorKey, out var actor) && actor.GeneralAsync)
+            {
+                Expect("await");
+                Value future = Prefix();
+                if (inStateGuard || !method.Suspend || !future.Type.Future || localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("TRAP", "actor trap await requires an admitted suspension without active loans");
+                NominalType payload = future.Type.Argument!;
+                future = ConsumeIntrinsicReceiver(future);
+                string task = payload.Void ? future.Code : future.Code + ".TakeAsync()";
+                string observe = $"await {CurrentActorMail().Code}.TrapAwait(() => {task})";
+                if (payload.Void)
+                    return new Value(new NominalType("Result", Void, ErrorValue), Access.Owned,
+                        $"GuestActorTrapBridge.FromActorVoid({observe})", Writable: true);
+                if (payload.Result)
+                {
+                    if (payload.Error != ErrorValue) throw Error("TRAP", "actor trap requires Error payload");
+                    return new Value(payload, Access.Owned, $"GuestActorTrapBridge.PreserveActor({observe})", Writable: true);
+                }
+                return new Value(new NominalType("Result", payload, ErrorValue), Access.Owned,
+                    $"GuestActorTrapBridge.FromActor({observe})", Writable: true);
+            }
             Value operand = Prefix();
             if (operand.Type.Void || operand.Type.Result && operand.Type.Error != ErrorValue)
                 throw Error("TRAP", "this trap profile requires a value or an existing Result with Error payload");
@@ -389,6 +410,18 @@ public static partial class OresStructuredParser
 
         private void EmitTrapCoreTypes()
         {
+            if (usesHttp)
+                output.AppendLine("""
+                    internal static class GuestActorTrapBridge
+                    {
+                        internal static GuestResult<T, GuestError> FromActor<T>(SourceTrapOutcome<T> result) =>
+                            result.Error is null ? GuestResult<T, GuestError>.Ok(result.Value) : GuestResult<T, GuestError>.Err(result.Error);
+                        internal static GuestResult<GuestUnit, GuestError> FromActorVoid(SourceTrapOutcome<bool> result) =>
+                            result.Error is null ? GuestResult<GuestUnit, GuestError>.Ok(default) : GuestResult<GuestUnit, GuestError>.Err(result.Error);
+                        internal static GuestResult<T, GuestError> PreserveActor<T>(SourceTrapOutcome<GuestResult<T, GuestError>> result) =>
+                            result.Error is null ? result.Value : GuestResult<T, GuestError>.Err(result.Error);
+                    }
+                    """);
             output.AppendLine("""
                 internal static class GuestTrap
                 {

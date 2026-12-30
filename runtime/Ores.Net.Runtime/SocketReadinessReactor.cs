@@ -137,6 +137,16 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         return watch;
     }
 
+    /// <summary>Begin an explicitly nonblocking numeric TCP connect; publish
+    /// the terminal socket error on the carrier readiness service.</summary>
+    internal bool BeginConnect(Socket socket, System.Net.IPEndPoint endpoint)
+    {
+        if (socket.Blocking) throw new InvalidOperationException("Connect requires a nonblocking socket");
+        try { socket.Connect(endpoint); return true; }
+        catch (SocketException error) when (error.SocketErrorCode is SocketError.WouldBlock or
+            SocketError.InProgress or SocketError.AlreadyInProgress) { return false; }
+    }
+
     /// <summary>Admit one bounded nonblocking accept. The accepted socket
     /// transfers to the trusted publisher after the carrier clears readiness.</summary>
     public Watch? TryAccept(Socket listener, TimeSpan timeout,
