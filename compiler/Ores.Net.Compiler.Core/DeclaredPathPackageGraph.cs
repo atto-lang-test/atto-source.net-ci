@@ -311,6 +311,7 @@ internal sealed class DeclaredPathPackageGraph
         RequireRelative(path);
         foreach (string component in path.Split('/'))
         {
+            ProjectRootSourceResolver.RequireExactSpelling(directory, component);
             directory = Path.Combine(directory, component);
             if (Directory.Exists(directory) && (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
                 throw new FormatException("E_PACKAGE_PATH: reparse-point dependency directory is denied");
@@ -331,6 +332,7 @@ internal sealed class DeclaredPathPackageGraph
         // surrounding explicit source root remains the existing host trust
         // boundary, as in StructuredModuleLinking's relative source resolver.
         if (!File.Exists(path)) throw new FormatException("E_PACKAGE_MISSING: package manifest is missing");
+        ProjectRootSourceResolver.RequireExactSpelling(Path.GetDirectoryName(path)!, Path.GetFileName(path));
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
             (File.GetAttributes(Path.GetDirectoryName(path)!) & FileAttributes.ReparsePoint) != 0)
             throw new FormatException("E_PACKAGE_PATH: reparse-point package manifest path is denied");
