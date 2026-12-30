@@ -105,7 +105,7 @@ def verify(compiler, mode, native, extra):
             for cap in ("0", "9", "01", "+1", "1 ", "bad", ""):
                 denied = subprocess.run(cmd, capture_output=True, timeout=30,
                                         env={**os.environ, "ATTO_WORKERS_MAX_CHILDREN": cap})
-                if (denied.returncode, denied.stdout, denied.stderr) != (1, b"", b"E_SPAWN_POLICY\\n"):
+                if (denied.returncode, denied.stdout, denied.stderr) != (1, b"", b"E_SPAWN_POLICY\n"):
                     raise RuntimeError((cap, denied))
             result = run(cmd, timeout=30)
             if result.stdout != expected or result.stderr.decode().splitlines() != [
