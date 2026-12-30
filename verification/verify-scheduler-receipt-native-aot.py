@@ -130,6 +130,8 @@ def execute(binary, out, *, fail=False, write_failure=False, spin=False):
         else:
             request(port, "GET", "/shared", b"shared", checkpoint=True)
             request(port, "GET", "/isolated", b"isolated", checkpoint=True)
+            request(port, "GET", "/shared-timer", b"shared timer")
+            request(port, "GET", "/isolated-timer", b"isolated timer")
             request(port, "GET", "/__fail" if fail else "/__stop", b"failing" if fail else b"stopping")
         stdout, stderr = process.communicate(timeout=15)
     finally:
