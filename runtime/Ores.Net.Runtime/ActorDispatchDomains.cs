@@ -30,6 +30,12 @@ public sealed class ActorDispatcherOptions
     public int UntrustedWorkers { get; init; } = DefaultUntrustedWorkers();
     public int QueueCapacityPerDomain { get; init; } = 16_384;
 
+    /// <summary>Optional trusted host readiness source polled by existing
+    /// shared actor carriers. Poll may queue completions only; guest code
+    /// enters through the usual dispatch admission. The host owns disposal
+    /// of the reactor after these domains have retired.</summary>
+    public SharedReactorPool.IReactor? SharedReactor { get; init; }
+
     /// <summary>
     /// How long a turn queued behind a busy lane waits for its home carrier
     /// before an idle lane may take it. Negative disables idle stealing.
@@ -99,10 +105,15 @@ public sealed class ActorDispatchDomains : IDisposable
             options.QueueCapacityPerDomain, options.StealGraceMicroseconds);
         _shared = new ActorDispatchPool(
             "ores-net-shared-", options.SharedWorkers,
-            options.QueueCapacityPerDomain, options.StealGraceMicroseconds);
+            options.QueueCapacityPerDomain, options.StealGraceMicroseconds, options.SharedReactor);
         _untrusted = new ActorDispatchPool(
             "ores-net-untrusted-", options.UntrustedWorkers,
             options.QueueCapacityPerDomain, options.StealGraceMicroseconds);
+        // With a readiness source the shared domain must make progress even
+        // before the first actor message is submitted. Its existing first
+        // carrier owns the poll lease; no additional service thread is made.
+        try { _shared.StartReactor(); }
+        catch { Dispose(); throw; }
     }
 
     public int PrivateStartedWorkers => _private.StartedWorkers;
@@ -120,6 +131,11 @@ public sealed class ActorDispatchDomains : IDisposable
         _private.FaultedWorkItems +
         _shared.FaultedWorkItems +
         _untrusted.FaultedWorkItems;
+
+    /// <summary>Fatal host reactor failure, if readiness polling was disabled.
+    /// Already admitted actor turns remain drainable. The host provider must
+    /// settle its own outstanding readiness registrations before disposal.</summary>
+    public Exception? SharedReactorFailure => _shared.ReactorFailure;
 
     public bool TryDispatch(ActorKind kind, Action work) =>
         TryDispatch(kind, work, -1, out _);
@@ -206,6 +222,8 @@ public sealed class ActorDispatchDomains : IDisposable
     private sealed class ActorDispatchPool : IDisposable
     {
         private const int LocalSlack = 2;
+        private const int PollWorkBudget = 32;
+        private const int IdleParkMilliseconds = 10;
 
         [ThreadStatic] private static Lane? t_currentLane;
 
@@ -214,6 +232,9 @@ public sealed class ActorDispatchDomains : IDisposable
         private readonly int _capacity;
         private readonly string _threadPrefix;
         private readonly long _stealGraceTicks; // Stopwatch ticks; negative disables
+        private readonly SharedReactorPool.IReactor? _reactor;
+        private Exception? _reactorFailure;
+        private int _pollOwner;
 
         private int _startedLanes;
         private int _queued;
@@ -225,8 +246,9 @@ public sealed class ActorDispatchDomains : IDisposable
         private int _workerStartFailures;
 
         internal ActorDispatchPool(string threadPrefix, int maxWorkers,
-            int queueCapacity, int stealGraceMicroseconds)
+            int queueCapacity, int stealGraceMicroseconds, SharedReactorPool.IReactor? reactor = null)
         {
+            _reactor = reactor;
             _threadPrefix = threadPrefix;
             _capacity = queueCapacity;
             _stealGraceTicks = stealGraceMicroseconds < 0
@@ -248,6 +270,17 @@ public sealed class ActorDispatchDomains : IDisposable
 
         internal int WorkerStartFailures =>
             Volatile.Read(ref _workerStartFailures);
+
+        internal Exception? ReactorFailure => Volatile.Read(ref _reactorFailure);
+
+        internal void StartReactor()
+        {
+            if (_reactor is null) return;
+            lock (_gate)
+            {
+                if (_startedLanes == 0) StartLaneLocked();
+            }
+        }
 
         internal long CompletedWorkItems => Interlocked.Read(ref _completed);
 
@@ -286,6 +319,9 @@ public sealed class ActorDispatchDomains : IDisposable
                 if (probeLane is not null)
                     probeLane.Queue.Add(new StealProbe(turn));
             }
+            // The poll lease is acquired before inspecting the ready queue;
+            // a racing submission wakes the poller, including before entry.
+            if (Volatile.Read(ref _pollOwner) != 0) WakeReactor();
             return true;
         }
 
@@ -351,6 +387,7 @@ public sealed class ActorDispatchDomains : IDisposable
                 }
             }
 
+            WakeReactor();
             foreach (Thread? worker in workers)
                 worker?.Join();
 
@@ -376,8 +413,62 @@ public sealed class ActorDispatchDomains : IDisposable
         private void WorkerLoop(Lane lane)
         {
             t_currentLane = lane;
-            foreach (WorkItem item in lane.Queue.GetConsumingEnumerable())
-                item.Execute(lane);
+            try
+            {
+                if (_reactor is null)
+                {
+                    foreach (WorkItem item in lane.Queue.GetConsumingEnumerable())
+                        item.Execute(lane);
+                    return;
+                }
+                int turns = 0;
+                while (!lane.Queue.IsCompleted)
+                {
+                    if (lane.Queue.TryTake(out var item))
+                    {
+                        item.Execute(lane);
+                        if (++turns == PollWorkBudget)
+                        {
+                            PollReactor(false);
+                            turns = 0;
+                        }
+                        continue;
+                    }
+                    PollReactor(true);
+                    turns = 0;
+                    // Other idle carriers park. A busy reactor cannot monopolize
+                    // readiness because each poll returns within its time bound.
+                    if (lane.Queue.TryTake(out item, IdleParkMilliseconds))
+                        item.Execute(lane);
+                }
+            }
+            finally { t_currentLane = null; }
+        }
+
+        private void PollReactor(bool mayWait)
+        {
+            if (_reactor is null || ReactorFailure is not null || Closed ||
+                    Interlocked.CompareExchange(ref _pollOwner, 1, 0) != 0)
+                return;
+            try
+            {
+                _reactor.Poll(mayWait && !Closed && QueuedTurns == 0);
+            }
+            catch (Exception failure)
+            {
+                Interlocked.CompareExchange(ref _reactorFailure, failure, null);
+            }
+            finally { Volatile.Write(ref _pollOwner, 0); }
+        }
+
+        private void WakeReactor()
+        {
+            if (_reactor is null || ReactorFailure is not null) return;
+            try { _reactor.Wake(); }
+            catch (Exception failure)
+            {
+                Interlocked.CompareExchange(ref _reactorFailure, failure, null);
+            }
         }
 
         private bool Closed

@@ -533,6 +533,7 @@ public sealed class ActorRuntime : IDisposable
     public long CompletedIoTurns => Interlocked.Read(ref _completedIoTurns);
     public long FaultedTurns => Interlocked.Read(ref _faultedTurns);
     public int StartedCarrierThreads => _domains.TotalStartedWorkers;
+    public Exception? SharedReactorFailure => _domains.SharedReactorFailure;
 
     public ActorRef Spawn(ActorKind kind, ActorMessageHandler handler) =>
         SpawnCore(kind, handler, null);
