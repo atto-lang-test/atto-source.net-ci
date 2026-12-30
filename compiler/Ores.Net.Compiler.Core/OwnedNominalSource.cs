@@ -1899,11 +1899,11 @@ public static partial class OresStructuredParser
                 {
                     RequireType(left, Bool);
                     Dictionary<Binding, BindingLiveness> before = LiveBindings();
-                    Value yes = Expression(expected: expected, argumentMode: argumentMode);
+                    Value yes = Expression(expected: expected, argumentMode: argumentMode, awaitOperand: awaitOperand);
                     Expect(":");
                     Dictionary<Binding, BindingLiveness> afterYes = LiveBindings();
                     Restore(before);
-                    Value no = Expression(expected: expected ?? yes.Type, argumentMode: argumentMode);
+                    Value no = Expression(expected: expected ?? yes.Type, argumentMode: argumentMode, awaitOperand: awaitOperand);
                     RequireType(no, yes.Type);
                     if (yes.Mode != no.Mode && yes.Type.Owned)
                         throw Error("OWNERSHIP", "conditional arms have differing ownership modes");
@@ -1914,7 +1914,8 @@ public static partial class OresStructuredParser
                     return new Value(yes.Type, yes.Mode, $"({left.Code} ? {yes.Code} : {no.Code})",
                         yes.Type.Owned && yes.Mode != Access.Owned ? yes.Binding : null,
                         yes.Writable && no.Writable, Path: yes.Path,
-                        BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture);
+                        BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture,
+                        RequiresImmediateAwait: yes.RequiresImmediateAwait || no.RequiresImmediateAwait);
                 }
                 return left;
             }
@@ -2640,7 +2641,8 @@ public static partial class OresStructuredParser
             if (target.Routine && !method!.Routine)
                 throw Error("EFFECT", "fnc cannot call a blocking routine");
             List<string>? stageArguments = InStageActor && target.Suspend ? [] : null;
-            string arguments = Arguments(target.Parameters, receiverValue, target.MutableReceiver, stageArguments);
+            string arguments = Arguments(target.Parameters, out bool scopedLoan,
+                receiverValue, target.MutableReceiver, stageArguments);
             bool parking = parksForOutput.Contains(target);
             string mail = parking ? ContextMailCode() : "null";
             if (parking)
@@ -2650,6 +2652,10 @@ public static partial class OresStructuredParser
                     throw Error("EFFECT", "transitive stdout parking requires a checked caller continuation");
                 arguments += (arguments.Length == 0 ? "" : ", ") + mail;
             }
+            // Cancelling an actor await can retire its observer before the underlying
+            // helper task ends. An immediate await alone cannot pin an actor loan.
+            if (target.Suspend && scopedLoan && method!.ActorKey is not null && !InStageActor)
+                throw Error("BORROW", "suspending actor call requires transferred or copied inputs");
             string code = receiver + CallableCode(target) + "(" + arguments + ")";
             if (stageArguments is not null)
             {
@@ -2680,16 +2686,21 @@ public static partial class OresStructuredParser
                 // Argument evaluation ends the temporary loans in Arguments().
                 // A suspending callee can still refer to these inputs. Direct await
                 // keeps the caller parked until the callee returns.
-                RequiresImmediateAwait: target.Suspend && (receiverValue is not null ||
-                    target.Parameters.Any(p => p.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow)));
+                RequiresImmediateAwait: target.Suspend && scopedLoan);
         }
 
         private string FutureExpression(NominalType payload, string task) =>
             $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>.FromTask({task})";
 
-        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null)
+        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false) =>
+            Arguments(formal, out _, receiver, mutableReceiver);
+
+        private string Arguments(IReadOnlyList<Parameter> formal, out bool scopedLoan,
+            Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null)
         {
             Expect("(");
+            // Fresh and transferred owners have no outstanding caller alias.
+            scopedLoan = receiver is { Mode: not Access.Owned };
             var actual = new List<string>();
             var loans = new List<Loan>();
             void Borrow(Value? value, bool mutable)
@@ -2713,7 +2724,10 @@ public static partial class OresStructuredParser
                         Value value = Expression(expected: parameter.Type, argumentMode: parameter.Mode);
                         value = CheckArgument(value, parameter.Type, parameter.Mode);
                         if (parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow)
+                        {
+                            scopedLoan |= value.Mode != Access.Owned;
                             Borrow(value, parameter.Mode == ParameterMode.MutBorrow);
+                        }
                         actual.Add(value.Code);
                     } while (Take(","));
                     Expect(")");

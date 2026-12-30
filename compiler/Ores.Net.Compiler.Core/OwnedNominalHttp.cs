@@ -282,7 +282,9 @@ public static partial class OresStructuredParser
                 bool parks = parksForOutput.Contains(helper);
                 if ((helper.Suspend || parks) && ((!method.Suspend && !parksForOutput.Contains(method)) || localLoans.Count != 0 || callLoans.Count != 0))
                     throw Error("EFFECT", "suspended actor member requires an admitted caller without live loans");
-                string helperArguments = Arguments(helper.Parameters);
+                string helperArguments = Arguments(helper.Parameters, out bool scopedLoan);
+                if ((helper.Suspend || parks) && scopedLoan)
+                    throw Error("BORROW", "suspending actor helper requires transferred or copied inputs");
                 string stateArgument = actor.State is not null ? "actorState, " : "";
                 string mail = CurrentActorMail().Code;
                 string call = $"{CallableCode(helper)}({stateArgument}{helperArguments}" +

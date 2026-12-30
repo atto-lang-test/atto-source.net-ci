@@ -37,12 +37,41 @@ internal static class OwnedNominalSuspendingLoanTests
         throw new Exception("Expected suspended loan rejection in " + body);
     }
 
+    private static void ActorCall(string call, bool allowed)
+    {
+        string source = Helpers + "\n" + $$"""
+            define actor Reader as
+              susp inspect(borrow! Parcel p): int { rt cooperate; return p.value; }
+              susp receive(ActorMail<String> mail): void {
+                val request = http.claim(mail.value);
+                val p = new Parcel(21);
+                val n = {{call}};
+                await request.respond(200, "text/plain", to_string(n));
+                self.end();
+                return;
+              }
+            end
+            pub susp fnc main(): void {
+              val handler = http.handler("Reader");
+              return;
+            }
+            """;
+        try { OresStructuredParser.EmitOwnedNominalCSharp(source); }
+        catch (FormatException e) when (!allowed && e.Message.Contains("NET_NOMINAL_BORROW", StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (!allowed) throw new Exception("Expected actor loan rejection in " + call);
+    }
+
     internal static void Run()
     {
         // The owner stays in the caller's frame until the directly awaited operation retires.
         Emit("val x = await read_later(p); val q = take! p; return x + q.value;");
         Emit("val x = await (plain_later(borrow! p)); return x + p.value;");
         Emit("val x = await p.later(); return x + p.value;");
+        Emit("val x = await (true ? read_later(p) : plain_later(p)); return x + p.value;");
+        Emit("val pending = read_later(new Parcel(21)); return p.value + await pending;");
         Emit("await wait_for(p); return p.value + p.value;");
         Emit("val pending = take_later(take! p); val x = await pending; return x + x;");
 
@@ -55,5 +84,12 @@ internal static class OwnedNominalSuspendingLoanTests
         Reject("val pending = trap! read_later(p); return p.value;");
         Reject("val view = borrow! p; await process.sleep_async(10); return view.value;");
         Reject("return both(p, await read_later(p));");
+        Reject("val pending = plain_later(p); return await pending;");
+        Reject("val pending = (read_later(p)); return await pending;");
+
+        // An HTTP actor can stop observing its task on cancellation before the task retires.
+        ActorCall("await take_later(take! p)", allowed: true);
+        ActorCall("await read_later(p)", allowed: false);
+        ActorCall("self.inspect(p)", allowed: false);
     }
 }
