@@ -37,12 +37,14 @@ public sealed class SourceChannel<T> : IDisposable
     private int _readerLease, _writers;
     private readonly object _admission = new();
     private bool _closed;
+    private Action<SourceChannel<T>>? _onClosed;
 
     public long Depth => _queue.Reader.Count;
 
-    internal SourceChannel(int capacity)
+    internal SourceChannel(int capacity, Action<SourceChannel<T>>? onClosed = null)
     {
         if (capacity is < 1 or > 65536) throw new ArgumentOutOfRangeException(nameof(capacity));
+        _onClosed = onClosed;
         _queue = Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
         { FullMode = BoundedChannelFullMode.Wait, SingleReader = false, SingleWriter = false, AllowSynchronousContinuations = false });
     }
@@ -155,6 +157,7 @@ public sealed class SourceChannel<T> : IDisposable
             _closed = true;
             _queue.Writer.TryComplete();
         }
+        Interlocked.Exchange(ref _onClosed, null)?.Invoke(this);
     }
 
     public void Dispose() => Close();

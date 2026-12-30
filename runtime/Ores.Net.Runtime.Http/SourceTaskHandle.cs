@@ -61,30 +61,36 @@ public sealed class SourceTaskHandle<T> : ISourceChildTask
     private readonly CancellationTokenSource _cancellation;
     private readonly Task<T> _task;
     private int _joined, _disposed;
+    private readonly bool _discarded;
 
-    internal SourceTaskHandle(HostContinuationScheduler scheduler, Func<Task<T>> operation, CancellationToken parent, long identity)
+    internal SourceTaskHandle(HostContinuationScheduler scheduler, Func<Task<T>> operation, CancellationToken parent, long identity, Func<long, Task>? retire = null, bool discard = false)
     {
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        _discarded = discard;
         try
         {
             _task = Task.Factory.StartNew(async () =>
             {
                 CancellationToken token = _cancellation.Token;
-                token.ThrowIfCancellationRequested();
                 CancellationToken prior = SourceHttpEnvironment.TaskCancellation.Value;
                 long priorIdentity = SourceHttpEnvironment.TaskIdentity.Value;
                 SourceHttpEnvironment.TaskCancellation.Value = token;
                 SourceHttpEnvironment.TaskIdentity.Value = identity;
                 try
                 {
+                    token.ThrowIfCancellationRequested();
                     T value = await operation();
                     token.ThrowIfCancellationRequested();
                     return value;
                 }
                 finally
                 {
-                    SourceHttpEnvironment.TaskCancellation.Value = prior;
-                    SourceHttpEnvironment.TaskIdentity.Value = priorIdentity;
+                    try { if (retire is not null) await retire(identity); }
+                    finally
+                    {
+                        SourceHttpEnvironment.TaskCancellation.Value = prior;
+                        SourceHttpEnvironment.TaskIdentity.Value = priorIdentity;
+                    }
                 }
             }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, scheduler).Unwrap();
         }
@@ -110,7 +116,7 @@ public sealed class SourceTaskHandle<T> : ISourceChildTask
 
     bool ISourceChildTask.TryRetireJoined()
     {
-        if (Volatile.Read(ref _joined) == 0 || !_task.IsCompleted) return false;
+        if (!_task.IsCompleted || Volatile.Read(ref _joined) == 0 && !(_discarded && _task.IsCompletedSuccessfully)) return false;
         ReleaseCancellation();
         return true;
     }

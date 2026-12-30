@@ -21,6 +21,7 @@ public sealed class SourceHttpEnvironment
     private readonly SocketReadinessReactor _reactor;
     private readonly CancellationTokenSource _rootCancellation;
     private readonly SourceHttpClientHost? _client;
+    private readonly SourceTcpHost? _tcp;
     private readonly object _inputGate = new();
     private SourceLineInput? _stdin;
     private readonly List<IDisposable> _processResources = [];
@@ -37,17 +38,17 @@ public sealed class SourceHttpEnvironment
     private int _stopping;
 
     private SourceHttpEnvironment(ActorRuntime runtime, SourceStdout stdout, SourceStdout? stderr,
-        HostContinuationScheduler scheduler, SocketReadinessReactor reactor, CancellationTokenSource rootCancellation, SourceHttpClientHost? client)
+        HostContinuationScheduler scheduler, SocketReadinessReactor reactor, CancellationTokenSource rootCancellation, SourceHttpClientHost? client, SourceTcpHost? tcp)
     {
         _runtime = runtime; _stdout = stdout; _stderr = stderr; _scheduler = scheduler;
-        _reactor = reactor; _rootCancellation = rootCancellation; _client = client;
+        _reactor = reactor; _rootCancellation = rootCancellation; _client = client; _tcp = tcp;
     }
 
     public static Task RunAsync(Func<Task> main) => RunCoreAsync(main, processIo: false);
 
     public static Task RunAsync(Func<Task> main, bool processIo) => RunCoreAsync(main, processIo);
 
-    public static async Task<long> RunProcessAsync(Func<Task<long>> main, bool outboundHttp = false)
+    public static async Task<long> RunProcessAsync(Func<Task<long>> main, bool outboundHttp = false, bool tcpNetwork = false)
     {
         ArgumentNullException.ThrowIfNull(main);
         long result = 0;
@@ -59,11 +60,11 @@ public sealed class SourceHttpEnvironment
                 await ErrorLineAsync(failure.Error.Message);
                 result = 2;
             }
-        }, processIo: true, outboundHttp: outboundHttp);
+        }, processIo: true, outboundHttp: outboundHttp, tcpNetwork: tcpNetwork);
         return terminated ? 143L : result;
     }
 
-    private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false)
+    private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false, bool tcpNetwork = false)
     {
         ArgumentNullException.ThrowIfNull(main);
         int? configuredCarriers = ReadConfiguredCarriers();
@@ -83,7 +84,7 @@ public sealed class SourceHttpEnvironment
                 QueueCapacityPerDomain = 8192
             }
         });
-        using var scheduler = runtime.CreateHostContinuationScheduler(32);
+        using var scheduler = runtime.CreateHostContinuationScheduler(tcpNetwork ? 1024 : 32);
         using var outputScheduler = runtime.CreateHostContinuationScheduler(8192);
         await using var stdout = new SourceStdout(reactor, outputScheduler,
             maximumRecordBytes: processIo ? 1_048_577 : 65_536);
@@ -91,7 +92,9 @@ public sealed class SourceHttpEnvironment
         using var rootCancellation = new CancellationTokenSource();
         using var clientScheduler = outboundHttp ? runtime.CreateHostContinuationScheduler(1024) : null;
         var client = clientScheduler is null ? null : new SourceHttpClientHost(reactor, clientScheduler, rootCancellation.Token);
-        var environment = new SourceHttpEnvironment(runtime, stdout, stderr, scheduler, reactor, rootCancellation, client);
+        using var tcpScheduler = tcpNetwork ? runtime.CreateHostContinuationScheduler(1024) : null;
+        var tcp = tcpScheduler is null ? null : new SourceTcpHost(reactor, tcpScheduler, rootCancellation.Token);
+        var environment = new SourceHttpEnvironment(runtime, stdout, stderr, scheduler, reactor, rootCancellation, client, tcp);
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int terminated = 0;
         // The OS signal publisher only publishes an event. The root
@@ -115,6 +118,7 @@ public sealed class SourceHttpEnvironment
                 await environment.StopListenersAsync();
                 await environment.RetireSourceChildrenAsync();
                 if (client is not null) await client.DisposeAsync();
+                if (tcp is not null) await tcp.DisposeAsync();
                 CurrentEnvironment.Value = prior;
             }
         });
@@ -133,7 +137,13 @@ public sealed class SourceHttpEnvironment
             finally
             {
                 ExceptionDispatchInfo? failure = null;
-                foreach (IDisposable resource in environment._processResources.AsEnumerable().Reverse())
+                IDisposable[] resources;
+                lock (environment._processResources)
+                {
+                    resources = environment._processResources.ToArray();
+                    environment._processResources.Clear();
+                }
+                foreach (IDisposable resource in resources.Reverse())
                 {
                     try { resource.Dispose(); }
                     catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
@@ -274,7 +284,10 @@ public sealed class SourceHttpEnvironment
     public static SourceChannel<T> CreateChannel<T>(long capacity)
     {
         SourceHttpEnvironment environment = CurrentProcess();
-        var channel = new SourceChannel<T>(checked((int)capacity));
+        var channel = new SourceChannel<T>(checked((int)capacity), retired =>
+        {
+            lock (environment._processResources) environment._processResources.Remove(retired);
+        });
         lock (environment._processResources) environment._processResources.Add(channel);
         return channel;
     }
@@ -359,20 +372,51 @@ public sealed class SourceHttpEnvironment
         finally { CurrentEnvironment.Value = prior; }
     }
 
-    public static SourceTaskHandle<T> StartTask<T>(Func<Task<T>> body)
+    public static SourceTaskHandle<T> StartTask<T>(Func<Task<T>> body, bool discard = false) =>
+        StartOwnedTask([], body, discard);
+
+    public static SourceTaskHandle<T> StartOwnedTask<T>(IReadOnlyList<ISourceTcpMove> moves,
+        Func<Task<T>> body, bool discard = false)
     {
         SourceHttpEnvironment environment = CurrentProcess();
+        long owner = TaskIdentity.Value;
         lock (environment._childTasks)
         {
-            CurrentSourceCancellation().ThrowIfCancellationRequested();
-            environment._childTasks.RemoveAll(task => task.TryRetireJoined());
-            if (environment._childTasks.Count >= 4096) throw new InvalidOperationException("Source structured task scope exceeded its quota");
-            long identity = checked(++environment._nextTaskIdentity);
-            if (TaskScope.Value is { } scope)
-                return scope.Admit(() => new SourceTaskHandle<T>(environment._scheduler, body, CurrentSourceCancellation(), identity));
-            var task = new SourceTaskHandle<T>(environment._scheduler, body, CurrentSourceCancellation(), identity);
-            environment._childTasks.Add(task);
-            return task;
+            int transferred = 0, validated = 0;
+            long identity = 0;
+            try
+            {
+                foreach (ISourceTcpMove move in moves)
+                {
+                    move.ValidateMove(owner);
+                    ++validated;
+                }
+                CurrentSourceCancellation().ThrowIfCancellationRequested();
+                environment._childTasks.RemoveAll(task => task.TryRetireJoined());
+                if (environment._childTasks.Count >= 4096)
+                    throw new InvalidOperationException("Source structured task scope exceeded its quota");
+                identity = checked(++environment._nextTaskIdentity);
+                SourceTaskHandle<T> Create()
+                {
+                    foreach (ISourceTcpMove move in moves)
+                    {
+                        move.MoveTo(owner, identity);
+                        ++transferred;
+                    }
+                    return new SourceTaskHandle<T>(environment._scheduler, body, CurrentSourceCancellation(), identity,
+                        environment._tcp is null ? null : environment._tcp.RetireOwnerAsync, discard);
+                }
+                if (TaskScope.Value is { } scope) return scope.Admit(Create);
+                var task = Create();
+                environment._childTasks.Add(task);
+                return task;
+            }
+            catch
+            {
+                for (int at = transferred - 1; at >= 0; --at) moves[at].MoveTo(identity, owner);
+                for (int at = 0; at < validated; ++at) moves[at].RetireFailedMove(owner);
+                throw;
+            }
         }
     }
 
@@ -405,6 +449,35 @@ public sealed class SourceHttpEnvironment
             System.Diagnostics.Stopwatch.Frequency));
     public static long UnixMilliseconds() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     public static string UniqueId() => Guid.NewGuid().ToString("D");
+
+    public static async Task SleepAsync(long milliseconds)
+    {
+        if (milliseconds is < 0 or > 86_400_000)
+            throw GuestResults.Throw(new GuestError("BoundsError", "Source timer delay exceeds quota"));
+        var environment = CurrentProcess();
+        CancellationToken cancellation = CurrentSourceCancellation();
+        cancellation.ThrowIfCancellationRequested();
+        var completion = new TaskCompletionSource<SocketReadiness>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timer = environment._reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
+            state => completion.TrySetResult(state)) ??
+            throw GuestResults.Throw(new GuestError("ResourceLimitError", "Source timer admission exhausted"));
+        using var registration = cancellation.Register(() => environment._reactor.Cancel(timer));
+        SocketReadiness outcome = await completion.Task;
+        cancellation.ThrowIfCancellationRequested();
+        if (outcome != SocketReadiness.TimedOut)
+            throw GuestResults.Throw(new GuestError("IoError", "Source timer revoked"));
+    }
+
+    internal static long CurrentTcpOwner(SourceTcpHost host)
+    {
+        if (!ReferenceEquals(CurrentEnvironment.Value?._tcp, host))
+            throw GuestResults.Throw(new GuestError("PermissionError", "TCP capability belongs to another root"));
+        return TaskIdentity.Value;
+    }
+
+    public static Task<SourceNioListener> ListenTcpAsync(string host, long port) =>
+        (CurrentEnvironment.Value?._tcp ?? throw new InvalidOperationException("TCP listener requires root network capability"))
+            .Listen(host, port, CurrentSourceCancellation());
 
     public static GuestError? ConfigureHttpPool(string origin, long connections, long waiters, long idle,
         long age, long timeout) =>

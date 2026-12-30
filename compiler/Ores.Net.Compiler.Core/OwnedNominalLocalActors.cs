@@ -15,6 +15,22 @@ public static partial class OresStructuredParser
         private readonly Dictionary<string, LocalActor> localActors = new(StringComparer.Ordinal);
         private bool usesLocalActors, usesTasks;
         private int taskCaptureScope = -1;
+        private int parentTaskCaptureScope = -1;
+        private List<(Binding Original, Binding Child)>? taskOwnedCaptures;
+
+        private Binding CaptureMovedTaskOwner(Binding binding, int lexicalScope)
+        {
+            if (guardMoveDepth == 0 || !binding.Owns || !IsMovableNio(binding.Type) ||
+                lexicalScope < parentTaskCaptureScope || scopes.Count != taskCaptureScope + 1 ||
+                binding.MovedProjections.Count != 0 || taskOwnedCaptures is null)
+                throw Error("OWNERSHIP", "task capture requires a fixed copied value or explicit affine TCP move");
+            binding.Live = false;
+            var captured = new Binding(binding.Name, binding.Type, owns: true, mutable: false,
+                writable: true, ordinal: nextBinding++);
+            scopes[taskCaptureScope].Add(binding.Name, captured);
+            taskOwnedCaptures.Add((binding, captured));
+            return captured;
+        }
         private int guardMoveDepth;
         private int guardReadBorrowDepth;
         private NominalType? narrowedReply;
@@ -63,7 +79,8 @@ public static partial class OresStructuredParser
 
         private void ValidateActorTransfer(NominalType type, HashSet<string>? visited = null)
         {
-            if (type.Scalar || type.ActorReference || type == ErrorValue) return;
+            if (type.Scalar || type.ActorReference || type == ErrorValue || type == BytesType) return;
+            if (type.Channel) { ValidateActorTransfer(type.Argument!, visited); return; }
             if (type.Array || type.Option || type.Result || type.Tuple)
             {
                 ValidateActorTransfer(type.Argument!, visited);
@@ -339,18 +356,25 @@ public static partial class OresStructuredParser
             return allReturn;
         }
 
-        private Value ReadSourceTask()
+        private Value ReadSourceTask(bool discard = false)
         {
             if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
                 throw Error("EFFECT", "structured task requires a root suspension scope without active loans");
             Expect("<"); NominalType payload = ReadType(); ValidateType(payload); Expect(">"); Expect("{");
+            if (ContainsNioOwner(payload))
+                throw Error("OWNERSHIP", "TCP capabilities must retire within the task that owns them");
             Method priorMethod = method;
             StringBuilder priorOutput = output;
             int priorCapture = taskCaptureScope;
+            int priorParentCapture = parentTaskCaptureScope;
+            var priorOwnedCaptures = taskOwnedCaptures;
+            var ownedCaptures = new List<(Binding Original, Binding Child)>();
             int priorLoopFloor = loopBreakFloor;
             loopBreakFloor = loopBreaks.Count;
             output = new StringBuilder();
             taskCaptureScope = scopes.Count;
+            parentTaskCaptureScope = priorCapture;
+            taskOwnedCaptures = ownedCaptures;
             method = method with { Result = payload, Owner = null, Constructor = false };
             Method taskMethod = method;
             bool inheritedParking = parksForOutput.Contains(priorMethod) && parksForOutput.Add(taskMethod);
@@ -367,15 +391,37 @@ public static partial class OresStructuredParser
             {
                 if (inheritedParking) parksForOutput.Remove(taskMethod);
                 LeaveScope(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
+                parentTaskCaptureScope = priorParentCapture; taskOwnedCaptures = priorOwnedCaptures;
                 loopBreakFloor = priorLoopFloor;
             }
-            return new Value(new NominalType("TaskFuture", payload), Access.Owned,
-                $"SourceHttpEnvironment.StartTask<{TypeCode(payload)}>(async () => {{\nawait using var __child_scope = SourceHttpEnvironment.OpenTaskScope();\n{body}}})", Writable: true);
+            string discardArgument = discard ? ", discard: true" : "";
+            string scopedBody = $"await using var __child_scope = SourceHttpEnvironment.OpenTaskScope();\n{body}";
+            string code;
+            if (ownedCaptures.Count == 0)
+                code = $"SourceHttpEnvironment.StartTask<{TypeCode(payload)}>(async () => {{\n{scopedBody}}}{discardArgument})";
+            else if (ownedCaptures.Count == 1)
+            {
+                var capture = ownedCaptures[0];
+                code = $"GuestTcpTasks.Start<{TypeCode(capture.Child.Type)}, {TypeCode(payload)}>(" +
+                    $"OwnedMove.Take(ref {capture.Original.Code}), value => new ISourceTcpMove[] {{ value }}, " +
+                    $"async {capture.Child.Code} => {{\n{scopedBody}}}{discardArgument})";
+            }
+            else
+            {
+                string tupleType = "(" + string.Join(", ", ownedCaptures.Select(capture => TypeCode(capture.Child.Type))) + ")";
+                string moved = "(" + string.Join(", ", ownedCaptures.Select(capture => $"OwnedMove.Take(ref {capture.Original.Code})")) + ")";
+                string handles = string.Join(", ", ownedCaptures.Select((_, at) => $"values.Item{at + 1}"));
+                string locals = string.Join("\n", ownedCaptures.Select((capture, at) =>
+                    $"{TypeCode(capture.Child.Type)} {capture.Child.Code} = __owned.Item{at + 1};"));
+                code = $"GuestTcpTasks.Start<{tupleType}, {TypeCode(payload)}>({moved}, " +
+                    $"values => new ISourceTcpMove[] {{ {handles} }}, async __owned => {{\n{locals}\n{scopedBody}}}{discardArgument})";
+            }
+            return new Value(new NominalType("TaskFuture", payload), Access.Owned, code, Writable: true);
         }
 
         private Value ReadTrapExpression()
         {
-            bool suspending = Current.Text == "await";
+            bool suspending = Current.Text is "await" or "readch";
             if (suspending && method!.ActorKey is { } actorKey && httpActors.TryGetValue(actorKey, out var actor) && actor.GeneralAsync)
             {
                 Expect("await");
@@ -398,7 +444,14 @@ public static partial class OresStructuredParser
                     $"GuestActorTrapBridge.FromActor({observe})", Writable: true);
             }
             Value operand = Prefix();
-            if (operand.Type.Void || operand.Type.Result && operand.Type.Error != ErrorValue)
+            if (operand.Type.Void)
+            {
+                string settled = suspending
+                    ? $"(await GuestTrap.CreateVoidAsync(async () => {{ {operand.Code}; }}))"
+                    : $"GuestTrap.CreateVoid(() => {{ {operand.Code}; }})";
+                return new Value(new NominalType("Result", Void, ErrorValue), Access.Owned, settled, Writable: true);
+            }
+            if (operand.Type.Result && operand.Type.Error != ErrorValue)
                 throw Error("TRAP", "this trap profile requires a value or an existing Result with Error payload");
             NominalType result = operand.Type.Result ? operand.Type : new NominalType("Result", operand.Type, ErrorValue);
             string type = TypeCode(result.Argument!);
@@ -426,6 +479,16 @@ public static partial class OresStructuredParser
             output.AppendLine("""
                 internal static class GuestTrap
                 {
+                    internal static GuestResult<GuestUnit, Ores.Net.Runtime.GuestError> CreateVoid(Action body)
+                    {
+                        try { body(); return GuestResult<GuestUnit, Ores.Net.Runtime.GuestError>.Ok(default); }
+                        catch (Ores.Net.Runtime.GuestThrowSignal failure) { return GuestResult<GuestUnit, Ores.Net.Runtime.GuestError>.Err(failure.Error); }
+                    }
+                    internal static async Task<GuestResult<GuestUnit, Ores.Net.Runtime.GuestError>> CreateVoidAsync(Func<Task> body)
+                    {
+                        try { await body(); return GuestResult<GuestUnit, Ores.Net.Runtime.GuestError>.Ok(default); }
+                        catch (Ores.Net.Runtime.GuestThrowSignal failure) { return GuestResult<GuestUnit, Ores.Net.Runtime.GuestError>.Err(failure.Error); }
+                    }
                     internal static GuestResult<T, Ores.Net.Runtime.GuestError> Create<T>(Func<T> body)
                     {
                         try { return GuestResult<T, Ores.Net.Runtime.GuestError>.Ok(body()); }

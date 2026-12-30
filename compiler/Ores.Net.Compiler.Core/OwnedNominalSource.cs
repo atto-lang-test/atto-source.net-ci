@@ -243,6 +243,11 @@ public static partial class OresStructuredParser
             if (Take("Error")) return ErrorValue;
             if (Take("IoError")) return IoErrorValue;
             if (Take("RequestError")) return RequestErrorType;
+            if (Take("Bytes")) return BytesType;
+            if (Take("NioListener")) return NioListener;
+            if (Take("NioConnection")) return NioConnection;
+            if (Take("NioReader")) return NioReader;
+            if (Take("NioWriter")) return NioWriter;
             if (TryReadHttpClientType(out NominalType clientType)) return clientType;
             if (TryReadProcessType(out NominalType processType)) return processType;
             if (Take("ActorRef"))
@@ -309,6 +314,12 @@ public static partial class OresStructuredParser
             { Name: "Observable", Argument: { } payload } => $"SourceObservable<{TypeCode(payload)}>",
             { Name: "Flow", Argument: { } payload } => $"SourceFlow<{TypeCode(payload)}>",
             { Name: "FlowSubscription", Argument: { } payload } => $"SourceFlowSubscription<{TypeCode(payload)}>",
+            { Name: "Bytes" } => "SourceBytes",
+            { Name: "NioListener" } => "SourceNioListener",
+            { Name: "NioConnection" } => "SourceNioConnection",
+            { Name: "NioReader" } => "SourceNioReader",
+            { Name: "NioWriter" } => "SourceNioWriter",
+            { Name: "NioSplit" } => "SourceNioSplit",
             { Name: "SourceClientResponse" } => "SourceClientResponse",
             { Name: "SourceClientBody" } => "SourceClientBody",
             { Name: "SourceTextTail" } => "SourceTextTail",
@@ -359,6 +370,8 @@ public static partial class OresStructuredParser
                 if (type.Name == "Union") ValidateType(type.Error!);
                 return;
             }
+            if (type == BytesType) { usesBytes = true; return; }
+            if (IsNioType(type)) { usesNetwork = true; usesProcessIo = true; return; }
             if (IsHttpClientType(type)) { usesOutboundHttp = true; usesProcessIo = true; return; }
             if (IsProcessNativeType(type)) { usesProcessIo = true; return; }
             if (type.Name is "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "HttpRequest" or "HttpTicket")
@@ -412,6 +425,17 @@ public static partial class OresStructuredParser
 
         private string FieldDefault(NominalType type)
         {
+            if (type.Channel)
+            {
+                if (ReadType() != type) throw Error("INIT", "channel field initializer type mismatch");
+                Expect("."); Expect("bounded"); Expect("(");
+                if (!ReadInteger(false, out string? capacity) ||
+                    !long.TryParse(capacity!.TrimEnd('L'), NumberStyles.None, CultureInfo.InvariantCulture, out long count) ||
+                    count is < 1 or > 65536)
+                    throw Error("INIT", "channel field capacity requires a bounded positive integer literal");
+                Expect(")");
+                return $"SourceHttpEnvironment.CreateChannel<{TypeCode(type.Argument!)}>({capacity})";
+            }
             if (type.Array && Take("new"))
             {
                 NominalType allocated = ReadType();
@@ -878,10 +902,13 @@ public static partial class OresStructuredParser
         internal string Emit(bool allowLibrary = false)
         {
             ReadDeclarations(allowLibrary);
+            usesNetwork |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "network" or "NioListener" or "NioConnection" or "NioReader" or "NioWriter"));
+            usesBytes |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "Bytes"));
+            usesProcessIo |= usesNetwork;
             usesOutboundHttp |= sourceScopes.Any(scope => scope.Imports.Values.Any(imported => imported.TargetIdentity == HttpClientModule));
             usesProcessIo |= usesOutboundHttp;
             usesTasks |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "task"));
-            usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "readch" or "writech" or "Channel") ||
+            usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "readch" or "writech" or "Channel" or "sleep_async") ||
                 Enumerable.Range(0, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "stdio" &&
                     scope.Tokens[at + 1].Text == "." && scope.Tokens[at + 2].Text is "in" or "out" or "err" or "meta") ||
                 scope.Imports.Values.Any(imported => IsProcessModule(imported.TargetIdentity) || IsStreamModule(imported.TargetIdentity)));
@@ -892,7 +919,7 @@ public static partial class OresStructuredParser
             Line(0, "using System.Text;");
             Line(0, "using System.Collections.Generic;");
             Line(0, "using System.Threading.Tasks;");
-            if (UsesSourceRuntime)
+            if (UsesSourceRuntime || usesBytes)
             {
                 Line(0, "using Ores.Net.Runtime;");
                 Line(0, "using Ores.Net.Runtime.Http;");
@@ -901,6 +928,8 @@ public static partial class OresStructuredParser
             EmitCoreTypes();
             if (usesProcessIo) EmitChannelCoreTypes();
             if (usesOutboundHttp) EmitHttpClientCoreTypes();
+            if (usesBytes) EmitBytesCoreTypes();
+            if (usesNetwork) EmitTcpTaskCoreTypes();
             Line(0, "internal sealed class SharedIdentity<T> where T : class");
             Line(0, "{");
             Line(1, "private readonly T payload;");
@@ -931,7 +960,7 @@ public static partial class OresStructuredParser
                     {
                         string processEntry = entry.Result.Void
                             ? $"async () => {{ await {invocation}; return 0L; }}" : $"() => {invocation}";
-                        Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")});");
+                        Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")}{(usesNetwork ? ", tcpNetwork: true" : "")});");
                     }
                     else if (entry.Result.Void)
                         Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync(() => {invocation}); return 0L; }}");
@@ -944,7 +973,7 @@ public static partial class OresStructuredParser
                     // suspending root. It still needs root-owned capabilities.
                     string processEntry = entry.Result.Void
                         ? $"() => {{ {entryCall}; return Task.FromResult(0L); }}" : $"() => Task.FromResult({entryCall})";
-                    Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")});");
+                    Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")}{(usesNetwork ? ", tcpNetwork: true" : "")});");
                 }
                 else if (entry.Result == Void)
                     Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
@@ -1359,7 +1388,7 @@ public static partial class OresStructuredParser
                 {
                     if (!binding.Live) throw Error("MOVED", "owner " + name + " has already moved");
                     if (taskCaptureScope >= 0 && i < taskCaptureScope && (!binding.Type.Copy || binding.Mutable))
-                        throw Error("OWNERSHIP", "task capture requires a fixed copied value or scoped sendable handle");
+                        return CaptureMovedTaskOwner(binding, i);
                     if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
                         !(InLocalActor && (guardMoveDepth != 0 || guardReadBorrowDepth != 0)) &&
                         !(InStageActor && binding.Type.Name == "ActorMail" && guardMoveDepth == 0))
@@ -1470,11 +1499,20 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("do"))
                 {
+                    if (Take("task"))
+                    {
+                        Value child = ReadSourceTask(discard: true);
+                        Take(";");
+                        Line(indentation, $"_ = {child.Code};");
+                        continue;
+                    }
                     Expect("match");
                     bool nominalMail = InLocalActor && Current.Text == "<" && index + 5 < tokens.Count &&
                         tokens[index + 4].Text == "." && tokens[index + 5].Text == "value";
                     returns = nominalMail ? ReadLocalMailMatch(indentation) : ReadChannelWriteMatch(indentation);
                 }
+                else if (Current.Text == "val" && index + 1 < tokens.Count && tokens[index + 1].Text == "(")
+                    ReadTupleDestructure(indentation);
                 else if (Current.Text is "val" or "let" or "const")
                     Local(indentation);
                 else if (Take("writech"))
@@ -1690,7 +1728,7 @@ public static partial class OresStructuredParser
             NominalType? annotation = null;
             string name;
             if (Current.Text is "int" or "bool" or "String" or "string" or "Shared" or "Array" or "Option" or "Result" or
-                "Future" or "TaskFuture" or "ActorRef" or "RequestError" or "Channel" or "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "IoError" or "Error" or "SelectPlan" or "SelectResult" or "TryWriteResult" ||
+                "Future" or "TaskFuture" or "ActorRef" or "RequestError" or "Channel" or "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "IoError" or "Error" or "SelectPlan" or "SelectResult" or "TryWriteResult" or "Bytes" or "NioListener" or "NioConnection" or "NioReader" or "NioWriter" ||
                 classes.ContainsKey(currentScope.Canonical(Current.Text)) ||
                 currentScope.Imports.ContainsKey(Current.Text) && index + 1 < tokens.Count && tokens[index + 1].Text == ".")
             {
@@ -1759,7 +1797,8 @@ public static partial class OresStructuredParser
             }
             else if (place.Binding is { } projectionOwner)
                 projectionOwner.MovedProjections.RemoveWhere(path => path == place.Path || path.StartsWith(place.Path + ".", StringComparison.Ordinal));
-            return $"{place.Code} = {value.Code}";
+            return place.Type == BytesType
+                ? $"GuestBytes.Replace(ref {place.Code}, {value.Code})" : $"{place.Code} = {value.Code}";
         }
 
         private void ForStatement(int indentation)
@@ -2051,6 +2090,8 @@ public static partial class OresStructuredParser
                 return new Value(new NominalType("Result", Text, ErrorValue), Access.Owned,
                     $"GuestUnicode.FromCodepoints({scalars})", Writable: true);
             }
+            if (Take("Bytes")) return BytesConstructor();
+            if (Take("network")) return NetworkOperation();
             if (Take("Tuple"))
             {
                 Expect("."); Expect("of");
@@ -2136,6 +2177,13 @@ public static partial class OresStructuredParser
                 if (inStateGuard) throw Error("EFFECT", "process operation cannot enter a state guard");
                 Expect(".");
                 string operation = Name();
+                if (operation == "sleep_async")
+                {
+                    if (!method!.Suspend || method.ActorKey is not null)
+                        throw Error("EFFECT", "process timer requires a source task");
+                    string delay = Arguments([new Parameter("milliseconds", Int, ParameterMode.Value)]);
+                    return new Value(ResponseFuture, Access.Owned, $"SourceHttpEnvironment.SleepAsync({delay})");
+                }
                 if (operation == "arg")
                 {
                     string at = Arguments([new Parameter("index", Int, ParameterMode.Value)]);
@@ -2331,6 +2379,16 @@ public static partial class OresStructuredParser
                     receiver = StreamMember(receiver, member);
                     continue;
                 }
+                if (receiver.Type == BytesType)
+                {
+                    receiver = BytesMember(receiver, member);
+                    continue;
+                }
+                if (IsNioType(receiver.Type))
+                {
+                    receiver = NioMember(receiver, member);
+                    continue;
+                }
                 if (receiver.Type.Channel)
                 {
                     receiver = ChannelMember(receiver, member);
@@ -2436,7 +2494,7 @@ public static partial class OresStructuredParser
         {
             NominalType element = receiver.Type.Argument!;
             EnsureReadable(receiver);
-            return new Value(element, element.Scalar ? Access.Value : Access.Borrow,
+            return new Value(element, element.Copy ? Access.Value : Access.Borrow,
                 $"{receiver.Code}.Get({indexCode})", receiver.Binding,
                 !element.Scalar && projection && receiver.Writable, Path: receiver.Path + "[]");
         }
@@ -2470,7 +2528,8 @@ public static partial class OresStructuredParser
                     string replaced = Arguments([new Parameter("index", Int, ParameterMode.Value),
                         new Parameter("value", replacedType,
                             replacedType.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)], receiver, mutableReceiver: true);
-                    return new Value(Void, Access.Value, $"{receiver.Code}.Set({replaced})");
+                    return new Value(Void, Access.Value, replacedType == BytesType
+                        ? $"GuestBytes.ReplaceElement({receiver.Code}, {replaced})" : $"{receiver.Code}.Set({replaced})");
                 case "pop":
                     EnsureWritable(receiver);
                     Expect("("); Expect(")");
