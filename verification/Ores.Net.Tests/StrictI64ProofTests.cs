@@ -86,6 +86,10 @@ static class StrictI64ProofTests
         _ = OresParser.LowerVerifiedStrict(pre+"fnc f(Bounded x, int flag) -> int ensures result <= x { let int d=x; if flag>0 { d=x-1; } return d; } "+Main("f(42,0)"));
         Reject(pre+"fnc f(Bounded x, int flag) -> int ensures result <= x { let int d=x; if flag>0 { d=x+1; } return d; } "+Main("f(42,1)"),"E_REFINEMENT_POSTCONDITION");
         _ = OresParser.LowerVerifiedStrict(pre+"fnc f(Bounded x, int flag) -> int ensures result <= x { let int d=x; if flag>0 { d=x+1; return 0; } return d; } "+Main("f(42,0)"));
+        _ = OresParser.LowerVerifiedStrict(pre+"pub fnc main() -> int { val a=Array.of(40,42); return a[1]; }");
+        Reject(pre+"pub fnc main() -> int { val a=Array.of(40,42); return a[2]; }","E_VERIFY_UNPROVEN");
+        Reject(pre+"pub fnc main() -> int { val int n; return 42; }","E_MISSING_INITIALIZER");
+        Reject(pre+"pub fnc main() -> int { let int n=0; while n<1 { break; } return 42/n; }","E_VERIFY_UNPROVEN");
         Reject(Main("42"),"E_VERIFY_UNSUPPORTED");
         Reject(pre+"type Narrow = i32 where self > 0; "+Main("42"),"E_VERIFY_UNSUPPORTED");
         Console.WriteLine("PASS strict signed-i64 source-to-CFG admission (not native guest execution)");

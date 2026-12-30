@@ -23,9 +23,9 @@ permissions:
   contents: read
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@21e0227d6eba91692dd317fe63d91a277fb691d2
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@f3a44e2ab4daa7e8f6672fc6da6d069c56bbf5cb
     with:
-      tool_revision: '21e0227d6eba91692dd317fe63d91a277fb691d2'
+      tool_revision: 'f3a44e2ab4daa7e8f6672fc6da6d069c56bbf5cb'
       require_lock: true
   native-source-modules:
     timeout-minutes: 90
@@ -139,7 +139,7 @@ jobs:
             if ((git hash-object --no-filters -- $path) -ne (git rev-parse "HEAD:$path")) { throw "Checkout changed source bytes: $path" }
           }
           $mathBlob = git hash-object --no-filters -- stdlib/math.ores
-          if ($mathBlob -ne '725309eb0edae4d32ffbfe159b05fc7d4091bcc1' -or
+          if ($mathBlob -ne '2c5a17d99bb7d1beebdd5df9bdf71166e8ecb43c' -or
               $mathBlob -ne (git rev-parse 'HEAD:stdlib/math.ores')) {
             throw "Canonical stdlib/math.ores provenance mismatch: $mathBlob"
           }
