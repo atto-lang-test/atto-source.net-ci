@@ -10,7 +10,54 @@ namespace Ores.Net.Compiler;
 /// </summary>
 internal static class ContextualTaskBoundary
 {
+    // Generated subset of atto-common-source DiagnosticCodes.cs
+    private const string E_BANG_KEYWORD_WHITESPACE = "E_BANG_KEYWORD_WHITESPACE";
+    private const string E_REMOVED_RT_FAIL = "E_REMOVED_RT_FAIL";
+
+    // Keep the exact legacy exception type and message for all existing callers.
+    internal sealed record Rejection(string Code, int Start, int End, string Detail);
+
+    private static FormatException Failure(string code, int start, int end, string detail)
+    {
+        var error = new FormatException($"{code}: {detail} at offset {start}");
+        error.Data[typeof(Rejection)] = new Rejection(code, start, end, detail);
+        return error;
+    }
+
+    internal static void CheckBangSeparator(string source, string word, int index, int offset)
+    {
+        if (index >= source.Length || source[index] != '!' ||
+            word is not ("trap" or "throw" or "raise" or "panic" or "copy" or "take" or
+                "move" or "borrow" or "share" or "pin" or "drop" or "pipe" or "rpipe" or
+                "stop" or "expand"))
+            return;
+        var suffix = source.AsSpan(index);
+        if (suffix.StartsWith("!=", StringComparison.Ordinal) ||
+            (suffix.StartsWith("!eq", StringComparison.Ordinal) &&
+                PortableUnicodeIdentifier.PartWidth(source, index + 3) == 0))
+            return;
+        bool extended = (word == "copy" && suffix.StartsWith("!!", StringComparison.Ordinal)) ||
+                        (word == "trap" && suffix.StartsWith("!?", StringComparison.Ordinal));
+        int after = index + (extended ? 2 : 1);
+        if (after >= source.Length || source[after] is not (' ' or '\t' or '\r' or '\n' or '\v' or '\f'))
+            throw Failure(E_BANG_KEYWORD_WHITESPACE, offset, after, "whitespace required after bang keyword");
+    }
+
     internal static bool OpensBlock(string source, int index)
+    {
+        int next = SkipTrivia(source, index);
+        return next < source.Length && source[next] == '{';
+    }
+
+    internal static void RejectRemovedRtFail(string source, int index, int offset)
+    {
+        int next = SkipTrivia(source, index);
+        if (source.AsSpan(next).StartsWith("fail", StringComparison.Ordinal) &&
+            PortableUnicodeIdentifier.PartWidth(source, next + 4) == 0)
+            throw Failure(E_REMOVED_RT_FAIL, offset, next + 4, "use typed throw! or raise!");
+    }
+
+    private static int SkipTrivia(string source, int index)
     {
         while (index < source.Length)
         {
@@ -54,9 +101,9 @@ internal static class ContextualTaskBoundary
                 }
                 continue;
             }
-            return source[index] == '{';
+            return index;
         }
-        return false;
+        return index;
     }
 }
 

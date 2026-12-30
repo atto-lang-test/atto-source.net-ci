@@ -3,18 +3,17 @@
 set -Eeuo pipefail
 
 if [[ $# -lt 1 || $# -gt 3 ]]; then
-  echo 'usage: bash scripts/publish-linux.sh source.atto [app-output-root] [--structured] (legacy .ores accepted)' >&2
+  echo 'usage: bash scripts/publish-linux.sh source.atto|source.ores [app-output-root] [--structured|--projected-wrapper-v1|--dotnet-math]' >&2
   exit 2
 fi
 for tool in dotnet file readelf realpath; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
-# Canonical .atto is the default user source spelling. Preserve explicit
-# legacy .ores entrypoints during migration, but never infer a foreign suffix.
+# Preserve the explicitly named canonical or legacy source profile.
 case "$1" in
   *.atto|*.ores) ;;
-  *) echo 'native AOT source must use .atto (legacy .ores accepted)' >&2; exit 2 ;;
+  *) echo 'native AOT source must use .atto or .ores' >&2; exit 2 ;;
 esac
 source_file="$(realpath -- "$1")"
 [[ -f "$source_file" ]] || { echo "missing source: $source_file" >&2; exit 2; }
@@ -23,12 +22,14 @@ if [[ $# -ge 2 ]]; then output_root="$2"; fi
 # The experimental structured lane must be explicitly requested. Never
 # reinterpret unsupported source as structured code in the scalar release.
 compile_mode=compile
+compiler_args=()
 if [[ $# -eq 3 ]]; then
-  if [[ "$3" != '--structured' ]]; then
-    echo 'unsupported native AOT publish mode (expected --structured)' >&2
-    exit 2
-  fi
-  compile_mode=compile-structured
+  case "$3" in
+    --structured) compile_mode=compile-structured ;;
+    --projected-wrapper-v1) compile_mode=compile-projected-wrapper-v1 ;;
+    --dotnet-math) compiler_args=(--capability interop.dotnet.math-i64) ;;
+    *) echo 'unsupported native AOT publish mode' >&2; exit 2 ;;
+  esac
 fi
 # Reject empty segments, dot components and critical build/evidence directories.
 if [[ ! "$output_root" =~ ^artifacts(/[a-zA-Z0-9_-]+)+$ ||
@@ -67,11 +68,19 @@ rm -f -- "$compiler" "$app" "$generated"
 dotnet publish compiler/Ores.Net.Compiler/Ores.Net.Compiler.csproj \
   -c Release -r "$rid" -o "$compiler_dir" -warnaserror
 bash verification/assert-linux-native-release.sh "$compiler"
-"$compiler" "$compile_mode" "$source_file" --out "$generated"
+"$compiler" "$compile_mode" "$source_file" --out "$generated" "${compiler_args[@]}"
 [[ -s "$generated" ]] || { echo 'native compiler did not emit CIL' >&2; exit 1; }
 # Stable OresGenerated assembly identity requires clearing previous host inputs.
+# A prior CoreCLR build may have left an assets file without the native RID.
+# Restore the exact RID before clean so MSBuild can resolve its target graph.
+dotnet restore "$host" -r "$rid" "-p:GeneratedAssembly=$generated"
 dotnet clean "$host" -c Release -r "$rid" "-p:GeneratedAssembly=$generated"
 dotnet publish "$host" -c Release -r "$rid" -o "$app_dir" \
   "-p:GeneratedAssembly=$generated" -warnaserror
 bash verification/assert-linux-native-release.sh "$app"
+# For the known examples/hello.ores generated entry (14), run the actual
+# standalone Native AOT binary, not a framework-dependent test host.
+if [[ "${ORES_NET_ISOLATE_SMOKE:-0}" == "1" ]]; then
+  "$app" --isolate-smoke
+fi
 echo 'LINUX_NET_NATIVE_AOT_COMPILER_AND_APP_PUBLISHED'

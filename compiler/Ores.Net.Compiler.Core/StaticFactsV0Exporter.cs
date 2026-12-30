@@ -22,14 +22,22 @@ public static class StaticFactsV0Exporter
     /// Production compiler path: the same signed-i64 parser and frozen, verified
     /// SSA OresIR used by oresnet check/compile. Calls/loops cannot enter it.
     /// </summary>
-    public static string FromCompiledScalarSource(string source)
+    public static string FromCompiledScalarSource(string source,
+        DotnetHostImportPolicy? policy = null)
     {
         ValidateSource(source);
-        var expression = OresParser.Parse(source);
-        VerifiedIrFunction function = OresIrLowering.Lower(expression);
+        var expression = OresParser.Parse(source, policy);
+        VerifiedIrFunction function = OresIrLowering.Lower(expression, policy: policy);
         if (function.Name != "main" || function.ResultType != IrValueType.I64 ||
             function.Instructions.Count == 0)
             throw Unsupported("non-main or unverified scalar function");
+        // The v0 analyzer reports zero call edges and zero sinks. A verified
+        // CLR method reference is still a foreign call and cannot be erased
+        // from those facts, even for a currently pure allowlisted Math method.
+        if (function.Instructions.Any(instruction =>
+                instruction.Opcode is IrOpcode.DotnetMathAbsI64 or IrOpcode.DotnetMathMaxI64 or
+                    IrOpcode.StrictRem or IrOpcode.StrictMod or IrOpcode.StrictPow))
+            throw Unsupported("CLR host imports and external method-call edges");
         return WriteFacts(source, Array.Empty<string>());
     }
 
@@ -51,6 +59,94 @@ public static class StaticFactsV0Exporter
         var visitor = new StructuredVisitor();
         visitor.Statements(program.Body, 1);
         return WriteFacts(source, visitor.LoopIds);
+    }
+
+    // Canonical partial AttoIndex declaration profile. Reuse the exact
+    // verified scalar compiler gate; the structured parser-only route is
+    // deliberately excluded. No reflection serializer or guest execution.
+    /// <summary>Identity evidence for the existing checked scalar main/0 path.
+    /// Caller supplies resolved package instance and logical file. No namespace
+    /// discovery, overload selection, or semantic-cache admission is implied.
+    /// </summary>
+    public static byte[] VerifiedMainDeclarationIdentity(string source, string packageInstance, string unit)
+    {
+        if (!ValidIndexUnit(unit)) throw new FormatException("Invalid index logical unit");
+        _ = FromCompiledScalarSource(source);
+        return IncrementalDeclarationIdentity.Encode(packageInstance, "file", unit,
+            Array.Empty<string>(), "function", "main", Array.Empty<string>());
+    }
+
+    public static string IndexFactsV1(string source, string unit)
+    {
+        if (!ValidIndexUnit(unit)) throw new FormatException("Invalid index logical unit");
+        _ = FromCompiledScalarSource(source);
+        using var stream = new MemoryStream();
+        void Record(Action<Utf8JsonWriter> write)
+        {
+            using (var json = new Utf8JsonWriter(stream))
+            {
+                json.WriteStartObject();
+                write(json);
+                json.WriteEndObject();
+                json.Flush();
+            }
+            stream.WriteByte((byte)'\n');
+        }
+        Record(json =>
+        {
+            json.WriteString("kind", "unit");
+            json.WriteString("schema", "atto-index-facts-v1");
+            json.WriteString("unit", unit);
+            json.WriteString("source_sha256", Convert.ToHexString(SHA256.HashData(
+                Encoding.UTF8.GetBytes(source))).ToLowerInvariant());
+            json.WriteString("compiler", "atto-source.net");
+            json.WriteString("compiler_version", "net-verified-main-declaration-v1");
+            json.WriteNull("compiler_git_sha");
+            json.WriteString("outcome", "accepted");
+            json.WriteNull("diagnostic");
+            json.WriteString("precision", "none");
+            json.WriteNumber("lines", source.Count(c => c == '\n') +
+                (source.Length > 0 && source[^1] != '\n' ? 1 : 0));
+        });
+        Record(json =>
+        {
+            json.WriteString("kind", "function");
+            json.WriteString("id", "main/0");
+            json.WriteString("qname", "main");
+            json.WriteNumber("arity", 0);
+            json.WriteString("owner", "top");
+            json.WriteString("ret", "int");
+            json.WriteBoolean("suspends", false);
+            json.WriteNumber("line", 0);
+            json.WriteNumber("col", 0);
+            json.WriteNumber("end_line", 0);
+            json.WriteString("coverage", "partial");
+            json.WriteStartArray("gaps");
+            json.WriteStringValue("body-not-exported");
+            json.WriteStringValue("spans-not-exported");
+            json.WriteEndArray();
+            json.WriteNull("rejected");
+        });
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    public static bool ValidIndexUnit(string unit)
+    {
+        if (string.IsNullOrEmpty(unit))
+            return false;
+        for (int i = 0; i < unit.Length; i++)
+        {
+            int cp = unit[i];
+            if (char.IsHighSurrogate(unit[i]))
+            {
+                if (i + 1 >= unit.Length || !char.IsLowSurrogate(unit[i + 1])) return false;
+                cp = char.ConvertToUtf32(unit[i], unit[++i]);
+            }
+            else if (char.IsLowSurrogate(unit[i])) return false;
+            if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp == 0x3a || cp == 0x5c)
+                return false;
+        }
+        return unit.Split('/').All(p => p.Length != 0 && p != "." && p != "..");
     }
 
     private static void ValidateSource(string source)

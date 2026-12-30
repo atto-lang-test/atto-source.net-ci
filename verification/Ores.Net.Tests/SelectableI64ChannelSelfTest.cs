@@ -177,6 +177,97 @@ internal static class SelectableI64ChannelSelfTest
             "winning write committed after capacity release");
     }
 
+    private static void PendingBufferedWritersAdmitInSubscriptionOrder()
+    {
+        var channel = new SelectableI64Channel(1);
+        Require(channel.TryWrite(0), "seed full channel");
+
+        using var firstSelect = new SelectArbiter(1);
+        using var secondSelect = new SelectArbiter(1);
+        var first = firstSelect.RegisterCase(0);
+        var second = secondSelect.RegisterCase(0);
+        var firstCallbacks = 0;
+        var secondCallbacks = 0;
+
+        var firstWait = BindWrite(channel, first, 1, () => firstCallbacks++);
+        first.Arm(() => firstWait.Close());
+        var secondWait = BindWrite(channel, second, 2, () => secondCallbacks++);
+        second.Arm(() => secondWait.Close());
+
+        Require(channel.PendingWriters == 2, "two writers pending");
+        Require(firstSelect.Winner is null && secondSelect.Winner is null,
+            "neither pending writer committed while full");
+
+        Require(channel.TryRead(out var seed) && seed == 0,
+            "first read frees one slot");
+
+        Require(firstSelect.Winner == 0,
+            "oldest registered writer commits first");
+        Require(secondSelect.Winner is null,
+            "later writer remains pending while first value occupies slot");
+        Require(firstCallbacks == 1 && secondCallbacks == 1,
+            "both readiness observers sampled first freed slot");
+        Require(channel.PendingWriters == 1,
+            "only later writer remains registered");
+
+        Require(channel.TryRead(out var firstValue) && firstValue == 1,
+            "first pending payload is FIFO-visible");
+        Require(secondSelect.Winner == 0,
+            "later writer commits on second freed slot");
+        Require(secondCallbacks == 2,
+            "later writer receives readiness again");
+        Require(channel.PendingWriters == 0,
+            "no writer registrations remain");
+
+        Require(channel.TryRead(out var secondValue) && secondValue == 2,
+            "second pending payload follows first");
+        Require(!channel.TryRead(out _), "no extra payload delivered");
+    }
+
+    private static void CancellingOlderWriterLetsLaterWriterAdvanceWithoutGhostDelivery()
+    {
+        var channel = new SelectableI64Channel(1);
+        Require(channel.TryWrite(0), "seed full channel");
+
+        using var olderSelect = new SelectArbiter(1);
+        using var laterSelect = new SelectArbiter(1);
+        var older = olderSelect.RegisterCase(0);
+        var later = laterSelect.RegisterCase(0);
+        var olderCallbacks = 0;
+        var laterCallbacks = 0;
+
+        var olderWait = BindWrite(channel, older, 1, () => olderCallbacks++);
+        older.Arm(() => olderWait.Close());
+        var laterWait = BindWrite(channel, later, 2, () => laterCallbacks++);
+        later.Arm(() => laterWait.Close());
+
+        Require(channel.PendingWriters == 2, "two writers pending before cancellation");
+        Require(olderSelect.Cancel(), "older writer cancellation wins");
+        Require(channel.PendingWriters == 1,
+            "older cancellation detaches exactly one writer");
+        Require(olderCallbacks == 0,
+            "cancelled writer did not observe readiness");
+
+        Require(channel.TryRead(out var seed) && seed == 0,
+            "read frees capacity after cancellation");
+
+        Require(olderSelect.Winner is null,
+            "cancelled older writer never becomes winner");
+        Require(laterSelect.Winner == 0,
+            "later live writer advances");
+        Require(laterCallbacks == 1,
+            "later writer observes freed capacity once");
+        Require(channel.PendingWriters == 0,
+            "later winner consumes final registration");
+
+        Require(channel.TryRead(out var value) && value == 2,
+            "only later live payload was admitted");
+        Require(!channel.TryRead(out _),
+            "cancelled older payload never appears");
+        Require(olderCallbacks == 0,
+            "cancelled waiter never resurrected");
+    }
+
     private static void CancellationDetachesWaiter()
     {
         var channel = new SelectableI64Channel(1);
@@ -362,12 +453,502 @@ internal static class SelectableI64ChannelSelfTest
         Require(foreign.Close(), "foreign source subscription closes");
     }
 
+    private static void DirectTryWriteReportsTypedNonParkingOutcomes()
+    {
+        var channel = new SelectableI64Channel(1);
+        Require(channel.TryWriteResult(11) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "direct typed write commits on an empty channel");
+        Require(channel.TryWriteResult(12) ==
+                SelectableI64Channel.WriteStatus.WouldBlock,
+            "full open channel reports WouldBlock, not Closed");
+        Require(channel.Count == 1 &&
+                channel.PendingWriters == 0 &&
+                channel.PendingReaders == 0,
+            "nonparking write neither overwrites data nor registers waiters");
+        Require(channel.TryRead(out var original) && original == 11,
+            "full-channel denial preserves the original value");
+        Require(channel.TryWriteResult(13) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "write succeeds after capacity becomes available");
+
+        Require(channel.Close(), "close buffered typed-write channel");
+        Require(channel.TryWriteResult(14) ==
+                SelectableI64Channel.WriteStatus.Closed,
+            "closed and full reports Closed before WouldBlock");
+        Require(channel.TryRead(out var final) && final == 13,
+            "closed write did not overwrite buffered data");
+        Require(channel.TryWriteResult(15) ==
+                SelectableI64Channel.WriteStatus.Closed,
+            "closed and empty continues reporting Closed");
+        Require(channel.Count == 0 && channel.PendingWriters == 0,
+            "closed write never publishes or registers a waiter");
+        Require(!channel.TryWrite(16),
+            "legacy boolean API preserves false on closed channel");
+
+        var readable = new SelectableI64Channel(1);
+        var notifications = 0;
+        var subscription = readable.SubscribeReadable(_ => notifications++);
+        Require(readable.TryWriteResult(42) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "typed write commits when a reader is subscribed");
+        Require(notifications == 1 &&
+                readable.TryRead(out var delivered) && delivered == 42,
+            "typed write dispatches reader readiness after publication");
+        Require(subscription.Close(), "reader can still revoke subscription");
+        Require(readable.PendingWriters == 0,
+            "typed write did not install a hidden writer waiter");
+    }
+
+    private static void BatchWriteAllOrNothing()
+    {
+        var channel = new SelectableI64Channel(3);
+        Require(channel.TryWriteBatch(new long[] { 10, 11 }) ==
+                SelectableI64Channel.WriteStatus.Written, "first batch admitted");
+        Require(channel.TryWriteBatch(new long[] { 12, 13 }) ==
+                SelectableI64Channel.WriteStatus.WouldBlock,
+            "insufficient capacity denies entire batch");
+        Require(channel.Count == 2, "denied batch leaves count unchanged");
+        Require(channel.TryWriteBatch(new long[] { 12 }) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "remaining single slot accepts a batch");
+        Require(channel.Count == 3, "exact capacity filled");
+        Require(channel.TryRead(out var a) && a == 10, "first item FIFO");
+        Require(channel.TryRead(out var b) && b == 11, "second item FIFO");
+        Require(channel.TryRead(out var c) && c == 12, "third item FIFO");
+        Require(channel.TryReadResult().Status ==
+                SelectableI64Channel.ReadStatus.WouldBlock,
+            "denied payload never partially published");
+    }
+
+    private static void BatchWriteWrapsWithoutOverwriting()
+    {
+        var channel = new SelectableI64Channel(3);
+        Require(channel.TryWriteBatch(new long[] { 1, 2, 3 }) ==
+                SelectableI64Channel.WriteStatus.Written, "seed full ring");
+        Require(channel.TryRead(out var first) && first == 1,
+            "first ring element consumed");
+        Require(channel.TryRead(out var second) && second == 2,
+            "second ring element consumed");
+        Require(channel.TryWriteBatch(new long[] { 4, 5 }) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "wrapped two-value batch admitted");
+        Require(channel.Count == 3, "wrapped batch fills ring");
+        Require(channel.TryRead(out var third) && third == 3,
+            "unread ring head preserved");
+        Require(channel.TryRead(out var fourth) && fourth == 4,
+            "first wrapped item FIFO");
+        Require(channel.TryRead(out var fifth) && fifth == 5,
+            "second wrapped item FIFO");
+        Require(channel.TryWriteBatch(ReadOnlySpan<long>.Empty) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "empty open batch is no-op");
+        Require(channel.Count == 0, "empty batch preserves count");
+    }
+
+    private static void BatchWriteClosureAndReadiness()
+    {
+        var channel = new SelectableI64Channel(3, 2);
+        var callbacks = 0;
+        var subscription = channel.SubscribeReadable(_ => callbacks++);
+        Require(channel.TryWriteBatch(ReadOnlySpan<long>.Empty) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "empty batch succeeds");
+        Require(callbacks == 0, "empty batch does not wake readers");
+        Require(channel.TryWriteBatch(new long[] { 91, 92 }) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "nonempty batch accepted");
+        Require(callbacks == 1, "batch wakes pending reader only once");
+        Require(channel.Count == 2, "batch publishes two payloads");
+        Require(subscription.Close(), "readiness subscription still revocable");
+        Require(channel.Close(), "close channel with buffered batch");
+        Require(channel.TryWriteBatch(new long[] { 93 }) ==
+                SelectableI64Channel.WriteStatus.Closed,
+            "closed channel denies nonempty batch");
+        Require(channel.TryWriteBatch(ReadOnlySpan<long>.Empty) ==
+                SelectableI64Channel.WriteStatus.Closed,
+            "closed channel denies even empty batch");
+        Require(channel.Count == 2, "closed denial has no side effects");
+        Require(channel.TryRead(out var a) && a == 91, "closed first retained value");
+        Require(channel.TryRead(out var b) && b == 92, "closed second retained value");
+        Require(channel.TryReadResult().Status ==
+                SelectableI64Channel.ReadStatus.Eof, "EOF after batch drain");
+    }
+
+    private static void BatchWriteCallbackFailureDoesNotRollback()
+    {
+        var channel = new SelectableI64Channel(2);
+        var subscription = channel.SubscribeReadable(_ =>
+            throw new InvalidOperationException("batch callback failed"));
+        Require(channel.TryWriteBatch(new long[] { 6, 7 }) ==
+                SelectableI64Channel.WriteStatus.Written,
+            "callback fault must not undo committed batch");
+        Require(channel.NotificationFailure is InvalidOperationException,
+            "batch callback fault retained for supervision");
+        Require(channel.Count == 2, "committed batch remains intact");
+        Require(subscription.Close(), "faulting batch waiter remains revocable");
+        Require(channel.TryRead(out var a) && a == 6, "faulted first item retained");
+        Require(channel.TryRead(out var b) && b == 7, "faulted second item retained");
+    }
+
+    private static void BatchWriteFastPathsDoNotAllocate()
+    {
+        var channel = new SelectableI64Channel(2);
+        var payload = new long[] { 3, 4, 5 };
+        // Warm each call site before measuring a no-readers path.
+        Require(channel.TryWriteBatch(ReadOnlySpan<long>.Empty) ==
+                SelectableI64Channel.WriteStatus.Written, "warm empty batch");
+        Require(channel.TryWriteBatch(payload) ==
+                SelectableI64Channel.WriteStatus.WouldBlock, "warm oversized batch");
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+        {
+            if (channel.TryWriteBatch(ReadOnlySpan<long>.Empty) !=
+                SelectableI64Channel.WriteStatus.Written)
+                throw new Exception("empty batch status changed");
+            if (channel.TryWriteBatch(payload) !=
+                SelectableI64Channel.WriteStatus.WouldBlock)
+                throw new Exception("oversized batch status changed");
+        }
+        var after = GC.GetAllocatedBytesForCurrentThread();
+        if (after != before)
+            throw new Exception($"Selectable channel regression: empty and rejected batches: allocated {after - before} managed bytes");
+
+        Require(channel.TryWriteBatch(new long[] { 1, 2 }) ==
+                SelectableI64Channel.WriteStatus.Written, "fill ring");
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+        {
+            if (channel.TryWriteBatch(payload) !=
+                SelectableI64Channel.WriteStatus.WouldBlock)
+                throw new Exception("full ring status changed");
+        }
+        after = GC.GetAllocatedBytesForCurrentThread();
+        if (after != before)
+            throw new Exception($"Selectable channel regression: full-ring rejection: allocated {after - before} managed bytes");
+
+        // Unlike the original oversized payload, this batch fits total capacity
+        // but cannot fit the currently full ring. Keep both zero-byte gates.
+        var fittingPayload = new long[] { 6 };
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+        {
+            if (channel.TryWriteBatch(fittingPayload) !=
+                SelectableI64Channel.WriteStatus.WouldBlock)
+                throw new Exception("capacity-fitting full ring status changed");
+        }
+        after = GC.GetAllocatedBytesForCurrentThread();
+        if (after != before)
+            throw new Exception($"Selectable channel regression: capacity-fitting full ring: allocated {after - before} managed bytes");
+        Require(channel.Count == 2, "denied batches leave ring full");
+
+        Require(channel.Close(), "close ring");
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 256; i++)
+        {
+            if (channel.TryWriteBatch(payload) !=
+                SelectableI64Channel.WriteStatus.Closed)
+                throw new Exception("closed ring status changed");
+        }
+        after = GC.GetAllocatedBytesForCurrentThread();
+        if (after != before)
+            throw new Exception($"Selectable channel regression: closed-ring rejection: allocated {after - before} managed bytes");
+    }
+
+    private static void BatchWriteRacesCloseWithoutPartialPublication()
+    {
+        for (var iteration = 0; iteration < 64; iteration++)
+        {
+            var channel = new SelectableI64Channel(2);
+            using var start = new System.Threading.ManualResetEventSlim(false);
+            var outcome = SelectableI64Channel.WriteStatus.WouldBlock;
+            var writer = new System.Threading.Thread(() =>
+            {
+                start.Wait();
+                outcome = channel.TryWriteBatch(new long[] { 31, 32 });
+            });
+            var closer = new System.Threading.Thread(() =>
+            {
+                start.Wait();
+                _ = channel.Close();
+            });
+            writer.Start();
+            closer.Start();
+            start.Set();
+            writer.Join();
+            closer.Join();
+            Require(channel.Closed, "close/write race ends terminal");
+            Require(outcome == SelectableI64Channel.WriteStatus.Written ||
+                    outcome == SelectableI64Channel.WriteStatus.Closed,
+                "racing write is complete or closed, never partial");
+            if (outcome == SelectableI64Channel.WriteStatus.Written)
+            {
+                Require(channel.Count == 2, "accepted race retained entire batch");
+                Require(channel.TryRead(out var first) && first == 31,
+                    "accepted race first element");
+                Require(channel.TryRead(out var second) && second == 32,
+                    "accepted race second element");
+            }
+            else
+            {
+                Require(channel.Count == 0, "denied race leaves no elements");
+            }
+            Require(channel.TryReadResult().Status ==
+                    SelectableI64Channel.ReadStatus.Eof,
+                "racing close leads to EOF only after any complete batch");
+        }
+    }
+
+    private static void RecycledWaiterSlotPreservesRegistrationAge()
+    {
+        var channel = new SelectableI64Channel(1, 4);
+        Require(channel.TryWrite(0), "fill channel");
+        var seen = new System.Collections.Generic.List<int>();
+        var discarded = channel.SubscribeWritable(_ => { });
+        var older = channel.SubscribeWritable(_ => seen.Add(1));
+        var middle = channel.SubscribeWritable(_ => seen.Add(2));
+        Require(discarded.Close(), "release first physical slot");
+        var newer = channel.SubscribeWritable(_ => seen.Add(3));
+        Require(channel.TryRead(out var seed) && seed == 0, "free capacity");
+        Require(seen.Count == 3 && seen[0] == 1 && seen[1] == 2 && seen[2] == 3,
+            "writer notification age survives slot reuse");
+        Require(older.Close() && middle.Close() && newer.Close(), "detach writers");
+
+        seen.Clear();
+        var cancelled = channel.SubscribeReadable(_ => { });
+        var first = channel.SubscribeReadable(_ => seen.Add(1));
+        Require(cancelled.Close(), "release reader slot");
+        var second = channel.SubscribeReadable(_ => seen.Add(2));
+        Require(channel.TryWrite(42), "publish readable value");
+        Require(seen.Count == 2 && seen[0] == 1 && seen[1] == 2,
+            "reader notification age survives slot reuse");
+        Require(first.Close() && second.Close(), "detach readers");
+        Require(channel.TryRead(out var got) && got == 42, "preserve payload");
+    }
+
+    private static void RecycledSlotDoesNotStealOlderWriterAdmission()
+    {
+        var channel = new SelectableI64Channel(1, 4);
+        Require(channel.TryWrite(0), "seed full channel");
+        var discarded = channel.SubscribeWritable(_ => { });
+        SelectableI64Channel.Subscription Bind(long value) =>
+            channel.SubscribeWritable(token =>
+            {
+                var batch = channel.CreateNotificationBatch();
+                if (channel.TryCommitWrite(token, value, out var result, batch))
+                {
+                    Require(result == SelectableI64Channel.WriteStatus.Written,
+                        "ready writer admitted");
+                    batch.Dispatch();
+                }
+            });
+        var older = Bind(11);
+        Require(discarded.Close(), "free earlier physical slot");
+        var newer = Bind(22);
+        Require(channel.TryRead(out var seed) && seed == 0, "release capacity");
+        Require(!older.Active && newer.Active, "older admitted before recycled slot");
+        Require(channel.TryRead(out var first) && first == 11, "older payload first");
+        Require(!newer.Active, "newer now admitted");
+        Require(channel.TryRead(out var second) && second == 22, "newer payload second");
+    }
+
+    // Same event alphabet, bounds, and census as the native C++ oracle
+    // in LLVM #1223 and Forge #431. This exercises the actual runtime API.
+    private static void BoundedBatchHistoryRefinement()
+    {
+        var traces = 0;
+        var steps = 0;
+        long[][] payloads =
+        {
+            System.Array.Empty<long>(),
+            new long[] { long.MinValue },
+            new long[] { 0, long.MaxValue },
+            new long[] { 7, -1, 8 }
+        };
+        for (var capacity = 1; capacity <= 3; capacity++)
+        {
+            var combinations = 1;
+            for (var length = 1; length <= 4; length++)
+            {
+                combinations *= 6;
+                for (var code = 0; code < combinations; code++)
+                {
+                    var channel = new SelectableI64Channel(capacity, 4);
+                    var queue = new System.Collections.Generic.Queue<long>();
+                    var closed = false;
+                    var events = code;
+                    for (var i = 0; i < length; i++, steps++, events /= 6)
+                    {
+                        var op = events % 6;
+                        if (op < 4)
+                        {
+                            var payload = payloads[op];
+                            var expected = closed
+                                ? SelectableI64Channel.WriteStatus.Closed
+                                : payload.Length > capacity - queue.Count
+                                    ? SelectableI64Channel.WriteStatus.WouldBlock
+                                    : SelectableI64Channel.WriteStatus.Written;
+                            var actual = op == 1
+                                ? channel.TryWriteResult(payload[0])
+                                : channel.TryWriteBatch(payload);
+                            Require(actual == expected, "bounded history write status");
+                            if (expected == SelectableI64Channel.WriteStatus.Written)
+                                foreach (var value in payload) queue.Enqueue(value);
+                        }
+                        else if (op == 4)
+                        {
+                            var actual = channel.TryReadResult();
+                            if (queue.Count == 0)
+                                Require(actual.Status == (closed
+                                    ? SelectableI64Channel.ReadStatus.Eof
+                                    : SelectableI64Channel.ReadStatus.WouldBlock),
+                                    "bounded history empty or EOF");
+                            else
+                                Require(actual.Status == SelectableI64Channel.ReadStatus.Value &&
+                                    actual.Value == queue.Dequeue(), "bounded history FIFO");
+                        }
+                        else
+                        {
+                            Require(channel.Close() == !closed, "bounded history close");
+                            closed = true;
+                        }
+                        Require(channel.Count == queue.Count && channel.Closed == closed,
+                            "bounded history state");
+                        Require(channel.PendingReaders == 0 && channel.PendingWriters == 0,
+                            "immediate attempts never register waiters");
+                    }
+                    _ = channel.Close();
+                    while (queue.Count != 0)
+                    {
+                        var actual = channel.TryReadResult();
+                        Require(actual.Status == SelectableI64Channel.ReadStatus.Value &&
+                            actual.Value == queue.Dequeue(), "bounded history final drain");
+                    }
+                    Require(channel.TryReadResult().Status == SelectableI64Channel.ReadStatus.Eof,
+                        "bounded history terminal EOF");
+                    traces++;
+                }
+            }
+        }
+        Require(traces == 4662 && steps == 17730, "bounded history census");
+    }
+
+    private enum FifoOp { Write0, Write1, Read, Close }
+    private readonly record struct FifoEvent(int Begin, int End, string Reply);
+    private static readonly int[][] FifoOrders =
+        { new[]{0,1,2}, new[]{0,2,1}, new[]{1,0,2}, new[]{1,2,0}, new[]{2,0,1}, new[]{2,1,0} };
+
+    private static bool FifoLinearizes(int cap, bool initialClosed, long[] initial,
+        FifoOp[] ops, FifoEvent[] history, bool finalClosed, long[] final)
+    {
+        foreach (var order in FifoOrders)
+        {
+            var valid = true;
+            for (int i=0;i<3;i++) for(int j=i+1;j<3;j++)
+                if(history[order[j]].End<history[order[i]].Begin) valid=false;
+            if(!valid) continue;
+            var queue=new Queue<long>(initial);
+            bool closed=initialClosed;
+            foreach(int k in order)
+            {
+                string reply;
+                switch(ops[k])
+                {
+                    case FifoOp.Write0: case FifoOp.Write1:
+                        if(closed) reply="Closed";
+                        else if(queue.Count==cap) reply="WouldBlock";
+                        else {queue.Enqueue(ops[k]==FifoOp.Write0?0:1); reply="Written";}
+                        break;
+                    case FifoOp.Read:
+                        reply=queue.Count!=0?"Value:"+queue.Dequeue():closed?"Eof":"WouldBlock";
+                        break;
+                    default: reply=(!closed).ToString(); closed=true; break;
+                }
+                if(reply!=history[k].Reply){valid=false;break;}
+            }
+            if(valid && closed==finalClosed && queue.SequenceEqual(final)) return true;
+        }
+        return false;
+    }
+
+    private static void ConcurrentImmediateFifoHistories()
+    {
+        var controlOps=new[]{FifoOp.Write0,FifoOp.Close,FifoOp.Read};
+        var control=new[]{new FifoEvent(0,1,"Written"),new FifoEvent(2,3,"True"),new FifoEvent(4,5,"Value:0")};
+        Require(FifoLinearizes(1,false,Array.Empty<long>(),controlOps,control,true,Array.Empty<long>()),"positive oracle control");
+        control[2]=new FifoEvent(4,5,"Eof");
+        Require(!FifoLinearizes(1,false,Array.Empty<long>(),controlOps,control,true,Array.Empty<long>()),"negative oracle control");
+        int histories=0;
+        foreach(int cap in new[]{1,2,3}) for(int seed=0;seed<4;seed++)
+        foreach(var a in Enum.GetValues<FifoOp>()) foreach(var b in Enum.GetValues<FifoOp>())
+        foreach(var c in Enum.GetValues<FifoOp>()) for(int rep=0;rep<4;rep++)
+        {
+            var channel=new SelectableI64Channel(cap,4);
+            int count=seed==0?0:seed==1?1:cap;
+            var initial=new long[count];
+            for(int k=0;k<count;k++){initial[k]=10+k;Require(channel.TryWrite(initial[k]),"seed");}
+            if(seed==3)Require(channel.Close(),"initial close");
+            var ops=new[]{a,b,c};
+            var events=new FifoEvent[3];
+            var errors=new Exception?[3];
+            int clock=0;
+            using var gate=new Barrier(3);
+            var threads=new Thread[3];
+            for(int i=0;i<3;i++)
+            {
+                int k=i, iteration=rep;
+                threads[i]=new Thread(()=>{
+                    try
+                    {
+                        int begin=Interlocked.Increment(ref clock);
+                        if(!gate.SignalAndWait(TimeSpan.FromSeconds(10)))throw new TimeoutException();
+                        if((k+iteration)%3==0)Thread.Yield();
+                        string reply;
+                        switch(ops[k])
+                        {
+                            case FifoOp.Write0:case FifoOp.Write1:
+                                reply=channel.TryWriteResult(ops[k]==FifoOp.Write0?0:1).ToString();break;
+                            case FifoOp.Read:
+                                var read=channel.TryReadResult();
+                                reply=read.Status==SelectableI64Channel.ReadStatus.Value?"Value:"+read.Value:read.Status.ToString();break;
+                            default:reply=channel.Close().ToString();break;
+                        }
+                        events[k]=new FifoEvent(begin,Interlocked.Increment(ref clock),reply);
+                    }
+                    catch(Exception e){errors[k]=e;}
+                }){IsBackground=true};
+                threads[i].Start();
+            }
+            foreach(var thread in threads)Require(thread.Join(TimeSpan.FromSeconds(15)),"worker join timeout");
+            foreach(var error in errors)if(error!=null)throw new Exception("FIFO worker failure",error);
+            bool closed=channel.Closed;
+            int size=channel.Count;
+            Require(size<=cap && channel.PendingReaders==0 && channel.PendingWriters==0,"bounded immediate state");
+            channel.Close();
+            var final=new long[size];
+            for(int i=0;i<size;i++){var r=channel.TryReadResult();Require(r.Status==SelectableI64Channel.ReadStatus.Value,"drain");final[i]=r.Value;}
+            Require(channel.TryReadResult().Status==SelectableI64Channel.ReadStatus.Eof,"terminal EOF");
+            Require(FifoLinearizes(cap,seed==3,initial,ops,events,closed,final),"nonlinearizable immediate FIFO history");
+            histories++;
+        }
+        Require(histories==3072,"concurrent history census");
+        Console.WriteLine("NET_IMMEDIATE_FIFO_HISTORY_PASS histories="+histories+" capacities=3 negative_controls=1");
+    }
+
     public static void Run()
     {
+        SelectableI64TransferSelfTest.Run();
+        ConcurrentImmediateFifoHistories();
+        BoundedBatchHistoryRefinement();
+        RecycledWaiterSlotPreservesRegistrationAge();
+        RecycledSlotDoesNotStealOlderWriterAdmission();
+        DirectTryWriteReportsTypedNonParkingOutcomes();
         FirstReadyReadWinsWithoutConsumingLoser();
         LosingWriteNeverPublishes();
         DelayedReadinessWakesPendingRead();
         FreeingCapacityWakesPendingWrite();
+        PendingBufferedWritersAdmitInSubscriptionOrder();
+        CancellingOlderWriterLetsLaterWriterAdvanceWithoutGhostDelivery();
         CancellationDetachesWaiter();
         StaleNotificationCannotConsumeForLoser();
         ImmediateCallbackFailureDoesNotLeakWaiter();
@@ -376,5 +957,11 @@ internal static class SelectableI64ChannelSelfTest
         CloseDrainsBufferedValueBeforeEof();
         CloseWakesPendingWriteAsClosed();
         ForeignSubscriptionCannotCommit();
+        BatchWriteAllOrNothing();
+        BatchWriteWrapsWithoutOverwriting();
+        BatchWriteClosureAndReadiness();
+        BatchWriteCallbackFailureDoesNotRollback();
+        BatchWriteFastPathsDoNotAllocate();
+        BatchWriteRacesCloseWithoutPartialPublication();
     }
 }

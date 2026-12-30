@@ -75,10 +75,14 @@ try {
     $oversizeAtto = Join-Path $attoDir 'oversize.atto'
     [IO.File]::WriteAllBytes($oversizeAtto, [byte[]]::new(1048577))
     Assert-Exit -Expected 1 -Arguments @('check', $oversizeAtto) -Case 'oversize .atto source'
+    Assert-Exit -Expected 1 -Arguments @('compile', $oversizeAtto, '--out', $out) -Case 'oversize .atto source compile'
+    if (Test-Path -LiteralPath $out) { throw 'oversize .atto source generated CIL' }
 
     $invalidUtf8Atto = Join-Path $attoDir 'invalid-utf8.atto'
     [IO.File]::WriteAllBytes($invalidUtf8Atto, [byte[]]@(0xFF, 0xFE, 0xFF))
     Assert-Exit -Expected 1 -Arguments @('check', $invalidUtf8Atto) -Case 'invalid UTF8 .atto source'
+    Assert-Exit -Expected 1 -Arguments @('compile', $invalidUtf8Atto, '--out', $out) -Case 'invalid UTF8 .atto source compile'
+    if (Test-Path -LiteralPath $out) { throw 'invalid UTF8 .atto source generated CIL' }
 
     Assert-Exit -Expected 0 -Arguments @('compile', $source, '--out', $out) -Case 'valid compile'
     $attoOutDir = Join-Path $work 'atto-output'
