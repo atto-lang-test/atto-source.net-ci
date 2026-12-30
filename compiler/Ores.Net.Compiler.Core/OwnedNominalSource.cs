@@ -117,12 +117,13 @@ public static partial class OresStructuredParser
         private enum Access { Value, Place, Owned, Borrow }
         private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake }
         private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default);
-        private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode);
+        private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode, string? NamedLifetime = null);
         private sealed record Method(string Name, string Unit, string? Owner, bool Public, bool MutableReceiver, bool Routine,
             NominalType Result, IReadOnlyList<Parameter> Parameters, int BodyStart, int BodyEnd,
             bool Constructor = false, bool Static = false, bool ExpressionBody = false,
             bool Suspend = false, string? ActorKey = null, bool SignatureOnly = false,
-            bool ActorHook = false, bool StateRead = false, bool StateWrite = false, bool ActorHelper = false);
+            bool ActorHook = false, bool StateRead = false, bool StateWrite = false, bool ActorHelper = false,
+            LifetimeSelector? NamedLifetime = null);
         private sealed class Class(string name, string unit, bool isPublic, bool interfaceType = false, bool actorState = false)
         {
             internal string Name { get; } = name;
@@ -553,6 +554,9 @@ public static partial class OresStructuredParser
             string name;
             if (constructor) { Expect("constructor"); name = "constructor"; }
             else name = Name();
+            if (Current.Text == "<")
+                return ReadLifetimeSelector(name, owner, isPublic, routine, constructor, staticMethod, suspend,
+                    actorKey, signatureOnly);
             Expect("(");
             bool mutableReceiver = constructor;
             bool receiverOnly = false;
@@ -908,6 +912,7 @@ public static partial class OresStructuredParser
             ValidateType(declaration.Result, allowVoid: true);
             foreach (Parameter parameter in declaration.Parameters)
                 ValidateType(parameter.Type);
+            ValidateLifetimeSelector(declaration);
         }
 
         private bool Frozen(Class owner) =>
@@ -1323,7 +1328,12 @@ public static partial class OresStructuredParser
                 Math.Max(0, declaration.BodyEnd - declaration.BodyStart)).Any(at => tokens[at].Text == "task"))
                 Line(2, "await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();");
             bool returns;
-            if (declaration.ExpressionBody)
+            if (declaration.NamedLifetime is { } selector)
+            {
+                EmitLifetimeSelector(declaration, selector);
+                returns = true;
+            }
+            else if (declaration.ExpressionBody)
             {
                 Value result = Expression(expected: declaration.Result);
                 result = CheckArgument(result, declaration.Result,
@@ -2382,7 +2392,7 @@ public static partial class OresStructuredParser
                 return StaticCall(staticOwner, Name());
             }
             if (Current.Text == "(" && functions.TryGetValue(currentScope.Canonical(identifier), out Method? target))
-                return Call(target, "NominalProgram.", null);
+                return target.NamedLifetime is not null ? CallLifetimeProjection(target) : Call(target, "NominalProgram.", null);
             if (Current.Text == "(" && InLocalActor && localActors[method!.ActorKey!].Helpers.TryGetValue(identifier, out Method? localHelper))
                 return CallLocalActorHelper(localHelper);
             return BindingPlace(Lookup(identifier));
@@ -2713,6 +2723,8 @@ public static partial class OresStructuredParser
 
         private Value Call(Method target, string receiver, Value? receiverValue)
         {
+            if (target.NamedLifetime is not null)
+                throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
             ValidateType(target.Result, allowVoid: true);
             if (target.Routine && !method!.Routine)
                 throw Error("EFFECT", "fnc cannot call a blocking routine");
