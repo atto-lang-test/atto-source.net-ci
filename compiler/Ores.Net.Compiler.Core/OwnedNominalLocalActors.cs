@@ -24,16 +24,16 @@ public static partial class OresStructuredParser
         private bool InLocalActor => method?.ActorKey is { } key && localActors.ContainsKey(key);
         private bool InStageActor => method?.ActorKey is { } key && IsStageActor(key);
         private bool IsStageActor(string key) => localActors.TryGetValue(key, out var actor) && actor.StageInput is not null;
-        private bool InStageInit => InStageActor && method!.ActorHook && localActors[method.ActorKey!].Init == method;
-        private readonly HashSet<string> stageInitialized = new(StringComparer.Ordinal);
-        private int stageInitConditionalDepth;
-        private bool stageAssigning;
+        private bool InLocalActorInit => InLocalActor && method!.ActorHook && localActors[method.ActorKey!].Init == method;
+        private readonly HashSet<string> localActorInitialized = new(StringComparer.Ordinal);
+        private int localActorInitConditionalDepth;
+        private bool parsingAssignmentTarget;
 
-        private void RequireStageInitialization()
+        private void RequireLocalActorInitialization()
         {
-            if (InStageInit && localActors[method!.ActorKey!].State is { } state &&
-                state.Fields.Any(field => (field.Default is "default!" or "null!") && !stageInitialized.Contains(field.Name)))
-                throw Error("INIT", "stream actor init must initialize every required state field before READY");
+            if (InLocalActorInit && localActors[method!.ActorKey!].State is { } state &&
+                state.Fields.Any(field => (field.Default is "default!" or "null!") && !localActorInitialized.Contains(field.Name)))
+                throw Error("INIT", "actor init must initialize every required state field before READY");
         }
 
 
@@ -102,9 +102,11 @@ public static partial class OresStructuredParser
             }
             if (unary && contracts.Count != 1) throw Error("ACTOR", "unary actor requires one nominal request and reply");
             Expect("as");
-            Class? state = Take("state") ? ReadLocalActorState(name, stage) : null;
+            Class? state = Take("state") ? ReadLocalActorState(name) : null;
             Method? init = Current.Text == "init" ? ReadMethod(null, false, actorKey: key, actorHook: true) with
                 { Name = "actor_" + name + "_init" } : null;
+            if (init is null && state?.Fields.Any(field => field.Default is "default!" or "null!") == true)
+                throw Error("INIT", "actor state without defaults requires an init hook");
             var helpers = new Dictionary<string, Method>(StringComparer.Ordinal);
             while (Take("private"))
             {
@@ -131,7 +133,7 @@ public static partial class OresStructuredParser
             usesLocalActors = true;
         }
 
-        private Class ReadLocalActorState(string actor, bool stage)
+        private Class ReadLocalActorState(string actor)
         {
             string name = currentScope.Canonical("state_" + actor);
             var state = new Class(name, currentScope.Unit.Identity, false, actorState: true);
@@ -145,9 +147,8 @@ public static partial class OresStructuredParser
                 string initial;
                 if (Take("="))
                     initial = fieldType.Option && Take("None") ? $"{TypeCode(fieldType)}.None()" : FieldDefault(fieldType);
-                else if (fieldType.Owned) initial = "null!";
-                else if (stage && mutable) initial = "default!";
-                else throw Error("STATE", "scalar actor state requires an initializer");
+                else if (mutable) initial = fieldType.Owned ? "null!" : "default!";
+                else throw Error("STATE", "fixed actor state field requires an initializer");
                 Expect(";");
                 if (state.Fields.Any(existing => existing.Name == field)) throw Error("DUPLICATE", "state field " + field);
                 state.Fields.Add(new Field(field, fieldType, true, mutable, fieldType.Owned && mutable, initial));

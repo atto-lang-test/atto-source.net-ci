@@ -1226,9 +1226,9 @@ public static partial class OresStructuredParser
             selfBinding = declaration.Owner is null || declaration.Static ? null :
                 new Binding("self", new NominalType(declaration.Owner), false, false, declaration.MutableReceiver);
             initializedFields.Clear();
-            stageInitialized.Clear();
-            stageInitConditionalDepth = 0;
-            stageAssigning = false;
+            localActorInitialized.Clear();
+            localActorInitConditionalDepth = 0;
+            parsingAssignmentTarget = false;
             initializingField = false;
             if (declaration.Constructor)
                 foreach (Field field in classes[declaration.Owner!].Fields)
@@ -1277,12 +1277,13 @@ public static partial class OresStructuredParser
                 Value result = Expression(expected: declaration.Result);
                 result = CheckArgument(result, declaration.Result,
                     declaration.Result.Scalar || declaration.Result.Void ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                RequireLocalActorInitialization();
                 Line(2, declaration.Result.Void ? result.Code + ";" : $"return {result.Code};");
                 returns = true;
             }
             else returns = Statements(2, "}");
             if (declaration.Constructor) RequireCompleteConstructor();
-            if (!returns) RequireStageInitialization();
+            if (!returns) RequireLocalActorInitialization();
             if (declaration.ActorKey is not null && !localActor && !declaration.ActorHook && !declaration.ActorHelper &&
                 !httpActors[declaration.ActorKey].Unary && !httpActors[declaration.ActorKey].GeneralAsync &&
                 !actorTerminalAwait)
@@ -1445,7 +1446,7 @@ public static partial class OresStructuredParser
                         continue;
                     }
                     if (method!.Constructor) RequireCompleteConstructor();
-                    RequireStageInitialization();
+                    RequireLocalActorInitialization();
                     if (method.Result.Void)
                     {
                         Expect(";");
@@ -1463,9 +1464,9 @@ public static partial class OresStructuredParser
                 else if (Take("if"))
                 {
                     if (method!.Constructor) RequireCompleteConstructor();
-                    stageInitConditionalDepth++;
+                    localActorInitConditionalDepth++;
                     try { returns = IfStatement(indentation); }
-                    finally { stageInitConditionalDepth--; }
+                    finally { localActorInitConditionalDepth--; }
                 }
                 else if (Take("do"))
                 {
@@ -1576,9 +1577,9 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("try"))
                 {
-                    stageInitConditionalDepth++;
+                    localActorInitConditionalDepth++;
                     try { returns = TryStatement(indentation); }
-                    finally { stageInitConditionalDepth--; }
+                    finally { localActorInitConditionalDepth--; }
                 }
                 else if (Take("panic") || Take("panic!"))
                 {
@@ -1729,9 +1730,9 @@ public static partial class OresStructuredParser
         private string Assignment()
         {
             Value place;
-            stageAssigning = true;
+            parsingAssignmentTarget = true;
             try { place = Prefix(); }
-            finally { stageAssigning = false; }
+            finally { parsingAssignmentTarget = false; }
             if (!place.Rebind)
                 throw Error("OWNERSHIP", "assignment requires a rebindable place");
             if (HasConflictingLoan(place, mutable: true))
@@ -1744,9 +1745,9 @@ public static partial class OresStructuredParser
             }
             if (!Take("<-")) Expect("=");
             Value value = Expression(expected: place.Type);
-            if (InStageInit && inStateGuard && stageInitConditionalDepth == 0 && loopBreaks.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
+            if (InLocalActorInit && inStateGuard && localActorInitConditionalDepth == 0 && loopBreaks.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
                 place.Path.StartsWith(".", StringComparison.Ordinal) && !place.Path[1..].Contains('.'))
-                stageInitialized.Add(place.Path[1..]);
+                localActorInitialized.Add(place.Path[1..]);
             value = CheckArgument(value, place.Type,
                 place.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
             if (place.Type.Owned && place.Path.Length == 0 && place.Binding is { } binding)
@@ -2396,8 +2397,8 @@ public static partial class OresStructuredParser
                 Field? field = owner.Fields.Find(field => field.Name == member);
                 if (field is null || !field.Public && !sameOwner)
                     throw Error("VISIBILITY", "unknown or private field " + member);
-                if (InStageInit && !stageAssigning && receiver.Binding?.Type.Name == localActors[method.ActorKey!].State?.Name &&
-                    receiver.Path.Length == 0 && (field.Default is "default!" or "null!") && !stageInitialized.Contains(member))
+                if (InLocalActorInit && !parsingAssignmentTarget && receiver.Binding?.Type.Name == localActors[method.ActorKey!].State?.Name &&
+                    receiver.Path.Length == 0 && (field.Default is "default!" or "null!") && !localActorInitialized.Contains(member))
                     throw Error("INIT", "actor state field read before initialization: " + member);
                 if (method.Constructor && receiver.Binding == selfBinding && receiver.Path.Length == 0 &&
                     !initializingField && !initializedFields.Contains(member))
