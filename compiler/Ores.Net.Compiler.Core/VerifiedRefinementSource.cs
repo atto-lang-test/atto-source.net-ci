@@ -517,14 +517,22 @@ public static partial class OresParser
             };
             var right=VerifiedExpression(0);left.Type.Unit.RequireCompatible(right.Type.Unit);
             var yes=SnapshotStrict();var no=SnapshotStrict();
-            if(left.Expression is StructuredRead read && facts.TryGetValue(read.Name,out var binding)
-                && right.Type.Range.Minimum==right.Type.Range.Maximum)
+            void Project(QuantityTerm operand, VerifiedI64Range peer, string cmpOp)
             {
-                string inverse=op switch {"<"=>">=","<="=>">",">"=>"<=",">="=>"<","=="=>"!=",_=>"=="};
-                long n=right.Type.Range.Minimum;
-                yes[read.Name]=binding with { Range=binding.Range.Restrict(op,n) };
-                no[read.Name]=binding with { Range=binding.Range.Restrict(inverse,n) };
+                if(operand.Expression is not StructuredRead read || !facts.TryGetValue(read.Name,out var binding))return;
+                var original=binding.Range;
+                VerifiedI64Range Edge(string test)
+                {
+                    if(test=="==")return original.Restrict(">=",peer.Minimum).Restrict("<=",peer.Maximum);
+                    if(test=="!="&&peer.Minimum!=peer.Maximum)return original;
+                    return original.Restrict(test,test is "<" or "<="?peer.Maximum:peer.Minimum);
+                }
+                string inverse=cmpOp switch {"<"=>">=","<="=>">",">"=>"<=",">="=>"<","=="=>"!=",_=>"=="};
+                yes[read.Name]=binding with { Range=Edge(cmpOp) };
+                no[read.Name]=binding with { Range=Edge(inverse) };
             }
+            Project(left,right.Type.Range,op);
+            Project(right,left.Type.Range,op switch {"<"=>">","<="=>">=",">"=>"<",">="=>"<=",_=>op});
             return new(new StructuredBinary(at,cmp,left.Expression,right.Expression,IrValueType.Bool),yes,no);
         }
         private List<StructuredStmt> ParseStrictReturns(RefinedQuantity declared,RefinedQuantity guaranteed,
@@ -609,6 +617,19 @@ public static partial class OresParser
                         writes.Add(token);
                 }
                 if(nesting!=0)throw new FormatException("E_VERIFY_UNSUPPORTED: unterminated loop");
+                // An immediate break evaluates the condition exactly once.
+                // Either edge can reach the tail, so retain only entry facts.
+                if(brace+3<tokens.Count && tokens[brace+1].Text=="break" &&
+                   tokens[brace+2].Text==";" && tokens[brace+3].Text=="}")
+                {
+                    var entry=SnapshotStrict();
+                    var once=StrictCondition(entry,0);
+                    Expect("{");Expect("break");Expect(";");Expect("}");
+                    RestoreStrict(entry);
+                    var after=ParseStrictReturns(declared,guaranteed,name,upperParameters,parameters,required,depth+1);
+                    after.Insert(0,new StructuredIf(at,once.Test,new List<StructuredStmt>(),new List<StructuredStmt>()));
+                    return after;
+                }
                 if(writes.Count==0)throw new FormatException("E_VERIFY_UNSUPPORTED: strict while requires a mutable update");
                 var header=SnapshotStrict();
                 foreach(var key in writes){
@@ -678,7 +699,7 @@ public static partial class OresParser
             foreach(int upper in upperParameters)
             {
                 string parameter=parameters[upper].Name;
-                if(!returned.UpperBounds.Contains(parameter)&&!returned.Type.Range.AtMost(required[upper].Range))
+                if(!returned.UpperBounds.Contains(parameter)&&!returned.Type.Range.AtMost(verifiedLocals[parameter].Range))
                     throw new FormatException("E_REFINEMENT_POSTCONDITION: cannot prove result <= "+parameter);
             }
             Expect(";");
