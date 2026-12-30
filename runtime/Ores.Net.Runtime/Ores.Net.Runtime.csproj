@@ -7,4 +7,7 @@
   <ItemGroup Condition="'$(VerifyMailRecordBudget)' == 'true'">
     <InternalsVisibleTo Include="NativeMailRecordBudget" />
   </ItemGroup>
+  <ItemGroup Condition="'$(VerifyArenaPeakCharge)' == 'true'">
+    <InternalsVisibleTo Include="ArenaPeakCharge" />
+  </ItemGroup>
 </Project>
