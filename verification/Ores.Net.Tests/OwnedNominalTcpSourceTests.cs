@@ -95,6 +95,26 @@ internal static class OwnedNominalTcpSourceTests
                 return value.size();
             }
             """, "NET_NOMINAL_MOVED");
-        Console.WriteLine("ATTO_NET_AFFINE_TCP_SOURCE_CHECK_PASS positives=1 negatives=6");
+        string reinitialized = OresStructuredParser.EmitOwnedNominalCSharp("""
+            pub fnc main() -> int {
+                let Option<Bytes> carry = Some(Bytes.from_list([1]));
+                val held = take! carry;
+                set carry <- None;
+                val old = (take! held).unwrap();
+                old.close();
+                if carry.is_none() do return 0; else return 1; fi
+            }
+            """);
+        if (!reinitialized.Contains("OwnedMove.Take(ref Local_carry", StringComparison.Ordinal))
+            throw new Exception("Moved mutable binding did not emit affine reinitialization");
+        Reject("""
+            pub fnc main() -> int {
+                let Option<Bytes> carry = Some(Bytes.from_list([1]));
+                val held = take! carry;
+                set carry <- Some((take! carry).unwrap());
+                return 0;
+            }
+            """, "NET_NOMINAL_MOVED");
+        Console.WriteLine("ATTO_NET_AFFINE_TCP_SOURCE_CHECK_PASS positives=2 negatives=7");
     }
 }

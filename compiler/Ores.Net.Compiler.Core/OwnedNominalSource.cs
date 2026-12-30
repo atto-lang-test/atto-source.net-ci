@@ -1381,12 +1381,13 @@ public static partial class OresStructuredParser
                 throw Error("BORROW", "mutation conflicts with an existing loan");
         }
 
-        private Binding Lookup(string name)
+        private Binding Lookup(string name, bool allowReinitialize = false)
         {
             for (int i = scopes.Count - 1; i >= 0; i--)
                 if (scopes[i].TryGetValue(name, out Binding? binding))
                 {
-                    if (!binding.Live) throw Error("MOVED", "owner " + name + " has already moved");
+                    if (!binding.Live && !(allowReinitialize && binding.Mutable && binding.Owns))
+                        throw Error("MOVED", "owner " + name + " has already moved");
                     if (taskCaptureScope >= 0 && i < taskCaptureScope && (!binding.Type.Copy || binding.Mutable))
                         return CaptureMovedTaskOwner(binding, i);
                     if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
@@ -1769,7 +1770,15 @@ public static partial class OresStructuredParser
         {
             Value place;
             parsingAssignmentTarget = true;
-            try { place = Prefix(); }
+            try
+            {
+                // A whole mutable owner can be initialized again after a
+                // move. Only a direct binding assignment has this right;
+                // projection and compound targets still require a live base.
+                place = index + 1 < tokens.Count && tokens[index + 1].Text is "<-" or "="
+                    ? BindingPlace(Lookup(Name(), allowReinitialize: true))
+                    : Prefix();
+            }
             finally { parsingAssignmentTarget = false; }
             if (!place.Rebind)
                 throw Error("OWNERSHIP", "assignment requires a rebindable place");
@@ -2283,11 +2292,12 @@ public static partial class OresStructuredParser
                 return Call(target, "NominalProgram.", null);
             if (Current.Text == "(" && InLocalActor && localActors[method!.ActorKey!].Helpers.TryGetValue(identifier, out Method? localHelper))
                 return CallLocalActorHelper(localHelper);
-            Binding binding = Lookup(identifier);
-            return new Value(binding.Type,
-                binding.Type.Copy ? Access.Value : binding.Owns ? Access.Place : Access.Borrow,
-                binding.Code, binding, binding.Writable, binding.Mutable, ResponseFuture: binding.ResponseFuture);
+            return BindingPlace(Lookup(identifier));
         }
+
+        private static Value BindingPlace(Binding binding) => new(binding.Type,
+            binding.Type.Copy ? Access.Value : binding.Owns ? Access.Place : Access.Borrow,
+            binding.Code, binding, binding.Writable, binding.Mutable, ResponseFuture: binding.ResponseFuture);
 
         private Value StaticCall(Class owner, string member)
         {
