@@ -1762,7 +1762,7 @@ public static partial class OresStructuredParser
                     Value message = Expression(expected: Text);
                     RequireType(message, Text);
                     Expect(")"); Expect(";");
-                    Line(indentation, $"throw new InvalidOperationException({message.Code});");
+                    Line(indentation, $"throw Ores.Net.Runtime.GuestResults.Panic(Ores.Net.Runtime.GuestResults.CreateError({message.Code}));");
                     borrowObserver?.Throw(scopes, ActiveLocalLoans, Current.Offset);
                     returns = true;
                 }

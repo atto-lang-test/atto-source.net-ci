@@ -253,9 +253,23 @@ public sealed class SourceStageActorRef
                 Exception? failure = null;
                 try { GuestAwaitResults.ObserveCompleted(invocation.Guest); }
                 catch (Exception error) { failure = error; }
+                if (failure is GuestPanicSignal or GuestRaiseSignal)
+                    throw failure;
                 actor.StageHostReply(() => Settle(invocation, failure),
                     () => Settle(invocation, new InvalidOperationException("Stage receive failed validation")));
             }
+        }
+        catch (GuestSignal failure) when (failure is GuestPanicSignal or GuestRaiseSignal)
+        {
+            // A graph handles ordinary throws. An unhandled panic/raise is
+            // terminal for the actor itself and must reach its direct owner
+            // as FAULTED. The graph receives only a sanitized failure.
+            var graphFailure = new InvalidOperationException("Actor stage terminated after a panic");
+            actor.StageHostReply(() => Settle(invocation, graphFailure),
+                () => Settle(invocation, graphFailure));
+            invocation.Cancellation.Cancel();
+            _behavior?.TearDown?.Invoke(new SourceLocalActorContext(actor));
+            throw;
         }
         catch (Exception failure)
         {
