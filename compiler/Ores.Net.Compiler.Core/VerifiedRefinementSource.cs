@@ -931,8 +931,13 @@ public static partial class OresParser
         {
             var (token, value) = ReadQuantityInteger(negative);
             var unit = QuantityUnit.Scalar;
-            if (Current.Offset == token.Offset + token.Text.Length && Take("<"))
+            // A contiguous complete <unit> is a quantity literal suffix.
+            // Otherwise '<' belongs to the enclosing scalar comparison; in
+            // particular 1<2 and 1<x must leave the operator unconsumed.
+            if (Current.Text == "<" && Current.Offset == token.Offset + token.Text.Length &&
+                _index + 2 < tokens.Count && tokens[_index + 2].Text == ">")
             {
+                Expect("<");
                 unit = ReadUnit();
                 Expect(">");
                 if (Current.Text == "." && tokens[_index + 1].Text != "<")
