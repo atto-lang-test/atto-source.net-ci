@@ -728,6 +728,8 @@ public static partial class OresStructuredParser
                 future = ConsumeIntrinsicReceiver(future);
                 return new Value(Void, Access.Value, $"{mail.Code}.AwaitResponse({future.Code})");
             }
+            if (localLoans.Count != 0 || callLoans.Count != 0)
+                throw Error("BORROW", "await cannot preserve a scoped active loan");
             future = ConsumeIntrinsicReceiver(future);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
                 result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);

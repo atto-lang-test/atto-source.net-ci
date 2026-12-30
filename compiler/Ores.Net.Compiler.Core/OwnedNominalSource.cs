@@ -156,7 +156,8 @@ public static partial class OresStructuredParser
 
         private sealed record Value(NominalType Type, Access Mode, string Code, Binding? Binding = null,
             bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
-            bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false);
+            bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false,
+            bool RequiresImmediateAwait = false);
 
         private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
@@ -1870,14 +1871,15 @@ public static partial class OresStructuredParser
             LeaveScope();
         }
 
-        private Value Expression(int precedence = 0, NominalType? expected = null, ParameterMode? argumentMode = null)
+        private Value Expression(int precedence = 0, NominalType? expected = null, ParameterMode? argumentMode = null,
+            bool awaitOperand = false)
         {
             if (++depth > MaxDepth) throw Error("LIMIT", "expression nesting");
             NominalType? previousExpected = expectedExpression;
             expectedExpression = expected;
             try
             {
-                Value left = Prefix(argumentMode);
+                Value left = Prefix(argumentMode, awaitOperand);
                 EnsureReadable(left);
                 while (OperatorPriority(NominalOperator()) is int priority && priority > precedence)
                 {
@@ -1945,7 +1947,7 @@ public static partial class OresStructuredParser
             _ => null
         };
 
-        private Value Prefix(ParameterMode? argumentMode = null)
+        private Value Prefix(ParameterMode? argumentMode = null, bool awaitOperand = false)
         {
             if (Current.Text == "mut")
                 throw Error("BORROW", "E_CALLSITE_MUT_REQUIRES_BORROW: mut is a declaration qualifier; use borrow! at the callsite");
@@ -1977,7 +1979,7 @@ public static partial class OresStructuredParser
                 return new Value(new NominalType("Result", new NominalType("Option", Text), IoErrorValue),
                     Access.Owned, "(await GuestProcessIo.ReadLineAsync())", Writable: true);
             }
-            if (Take("await")) return Take("select") ? ReadSelectExpression() : AwaitValue(Prefix());
+            if (Take("await")) return Take("select") ? ReadSelectExpression() : AwaitValue(Prefix(awaitOperand: true));
             if (Take("!"))
             {
                 Value operand = Prefix();
@@ -2062,14 +2064,20 @@ public static partial class OresStructuredParser
                 EnsureReadable(operand);
                 return new Value(operand.Type, Access.Value, operand.Code);
             }
-            return Postfix(Primary(argumentMode));
+            Value checkedOperand = Postfix(Primary(argumentMode, awaitOperand));
+            if (checkedOperand.RequiresImmediateAwait && !awaitOperand)
+                throw Error("BORROW", "suspending call borrowing a parameter or receiver must be awaited immediately");
+            return checkedOperand;
         }
 
-        private Value Primary(ParameterMode? argumentMode = null)
+        private Value Primary(ParameterMode? argumentMode, bool awaitOperand)
         {
             if (Take("("))
             {
-                Value result = Expression(expected: expectedExpression, argumentMode: argumentMode);
+                // Only grouping preserves the direct await operand. Argument, trap,
+                // selection and other nested expressions check their own use.
+                Value result = Expression(expected: expectedExpression, argumentMode: argumentMode,
+                    awaitOperand: awaitOperand);
                 Expect(")");
                 return result with { Code = "(" + result.Code + ")" };
             }
@@ -2668,7 +2676,12 @@ public static partial class OresStructuredParser
             if (target.Suspend && !target.Result.Void) code = FutureExpression(target.Result, code);
             return new Value(result, result.Owned ? Access.Owned : Access.Value, code,
                 Writable: result.Owned && !result.Shared,
-                ResponseFuture: !target.Suspend && result.Future && result.Argument == Void);
+                ResponseFuture: !target.Suspend && result.Future && result.Argument == Void,
+                // Argument evaluation ends the temporary loans in Arguments().
+                // A suspending callee can still refer to these inputs. Direct await
+                // keeps the caller parked until the callee returns.
+                RequiresImmediateAwait: target.Suspend && (receiverValue is not null ||
+                    target.Parameters.Any(p => p.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow)));
         }
 
         private string FutureExpression(NominalType payload, string task) =>

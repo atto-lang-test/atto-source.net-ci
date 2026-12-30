@@ -425,7 +425,7 @@ public static partial class OresStructuredParser
             if (suspending && method!.ActorKey is { } actorKey && httpActors.TryGetValue(actorKey, out var actor) && actor.GeneralAsync)
             {
                 Expect("await");
-                Value future = Prefix();
+                Value future = Prefix(awaitOperand: true);
                 if (inStateGuard || !method.Suspend || !future.Type.Future || localLoans.Count != 0 || callLoans.Count != 0)
                     throw Error("TRAP", "actor trap await requires an admitted suspension without active loans");
                 NominalType payload = future.Type.Argument!;
