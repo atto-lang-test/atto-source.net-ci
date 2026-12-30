@@ -1,0 +1,374 @@
+using System.Text;
+
+namespace Ores.Net.Compiler;
+
+public static partial class OresStructuredParser
+{
+    private sealed partial class NominalSourceReader
+    {
+        private static readonly NominalType RequestErrorType = new("RequestError");
+        private static readonly NominalType LocalActorContextType = new("LocalActorContext");
+        private sealed record LocalActor(string Key, string Unit, bool Public, bool Isolated, bool Unary,
+            IReadOnlyDictionary<NominalType, NominalType> Contracts, Class? State, Method? Init,
+            Method Receive, Method? TearDown, IReadOnlyDictionary<string, Method> Helpers);
+        private readonly Dictionary<string, LocalActor> localActors = new(StringComparer.Ordinal);
+        private bool usesLocalActors, usesTasks;
+        private int taskCaptureScope = -1;
+        private int guardMoveDepth;
+        private int guardReadBorrowDepth;
+        private NominalType? narrowedReply;
+
+        private static NominalType LocalActorReference(string key) => new("ActorRef:" + key);
+        private static string SpawnIdentifier(string key) => "Spawn_" + key;
+        private bool InLocalActor => method?.ActorKey is { } key && localActors.ContainsKey(key);
+
+        private bool IsLocalActorDeclaration()
+        {
+            int cursor = index;
+            if (tokens[cursor].Text is "isolated" or "shared" or "serial" or "unary") cursor++;
+            return cursor + 2 < tokens.Count && tokens[cursor].Text == "actor" && tokens[cursor + 2].Text == "receives";
+        }
+
+        private static IEnumerable<NominalType> Alternatives(NominalType type)
+        {
+            if (type.Name != "Union") { yield return type; yield break; }
+            foreach (NominalType left in Alternatives(type.Argument!)) yield return left;
+            foreach (NominalType right in Alternatives(type.Error!)) yield return right;
+        }
+
+        private NominalType MailReply(NominalType request)
+        {
+            if (!classes.TryGetValue(request.Name, out Class? message) || message.Interface)
+                throw Error("ACTOR", "request requires a nominal message class");
+            NominalType[] replies = message.Interfaces.Where(item => item.Name == "UnaryRequest").ToArray();
+            if (replies.Length != 1) throw Error("ACTOR", "request class must declare one UnaryRequest<T> contract");
+            return replies[0].Argument!;
+        }
+
+        private void ReadLocalActor(bool isPublic)
+        {
+            bool unary = Take("unary");
+            bool isolated = !unary && Take("isolated");
+            if (!unary && !isolated && !Take("serial")) Take("shared");
+            Expect("actor");
+            string name = Name();
+            string key = currentScope.Canonical(name);
+            Expect("receives"); NominalType requests = ReadType();
+            Expect("sends"); NominalType replies = ReadType();
+            var contracts = new Dictionary<NominalType, NominalType>();
+            foreach (NominalType request in Alternatives(requests))
+            {
+                NominalType reply = MailReply(request);
+                if (!Alternatives(replies).Contains(reply) || !contracts.TryAdd(request, reply))
+                    throw Error("ACTOR", "actor request and declared reply protocol disagree");
+            }
+            if (unary && contracts.Count != 1) throw Error("ACTOR", "unary actor requires one nominal request and reply");
+            Expect("as");
+            Class? state = Take("state") ? ReadLocalActorState(name) : null;
+            Method? init = Current.Text == "init" ? ReadMethod(null, false, actorKey: key, actorHook: true) with
+                { Name = "actor_" + name + "_init" } : null;
+            var helpers = new Dictionary<string, Method>(StringComparer.Ordinal);
+            while (Take("private"))
+            {
+                Expect("fnc");
+                Method helper = ReadMethod(null, false, actorKey: key);
+                if (!helpers.TryAdd(helper.Name, helper with { Name = "actor_" + name + "_helper_" + helper.Name, ActorHelper = true }))
+                    throw Error("DUPLICATE", "local actor helper " + helper.Name);
+            }
+            bool suspends = Take("susp") || Take("suspends");
+            Method receive = ReadMethod(null, false, suspend: suspends, actorKey: key);
+            if (receive.Name != "receive" || receive.Parameters.Count != 1 ||
+                receive.Parameters[0].Type != new NominalType("ActorMail", requests) ||
+                receive.Result != (unary ? contracts.Values.Single() : Void))
+                throw Error("ACTOR", "receive requires its declared nominal request mail and reply contract");
+            if (suspends) throw Error("EFFECT", "generic actor receive continuation is not yet admitted by this profile");
+            receive = receive with { Name = "actor_" + name + "_receive" };
+            Method? tearDown = Current.Text == "tear_down" ? ReadMethod(null, false, actorKey: key, actorHook: true) with
+                { Name = "actor_" + name + "_tear_down" } : null;
+            if (init is { Result.Void: false } || tearDown is { Result.Void: false } || tearDown?.Parameters.Count > 0)
+                throw Error("ACTOR", "actor lifecycle hook signature is invalid");
+            Expect("end");
+            if (!localActors.TryAdd(key, new LocalActor(key, currentScope.Unit.Identity, isPublic, isolated, unary,
+                contracts, state, init, receive, tearDown, helpers))) throw Error("DUPLICATE", "local actor " + key);
+            usesLocalActors = true;
+        }
+
+        private Class ReadLocalActorState(string actor)
+        {
+            string name = currentScope.Canonical("state_" + actor);
+            var state = new Class(name, currentScope.Unit.Identity, false, actorState: true);
+            Expect("{");
+            while (!Take("}"))
+            {
+                bool mutable = Take("let");
+                if (!mutable) Expect("val");
+                NominalType fieldType = ReadType();
+                string field = Name();
+                string initial;
+                if (Take("="))
+                    initial = fieldType.Option && Take("None") ? $"{TypeCode(fieldType)}.None()" : FieldDefault(fieldType);
+                else if (fieldType.Owned) initial = "null!";
+                else throw Error("STATE", "scalar actor state requires an initializer");
+                Expect(";");
+                if (state.Fields.Any(existing => existing.Name == field)) throw Error("DUPLICATE", "state field " + field);
+                state.Fields.Add(new Field(field, fieldType, true, mutable, fieldType.Owned && mutable, initial));
+            }
+            if (!classes.TryAdd(name, state)) throw Error("DUPLICATE", "actor state " + actor);
+            return state;
+        }
+
+        private Value ReadLocalSpawn()
+        {
+            if (!method!.Suspend || method.ActorKey is not null || inStateGuard)
+                throw Error("EFFECT", "actor spawn requires an admitted root suspension scope");
+            string key = NominalName();
+            if (!localActors.TryGetValue(key, out LocalActor? actor) || actor.Unit != currentScope.Unit.Identity && !actor.Public)
+                throw Error("ACTOR", "unknown or private local actor " + key);
+            string args = Arguments(actor.Init?.Parameters ?? []);
+            return new Value(new NominalType("Future", LocalActorReference(key)), Access.Owned,
+                FutureExpression(LocalActorReference(key), $"NominalProgram.{SpawnIdentifier(key)}({args})"), Writable: true);
+        }
+
+        private void EmitLocalActorSpawner(LocalActor actor)
+        {
+            Method? init = actor.Init;
+            string[] parameters = (init?.Parameters ?? []).Select(parameter => BindingIdentifier(parameter.Name)).ToArray();
+            string signature = string.Join(", ", (init?.Parameters ?? []).Select((parameter, i) =>
+                $"{TypeCode(parameter.Type)} {parameters[i]}"));
+            string contracts = string.Join(", ", actor.Contracts.Select(pair =>
+                $"new SourceActorRequestContract(typeof({TypeCode(pair.Key)}), typeof({TypeCode(pair.Value)}))"));
+            string kind = actor.Isolated ? "Private" : "Shared";
+            Line(1, $"internal static Task<SourceLocalActorRef> {SpawnIdentifier(actor.Key)}({signature}) =>");
+            Line(2, $"SourceHttpEnvironment.SpawnLocalActorAsync(ActorKind.{kind}, new SourceActorRequestContract[] {{ {contracts} }}, context =>");
+            Line(2, "{");
+            string state = "";
+            if (actor.State is { } storage)
+            {
+                Line(3, $"var actorState = new {TypeCode(new NominalType(storage.Name))}();");
+                state = "actorState, ";
+            }
+            if (init is not null)
+            {
+                string args = string.Join(", ", parameters);
+                Line(3, $"{CallableCode(init)}({state}{args}{(args.Length == 0 ? "" : ", ")}context);");
+            }
+            if (actor.State is { } initialized)
+                foreach (Field field in initialized.Fields.Where(field => field.Default == "null!"))
+                    Line(3, $"if (actorState.{FieldIdentifier(field.Name)} is null) throw new InvalidOperationException(\"Actor state was not initialized\");");
+            string invocation = $"{CallableCode(actor.Receive)}({state}mail)";
+            string handler = actor.Unary ? $"mail => mail.ReturnUnary({invocation})" : $"mail => {invocation}";
+            string teardown = actor.TearDown is null ? "null" : $"context => {CallableCode(actor.TearDown)}({state}context)";
+            Line(3, $"return new SourceLocalActorBehavior({handler}, {teardown});");
+            Line(2, "});");
+        }
+
+        private bool IsLocalActorNativeType(NominalType type) => type.ActorReference || type == RequestErrorType ||
+            type.Name == "TaskFuture" || InLocalActor && (type == ActorSelf || type.Name == "ActorMail");
+
+        private Value LocalActorMember(Value receiver, string member)
+        {
+            if (receiver.Type.ActorReference)
+            {
+                LocalActor actor = localActors[receiver.Type.Name["ActorRef:".Length..]];
+                if (member == "get_done")
+                {
+                    Expect("("); Expect(")");
+                    return new Value(new NominalType("Future", Void), Access.Owned, receiver.Code + ".GetDone()");
+                }
+                if (member != "request") throw Error("ACTOR", "unknown typed actor reference operation " + member);
+                Expect("(");
+                Value request = Expression();
+                if (!actor.Contracts.TryGetValue(request.Type, out NominalType? reply))
+                    throw Error("ACTOR", "request does not match the actor's declared receive protocol");
+                request = CheckArgument(request, request.Type, ParameterMode.ImplicitTake);
+                Expect(")");
+                var result = new NominalType("Result", reply, RequestErrorType);
+                return new Value(new NominalType("Future", result), Access.Owned,
+                    FutureExpression(result, $"GuestLocalActors.Request<{TypeCode(request.Type)}, {TypeCode(reply)}>({receiver.Code}, {request.Code})"), Writable: true);
+            }
+            if (receiver.Type == RequestErrorType)
+                return member switch
+                {
+                    "message" => new Value(Text, Access.Value, receiver.Code + ".Message"),
+                    "code" => new Value(Int, Access.Value, receiver.Code + ".Code"),
+                    _ => throw Error("TYPE", "unknown RequestError property")
+                };
+            if (receiver.Type.Name == "TaskFuture")
+            {
+                Expect("("); Expect(")");
+                if (member == "cancel_task") return new Value(Void, Access.Value, receiver.Code + ".Cancel()");
+                if (member == "get_ready") return new Value(new NominalType("Future", receiver.Type.Argument), Access.Owned,
+                    receiver.Code + ".GetReady()", Writable: true);
+                throw Error("TASK", "unknown TaskFuture operation " + member);
+            }
+            if (receiver.Type == ActorSelf && member == "handle_state") return StateGuard();
+            if (receiver.Type.Name == "ActorMail")
+            {
+                LocalActor actor = localActors[method!.ActorKey!];
+                if (member == "value")
+                {
+                    NominalType request = receiver.Type.Argument!;
+                    if (request.Name == "Union") throw Error("ACTOR", "union mail requires nominal request narrowing");
+                    return new Value(request, Access.Borrow, $"{receiver.Code}.Value<{TypeCode(request)}>()", receiver.Binding);
+                }
+                if (member == "respond_with")
+                {
+                    if (actor.Unary || actor.Contracts.Count != 1 && narrowedReply is null)
+                        throw Error("ACTOR", "reply requires the narrowed request in an ordinary receive");
+                    NominalType reply = narrowedReply ?? actor.Contracts.Values.Single();
+                    string args = Arguments([new Parameter("reply", reply, reply.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)]);
+                    return new Value(new NominalType("Result", Bool, RequestErrorType), Access.Owned,
+                        $"GuestLocalActors.Respond<{TypeCode(reply)}>({receiver.Code}, {args})", Writable: true);
+                }
+            }
+            throw Error("ACTOR", "unknown local actor operation " + member);
+        }
+
+        private Value CallLocalActorHelper(Method helper)
+        {
+            if (inStateGuard) throw Error("STATE", "actor helper cannot enter a state guard");
+            string args = Arguments(helper.Parameters);
+            LocalActor actor = localActors[method!.ActorKey!];
+            string state = actor.State is null ? "" : "actorState, ";
+            string context = CurrentActorMail().Code;
+            string code = $"{CallableCode(helper)}({state}{args}{(args.Length == 0 ? "" : ", ")}{context})";
+            return new Value(helper.Result, helper.Result.Owned ? Access.Owned : Access.Value, code, Writable: helper.Result.Owned);
+        }
+
+        private bool ReadLocalMailMatch(int indentation)
+        {
+            Expect("<"); Expect("void"); Expect(">");
+            Binding mail = Lookup(Name()); Expect("."); Expect("value"); Expect("over");
+            LocalActor actor = localActors[method!.ActorKey!];
+            if (mail.Type.Name != "ActorMail" || mail.Type.Argument?.Name != "Union")
+                throw Error("ACTOR", "nominal mailbox match requires a union ActorMail");
+            var before = LiveBindings();
+            Dictionary<Binding, BindingLiveness>? merged = null;
+            var variants = new HashSet<NominalType>();
+            bool allReturn = true;
+            NominalType? prior = narrowedReply;
+            while (Take("is"))
+            {
+                Restore(before);
+                NominalType request = ReadType(); Expect("as"); string binder = Name(); Expect("->"); Expect("{");
+                if (!actor.Contracts.TryGetValue(request, out NominalType? reply) || !variants.Add(request))
+                    throw Error("ACTOR", "invalid or duplicate nominal request arm");
+                string condition = $"{mail.Code}.Is<{TypeCode(request)}>()";
+                Line(indentation, variants.Count == 1 ? $"if ({condition})" : $"else if ({condition})");
+                Line(indentation, "{");
+                scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+                Binding message = Bind(binder, request, owner: false, mutable: false);
+                Line(indentation + 1, $"{TypeCode(request)} {message.Code} = {mail.Code}.Value<{TypeCode(request)}>();");
+                narrowedReply = reply;
+                bool returns = Statements(indentation + 1, "}");
+                Expect("}"); LeaveScope(); Line(indentation, "}");
+                if (!returns)
+                {
+                    allReturn = false;
+                    var after = LiveBindings();
+                    if (merged is null) merged = after;
+                    else { Join(merged, after); merged = LiveBindings(); }
+                }
+            }
+            narrowedReply = prior;
+            Expect("end"); Expect(";");
+            if (variants.Count != actor.Contracts.Count) throw Error("ACTOR", "mailbox match must cover every nominal request");
+            Line(indentation, "else throw new InvalidOperationException(\"Unknown nominal actor request\");");
+            Restore(merged ?? before);
+            return allReturn;
+        }
+
+        private Value ReadSourceTask()
+        {
+            if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+                throw Error("EFFECT", "structured task requires a root suspension scope without active loans");
+            Expect("<"); NominalType payload = ReadType(); ValidateType(payload); Expect(">"); Expect("{");
+            Method priorMethod = method;
+            StringBuilder priorOutput = output;
+            int priorCapture = taskCaptureScope;
+            output = new StringBuilder();
+            taskCaptureScope = scopes.Count;
+            method = method with { Result = payload, Owner = null, Constructor = false };
+            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            string body;
+            try
+            {
+                bool returns = Statements(0, "}");
+                Expect("}");
+                if (!returns) throw Error("TASK", "task requires its declared return value");
+                body = output.ToString();
+            }
+            finally
+            {
+                LeaveScope(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
+            }
+            return new Value(new NominalType("TaskFuture", payload), Access.Owned,
+                $"SourceHttpEnvironment.StartTask<{TypeCode(payload)}>(async () => {{\nawait using var __child_scope = SourceHttpEnvironment.OpenTaskScope();\n{body}}})", Writable: true);
+        }
+
+        private Value ReadTrapExpression()
+        {
+            bool suspending = Current.Text == "await";
+            Value operand = Prefix();
+            if (operand.Type.Void || operand.Type.Result && operand.Type.Error != ErrorValue)
+                throw Error("TRAP", "this trap profile requires a value or an existing Result with Error payload");
+            NominalType result = operand.Type.Result ? operand.Type : new NominalType("Result", operand.Type, ErrorValue);
+            string type = TypeCode(result.Argument!);
+            string operation = operand.Type.Result ? "Preserve" : "Create";
+            string code = suspending
+                ? $"(await GuestTrap.{operation}Async<{type}>(async () => {operand.Code}))"
+                : $"GuestTrap.{operation}<{type}>(() => {operand.Code})";
+            return new Value(result, Access.Owned, code, Writable: true);
+        }
+
+        private void EmitTrapCoreTypes()
+        {
+            output.AppendLine("""
+                internal static class GuestTrap
+                {
+                    internal static GuestResult<T, Ores.Net.Runtime.GuestError> Create<T>(Func<T> body)
+                    {
+                        try { return GuestResult<T, Ores.Net.Runtime.GuestError>.Ok(body()); }
+                        catch (Ores.Net.Runtime.GuestThrowSignal failure) { return GuestResult<T, Ores.Net.Runtime.GuestError>.Err(failure.Error); }
+                    }
+                    internal static async Task<GuestResult<T, Ores.Net.Runtime.GuestError>> CreateAsync<T>(Func<Task<T>> body)
+                    {
+                        try { return GuestResult<T, Ores.Net.Runtime.GuestError>.Ok(await body()); }
+                        catch (Ores.Net.Runtime.GuestThrowSignal failure) { return GuestResult<T, Ores.Net.Runtime.GuestError>.Err(failure.Error); }
+                    }
+                    internal static GuestResult<T, Ores.Net.Runtime.GuestError> Preserve<T>(Func<GuestResult<T, Ores.Net.Runtime.GuestError>> body)
+                    {
+                        try { return body(); }
+                        catch (Ores.Net.Runtime.GuestThrowSignal failure) { return GuestResult<T, Ores.Net.Runtime.GuestError>.Err(failure.Error); }
+                    }
+                    internal static async Task<GuestResult<T, Ores.Net.Runtime.GuestError>> PreserveAsync<T>(Func<Task<GuestResult<T, Ores.Net.Runtime.GuestError>>> body)
+                    {
+                        try { return await body(); }
+                        catch (Ores.Net.Runtime.GuestThrowSignal failure) { return GuestResult<T, Ores.Net.Runtime.GuestError>.Err(failure.Error); }
+                    }
+                }
+                """);
+        }
+
+        private void EmitLocalActorCoreTypes()
+        {
+            output.AppendLine("""
+                internal interface IGuestUnaryRequest<T> { }
+
+                internal static class GuestLocalActors
+                {
+                    internal static async Task<GuestResult<R, SourceRequestError>> Request<Q, R>(SourceLocalActorRef actor, Q request)
+                    {
+                        var outcome = await actor.Request<Q, R>(request, SourceHttpEnvironment.CurrentSourceCancellation());
+                        return outcome.Error is { } error ? GuestResult<R, SourceRequestError>.Err(error) : GuestResult<R, SourceRequestError>.Ok(outcome.Value);
+                    }
+                    internal static GuestResult<bool, SourceRequestError> Respond<T>(SourceLocalActorMail mail, T value)
+                    {
+                        var outcome = mail.RespondWith(value);
+                        return outcome.Error is { } error ? GuestResult<bool, SourceRequestError>.Err(error) : GuestResult<bool, SourceRequestError>.Ok(outcome.Value);
+                    }
+                }
+                """);
+        }
+    }
+}

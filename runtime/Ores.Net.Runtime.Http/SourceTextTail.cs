@@ -25,7 +25,8 @@ public sealed class SourceTextTail : IDisposable, ISourceLineEndpoint
     private SourceTextTail(SafeFileHandle file, SourceReadFile.Identity identity, string path, SocketReadinessReactor reactor)
     { _file = file; _identity = identity; _path = path; _reactor = reactor; }
 
-    internal static SourceOperation<SourceTextTail, SourceIoError> Open(string path, long window, SocketReadinessReactor reactor)
+    internal static async Task<SourceOperation<SourceTextTail, SourceIoError>> OpenAsync(string path, long window,
+        SocketReadinessReactor reactor, CancellationToken cancellation)
     {
         if (window is < 1 or > 10000) return Fail<SourceTextTail>(1, "Invalid source tail window");
         SafeFileHandle? file = null;
@@ -34,7 +35,7 @@ public sealed class SourceTextTail : IDisposable, ISourceLineEndpoint
             string authorized = SourceProcessLaunch.AuthorizeRead(path);
             file = SourceReadFile.Open(authorized, out var identity);
             var tail = new SourceTextTail(file, identity, authorized, reactor);
-            tail.Seed((int)window);
+            await tail.SeedAsync((int)window, cancellation);
             file = null;
             return SourceOperation<SourceTextTail, SourceIoError>.Success(tail);
         }
@@ -44,7 +45,7 @@ public sealed class SourceTextTail : IDisposable, ISourceLineEndpoint
         finally { file?.Dispose(); }
     }
 
-    private void Seed(int window)
+    private async Task SeedAsync(int window, CancellationToken cancellation)
     {
         long snapshot = RandomAccess.GetLength(_file);
         var lines = new Queue<(string Text, int Bytes)>();
@@ -60,7 +61,7 @@ public sealed class SourceTextTail : IDisposable, ISourceLineEndpoint
                 _start = boundary;
             }
             if (_cursor == snapshot) break;
-            if (ReadChunk(snapshot) == 0) throw new IOException("Tail file truncated during initial snapshot");
+            if (await ReadChunkAsync(snapshot, cancellation) == 0) throw new IOException("Tail file truncated during initial snapshot");
         }
         if (CheckCurrentLength() < snapshot) throw new IOException("Tail file truncated during initial snapshot");
         _initial = lines.Select(line => line.Text).ToArray();
@@ -110,7 +111,7 @@ public sealed class SourceTextTail : IDisposable, ISourceLineEndpoint
                 }
                 if (available > _cursor)
                 {
-                    if (ReadChunk(available) == 0) throw new IOException("Tail file truncated during read");
+                    if (await ReadChunkAsync(available, cancellation) == 0) throw new IOException("Tail file truncated during read");
                     continue;
                 }
                 var completion = new TaskCompletionSource<SocketReadiness>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -146,7 +147,7 @@ public sealed class SourceTextTail : IDisposable, ISourceLineEndpoint
         return false;
     }
 
-    private int ReadChunk(long available)
+    private async Task<int> ReadChunkAsync(long available, CancellationToken cancellation)
     {
         if (_start != 0)
         {
@@ -155,10 +156,21 @@ public sealed class SourceTextTail : IDisposable, ISourceLineEndpoint
             _start = 0;
         }
         int amount = (int)Math.Min(Math.Min(4096, _buffer.Length - _end), available - _cursor);
-        int count = RandomAccess.Read(_file, _buffer.AsSpan(_end, amount), _cursor);
-        _end += count;
-        _cursor += count;
-        return count;
+        var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watch = _reactor.TryReadFileAt(_file, _buffer.AsMemory(_end, amount), _cursor,
+            (state, count) => completion.TrySetResult((state, count))) ?? throw new IOException("Tail file readiness admission exhausted");
+        using var registration = cancellation.Register(() => _reactor.Cancel(watch));
+        var result = await completion.Task;
+        if (result.State == SocketReadiness.Ready)
+        {
+            _end += result.Count;
+            _cursor += result.Count;
+        }
+        // Preserve physically received bytes when a competing selection has
+        // canceled its read reservation in the same scheduler interval.
+        cancellation.ThrowIfCancellationRequested();
+        if (result.State != SocketReadiness.Ready) throw new IOException("Tail file positioned read failed");
+        return result.Count;
     }
 
     private long CheckCurrentLength()

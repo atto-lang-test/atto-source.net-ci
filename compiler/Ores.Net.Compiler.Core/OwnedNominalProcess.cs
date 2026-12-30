@@ -50,13 +50,15 @@ public static partial class OresStructuredParser
 
         private Value ProcessModuleCall(string module, string operation)
         {
-            if (method!.ActorKey is not null || inStateGuard)
+            if (inStateGuard || method!.ActorKey is not null && !(InLocalActor && method.ActorHook && module == SqliteModule))
                 throw Error("EFFECT", "source file and database capabilities require root admission");
             if (module == FileModule && operation == "open_text_tail")
             {
+                if (!method.Suspend || localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("EFFECT", "tail snapshot requires a suspended caller with no active loans");
                 string args = Arguments([new Parameter("path", Text, ParameterMode.Value),
                     new Parameter("window", Int, ParameterMode.Value)]);
-                return ProcessOperation(TextTailType, IoErrorValue, $"SourceHttpEnvironment.OpenTextTail({args})");
+                return ProcessOperation(TextTailType, IoErrorValue, $"await SourceHttpEnvironment.OpenTextTailAsync({args})");
             }
             if (module == SqliteModule && operation == "open_readonly")
             {
@@ -150,16 +152,18 @@ public static partial class OresStructuredParser
             throw Error("CALL", "unknown checked process capability operation " + member);
         }
 
-        private string ReadSelectEndpoint()
+        private (string Code, NominalType Payload) ReadSelectEndpoint()
         {
-            if (Take("stdio")) { Expect("."); Expect("in"); return "SourceHttpEnvironment.StdinReadCase()"; }
-            if (Take("process")) { Expect("."); Expect("stdin"); return "SourceHttpEnvironment.StdinReadCase()"; }
+            if (Take("stdio")) { Expect("."); Expect("in"); return ("SourceHttpEnvironment.StdinReadCase()", LineResultType); }
+            if (Take("process")) { Expect("."); Expect("stdin"); return ("SourceHttpEnvironment.StdinReadCase()", LineResultType); }
             Value receiver = Prefix();
+            if (receiver.Type.Channel)
+                return ($"SourceSelectCase.ReadChannel({receiver.Code})", receiver.Type.Argument!);
             RequireType(receiver, TextTailType);
             EnsureReadable(receiver);
             if (receiver.Binding is not { Owns: true } || receiver.Path.Length != 0)
                 throw Error("BORROW", "selection descriptor requires an owned tail endpoint");
-            return $"SourceSelectCase.ReadTail({receiver.Code})";
+            return ($"SourceSelectCase.ReadTail({receiver.Code})", LineResultType);
         }
 
         private Value ReadSelectPlan()
@@ -172,7 +176,9 @@ public static partial class OresStructuredParser
             {
                 if (cases.Count == 32) throw Error("LIMIT", "selection plan cases");
                 Expect("SelectCase"); Expect("."); Expect("read"); Expect("(");
-                cases.Add(ReadSelectEndpoint());
+                var endpoint = ReadSelectEndpoint();
+                if (endpoint.Payload != LineResultType) throw Error("SELECT", "line selection plan requires complete-line endpoints");
+                cases.Add(endpoint.Code);
                 Expect(")");
             } while (Take(",") && Current.Text != "]");
             Expect("]"); Expect(")");
@@ -204,13 +210,29 @@ public static partial class OresStructuredParser
             {
                 if (cases.Count == 32) throw Error("LIMIT", "selection cases");
                 Restore(before);
-                Expect("readch"); cases.Add(ReadSelectEndpoint());
-                Expect(":"); Expect("val"); string binder = Name(); Expect("->");
+                (string Code, NominalType Payload) endpoint;
+                if (Take("readch")) endpoint = ReadSelectEndpoint();
+                else
+                {
+                    Expect("await");
+                    Value ready = Prefix();
+                    if (ready.Type.Name != "Future" || ready.Type.Argument!.Void)
+                        throw Error("SELECT", "select await requires a typed non-void Future receipt");
+                    endpoint = ($"SourceSelectCase.AwaitTask({ready.Code})", ready.Type.Argument!);
+                }
+                cases.Add(endpoint.Code);
+                Expect(":");
+                if (!Take("val") && ReadType() != endpoint.Payload) throw Error("SELECT", "selection binder type differs from endpoint payload");
+                string binder = Name(); Expect("->");
                 scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-                Binding line = Bind(binder, LineResultType, owner: true, mutable: false, writable: true);
+                Binding line = Bind(binder, endpoint.Payload, owner: endpoint.Payload.Owned, mutable: false, writable: endpoint.Payload.Owned);
                 Value arm = Expression(expected: result);
                 arm = CheckArgument(arm, result, result.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
-                arms.Add($"{line.Code} => {arm.Code}");
+                string selected = "__selection" + line.Code;
+                string convert = endpoint.Payload == LineResultType
+                    ? $"GuestProcessIo.WrapLine((SourceLineOutcome){selected})"
+                    : $"({TypeCode(endpoint.Payload)}){selected}";
+                arms.Add($"{selected} => {{ {TypeCode(endpoint.Payload)} {line.Code} = {convert}; return {arm.Code}; }}");
                 LeaveScope();
                 var after = LiveBindings();
                 if (merged is null) merged = after;
@@ -221,9 +243,9 @@ public static partial class OresStructuredParser
             if (merged is null) throw Error("SELECT", "selection requires at least one arm");
             Restore(merged);
             long site = ++nextSelectSite;
-            string call = $"(await GuestProcessIo.SelectStaticAsync({site}L, {string.Join(", ", cases)}))";
+            string call = $"(await SourceHttpEnvironment.SelectValueAsync({site}L, {string.Join(", ", cases)}))";
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                $"GuestProcessIo.MapSelection<{TypeCode(result)}>({call}, {string.Join(", ", arms)})", Writable: result.Owned);
+                $"GuestProcessIo.MapValueSelection<{TypeCode(result)}>({call}, {string.Join(", ", arms)})", Writable: result.Owned);
         }
 
         private void EmitProcessCoreTypes()
@@ -258,6 +280,10 @@ public static partial class OresStructuredParser
                     }
                     internal static async Task<GuestResult<GuestOption<string>, SourceIoError>> ReadLineAsync() =>
                         WrapLine(await SourceHttpEnvironment.ReadLineAsync());
+                    internal static GuestOption<GuestResult<GuestOption<string>, SourceIoError>> TryReadLine() =>
+                        SourceHttpEnvironment.TryReadLine() is { } outcome
+                            ? GuestOption<GuestResult<GuestOption<string>, SourceIoError>>.Some(WrapLine(outcome))
+                            : GuestOption<GuestResult<GuestOption<string>, SourceIoError>>.None();
                     internal static async Task<GuestSelectResult> SelectAsync(SourceSelectPlan plan) =>
                         new(await SourceHttpEnvironment.SelectLineAsync(plan));
                     internal static async Task<GuestSelectResult> SelectStaticAsync(long site, params SourceSelectCase[] cases) =>
@@ -265,6 +291,8 @@ public static partial class OresStructuredParser
                     internal static T MapSelection<T>(GuestSelectResult selected,
                         params Func<GuestResult<GuestOption<string>, SourceIoError>, T>[] arms) =>
                         arms[checked((int)selected.Index)](selected.TakeValue());
+                    internal static T MapValueSelection<T>(SourceSelectedValue selected, params Func<object, T>[] arms) =>
+                        arms[checked((int)selected.Index)](selected.Value);
                 }
                 """);
         }

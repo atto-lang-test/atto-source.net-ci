@@ -89,34 +89,8 @@ internal sealed class SourceLineInput : IAsyncDisposable, ISourceLineEndpoint
         while (true)
         {
             cancellation.ThrowIfCancellationRequested();
-            int newline = Array.IndexOf(_buffer, (byte)'\n', _start, _end - _start);
-            if (newline >= 0)
-            {
-                int length = newline - _start;
-                if (length != 0 && _buffer[newline - 1] == '\r') length--;
-                if (length > MaximumLineBytes)
-                    throw new IOException("Process input line exceeds the 65536-byte limit");
-                reservation.Line = StrictUtf8.GetString(_buffer, _start, length);
-                reservation.Boundary = newline + 1;
-                return;
-            }
-            int buffered = _end - _start;
-            if (buffered > MaximumLineBytes &&
-                (buffered != MaximumLineBytes + 1 || _buffer[_end - 1] != '\r' || _eof))
-                throw new IOException("Process input line exceeds the 65536-byte limit");
-            if (_eof)
-            {
-                reservation.Line = _start == _end ? null : StrictUtf8.GetString(_buffer, _start, _end - _start);
-                reservation.Boundary = _end;
-                return;
-            }
-            if (_start != 0)
-            {
-                Buffer.BlockCopy(_buffer, _start, _buffer, 0, _end - _start);
-                _end -= _start;
-                _start = 0;
-            }
-            int available = Math.Min(4096, _buffer.Length - _end);
+            if (TryFrame(reservation)) return;
+            int available = PrepareRead();
             var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(TaskCreationOptions.RunContinuationsAsynchronously);
             SocketReadinessReactor.Watch? watch = _reactor.TryReadInput(_descriptor, _buffer.AsMemory(_end, available),
                 (state, count) => completion.TrySetResult((state, count)));
@@ -133,6 +107,84 @@ internal sealed class SourceLineInput : IAsyncDisposable, ISourceLineEndpoint
             cancellation.ThrowIfCancellationRequested();
             if (result.State is not (SocketReadiness.Ready or SocketReadiness.Retry))
                 throw new IOException("Process input physical read failed");
+        }
+    }
+
+    private bool TryFrame(Reservation reservation)
+    {
+        int newline = Array.IndexOf(_buffer, (byte)'\n', _start, _end - _start);
+        if (newline >= 0)
+        {
+            int length = newline - _start;
+            if (length != 0 && _buffer[newline - 1] == '\r') length--;
+            if (length > MaximumLineBytes)
+                throw new IOException("Process input line exceeds the 65536-byte limit");
+            reservation.Line = StrictUtf8.GetString(_buffer, _start, length);
+            reservation.Boundary = newline + 1;
+            return true;
+        }
+        int buffered = _end - _start;
+        if (buffered > MaximumLineBytes &&
+            (buffered != MaximumLineBytes + 1 || _buffer[_end - 1] != '\r' || _eof))
+            throw new IOException("Process input line exceeds the 65536-byte limit");
+        if (_eof)
+        {
+            reservation.Line = _start == _end ? null : StrictUtf8.GetString(_buffer, _start, _end - _start);
+            reservation.Boundary = _end;
+            return true;
+        }
+        return false;
+    }
+
+    private int PrepareRead()
+    {
+        if (_start != 0)
+        {
+            Buffer.BlockCopy(_buffer, _start, _buffer, 0, _end - _start);
+            _end -= _start;
+            _start = 0;
+        }
+        return Math.Min(4096, _buffer.Length - _end);
+    }
+
+    // A try-read acquires the same exclusive framing lease but never waits
+    // for a new readiness publication. Already-read partial bytes remain
+    // owned by this endpoint when no complete line can be admitted.
+    internal SourceLineOutcome? TryReadImmediate(CancellationToken cancellation)
+    {
+        lock (_gate)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_active is not null)
+                throw new InvalidOperationException("Process input already has a reader lease");
+            using var reservation = new Reservation(this, CancellationTokenSource.CreateLinkedTokenSource(cancellation, _closing.Token));
+            _active = reservation;
+            try
+            {
+                // At most one maximum-sized line can be filled on this turn.
+                for (int attempt = 0; attempt <= (MaximumLineBytes + 2) / 4096 + 1; attempt++)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (TryFrame(reservation))
+                    {
+                        reservation.Ready = true;
+                        return new SourceLineOutcome(reservation.Commit(), null);
+                    }
+                    SocketReadiness state = _descriptor.ProbeReadiness();
+                    if (state == SocketReadiness.Retry) return null;
+                    if (state != SocketReadiness.Ready) throw new IOException("Process input physical read failed");
+                    int available = PrepareRead();
+                    var transfer = _descriptor.ReadReady(_buffer.AsSpan(_end, available));
+                    if (transfer.State == SocketReadiness.Retry) return null;
+                    if (transfer.State != SocketReadiness.Ready) throw new IOException("Process input physical read failed");
+                    if (transfer.Count == 0) _eof = true;
+                    else _end += transfer.Count;
+                }
+                return null;
+            }
+            catch (DecoderFallbackException failure) { return new SourceLineOutcome(null, new SourceIoError(1, failure.Message)); }
+            catch (IOException failure) { return new SourceLineOutcome(null, new SourceIoError(3, failure.Message)); }
         }
     }
 

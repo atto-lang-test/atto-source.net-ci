@@ -306,7 +306,7 @@ public static partial class OresStructuredParser
                 {
                     Expect("("); Expect(")");
                     return new Value(new NominalType("Future", Text), Access.Owned,
-                        $"Task.FromResult({receiver.Code}.BodyText())", ImmediateAwait: receiver.Code + ".BodyText()");
+                        FutureExpression(Text, $"Task.FromResult({receiver.Code}.BodyText())"), ImmediateAwait: receiver.Code + ".BodyText()");
                 }
                 if (member == "method" || member == "target")
                     return new Value(Text, Access.Value, receiver.Code + (member == "method" ? ".Method" : ".Target"));
@@ -366,7 +366,7 @@ public static partial class OresStructuredParser
                 case "accept":
                     Expect("("); Expect(")");
                     return new Value(new NominalType("Future", HttpExchange), Access.Owned,
-                        receiver.Code + ".AcceptAsync()");
+                        FutureExpression(HttpExchange, receiver.Code + ".AcceptAsync()"));
                 case "serve":
                 {
                     if (method!.Owner is null || method.MutableReceiver || inStateGuard)
@@ -438,7 +438,7 @@ public static partial class OresStructuredParser
                 case "body_text":
                     Expect("("); Expect(")");
                     return new Value(new NominalType("Future", Text), Access.Owned,
-                        $"Task.FromResult({receiver.Code}.BodyText())",
+                        FutureExpression(Text, $"Task.FromResult({receiver.Code}.BodyText())"),
                         ImmediateAwait: receiver.Code + ".BodyText()");
                 case "path_at":
                     return ExchangeRead(receiver, "PathAt", Int, Text);
@@ -461,7 +461,7 @@ public static partial class OresStructuredParser
                     string arguments = Arguments([new Parameter("maximum", Int, ParameterMode.Value)], receiver);
                     var array = new NominalType("Array", Int);
                     return new Value(new NominalType("Future", array), Access.Owned,
-                        $"Task.FromResult({TypeCode(array)}.Of({receiver.Code}.ReadChunk({arguments})))");
+                        FutureExpression(array, $"Task.FromResult({TypeCode(array)}.Of({receiver.Code}.ReadChunk({arguments})))"));
                 }
                 case "start":
                 {
@@ -547,7 +547,9 @@ public static partial class OresStructuredParser
 
         private Value StateGuard()
         {
-            if (inStateGuard || method!.ActorKey is null || httpActors[method.ActorKey].State is not { } state)
+            Class? state = method?.ActorKey is { } key
+                ? InLocalActor ? localActors[key].State : httpActors[key].State : null;
+            if (inStateGuard || method!.ActorKey is null || state is null)
                 throw Error("STATE", "handle_state requires a single sealed actor guard");
             Expect("(");
             bool writable;
@@ -587,12 +589,14 @@ public static partial class OresStructuredParser
                 else
                 {
                     Value value = Expression();
-                    if (!value.Type.Scalar)
+                    if (!value.Type.Copy && !(InLocalActor && value.Mode == Access.Owned))
                         throw Error("STATE", "state guard expression cannot retain a reference");
                     result = value.Type;
                     Line(0, $"return {value.Code};");
                 }
                 Expect(")");
+                if (parameter.MovedProjections.Count != 0)
+                    throw Error("STATE", "state guard must restore every moved state field before returning");
                 body = output.ToString();
             }
             finally
@@ -604,7 +608,7 @@ public static partial class OresStructuredParser
             }
             string lambda = $"({TypeCode(stateType)} {parameter.Code}) => {{\n{body}}}";
             string code = $"{CurrentActorMail().Code}.HandleState(actorState, {writable.ToString().ToLowerInvariant()}, {lambda})";
-            return new Value(result, Access.Value, code);
+            return new Value(result, result.Owned ? Access.Owned : Access.Value, code, Writable: result.Owned);
         }
 
         // Lower the checked physical suspension into a generated closure
@@ -666,6 +670,14 @@ public static partial class OresStructuredParser
             if (!method!.Suspend || !future.Type.Future)
                 throw Error("EFFECT", "await requires a suspending callable and typed Future");
             NominalType result = future.Type.Argument!;
+            if (future.Type.Name == "TaskFuture")
+            {
+                if (method.ActorKey is not null || localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("TASK", "task join requires a root task scope without active loans");
+                future = ConsumeIntrinsicReceiver(future);
+                return new Value(result, result.Owned ? Access.Owned : Access.Value,
+                    $"(await {future.Code}.JoinAsync())", Writable: result.Owned);
+            }
             if (method.ActorKey is not null)
             {
                 if (httpActors[method.ActorKey].GeneralAsync)
@@ -673,7 +685,8 @@ public static partial class OresStructuredParser
                     if (localLoans.Count != 0 || callLoans.Count != 0)
                         throw Error("BORROW", "actor await cannot preserve a scoped active loan");
                     future = ConsumeIntrinsicReceiver(future);
-                    string expression = $"await {CurrentActorMail().Code}.Await({future.Code})";
+                    string task = result.Void ? future.Code : future.Code + ".TakeAsync()";
+                    string expression = $"await {CurrentActorMail().Code}.Await({task})";
                     return new Value(result, result.Owned ? Access.Owned : Access.Value,
                         result.Void ? expression : $"({expression})", Writable: result.Owned && !result.Shared);
                 }
@@ -690,7 +703,7 @@ public static partial class OresStructuredParser
             }
             future = ConsumeIntrinsicReceiver(future);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                result.Void ? $"await {future.Code}" : $"(await {future.Code})", Writable: result.Owned && !result.Shared);
+                result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);
         }
 
         private bool TryStatement(int indentation)

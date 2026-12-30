@@ -23,7 +23,13 @@ public sealed class SourceHttpEnvironment
     private readonly object _inputGate = new();
     private SourceLineInput? _stdin;
     private readonly List<IDisposable> _processResources = [];
-    private readonly Dictionary<long, SourceSelectPlan> _staticSelections = [];
+    private readonly Dictionary<(long Site, long Task), SourceSelectPlan> _staticSelections = [];
+    private readonly List<SourceLocalActorRef> _localActors = [];
+    private readonly List<ISourceChildTask> _childTasks = [];
+    internal static readonly AsyncLocal<CancellationToken> TaskCancellation = new();
+    internal static readonly AsyncLocal<long> TaskIdentity = new();
+    internal static readonly AsyncLocal<SourceTaskScope?> TaskScope = new();
+    private long _nextTaskIdentity;
     private readonly List<SourceHttpListener> _listeners = [];
     private readonly object _listenerGate = new();
     private int _stopping;
@@ -43,7 +49,15 @@ public sealed class SourceHttpEnvironment
     {
         ArgumentNullException.ThrowIfNull(main);
         long result = 0;
-        bool terminated = await RunCoreAsync(async () => { result = await main(); }, processIo: true);
+        bool terminated = await RunCoreAsync(async () =>
+        {
+            try { result = await main(); }
+            catch (GuestThrowSignal failure)
+            {
+                await ErrorLineAsync(failure.Error.Message);
+                result = 2;
+            }
+        }, processIo: true);
         return terminated ? 143L : result;
     }
 
@@ -95,6 +109,7 @@ public sealed class SourceHttpEnvironment
             finally
             {
                 await environment.StopListenersAsync();
+                await environment.RetireSourceChildrenAsync();
                 CurrentEnvironment.Value = prior;
             }
         });
@@ -158,7 +173,7 @@ public sealed class SourceHttpEnvironment
     // generated code. A root call resolves its scheduler-owned context.
     public static Task PrintAsync(string text, SourceHttpMail? mail = null) =>
         (mail?.Output ?? CurrentEnvironment.Value?._stdout ??
-            throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? default);
+            throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? TaskCancellation.Value);
 
     public static Task ErrorLineAsync(string text) =>
         (CurrentEnvironment.Value?._stderr ?? throw new InvalidOperationException("stderr requires process I/O authority"))
@@ -169,10 +184,17 @@ public sealed class SourceHttpEnvironment
         var environment = CurrentProcess();
         try
         {
-            var outcome = await environment.GetInput().ReadAsync(environment._rootCancellation.Token);
-            environment._rootCancellation.Token.ThrowIfCancellationRequested();
+            CancellationToken cancellation = CurrentSourceCancellation();
+            var outcome = await environment.GetInput().ReadAsync(cancellation);
+            cancellation.ThrowIfCancellationRequested();
             return outcome;
         }
+        catch (IOException failure) { return new SourceLineOutcome(null, new SourceIoError(3, failure.Message)); }
+    }
+
+    public static SourceLineOutcome? TryReadLine()
+    {
+        try { return CurrentProcess().GetInput().TryReadImmediate(CurrentSourceCancellation()); }
         catch (IOException failure) { return new SourceLineOutcome(null, new SourceIoError(3, failure.Message)); }
     }
 
@@ -190,35 +212,58 @@ public sealed class SourceHttpEnvironment
     {
         SourceHttpEnvironment environment = CurrentProcess();
         SourceSelectPlan plan = SourceSelectPlan.FromList(cases);
-        environment._processResources.Add(plan);
+        lock (environment._processResources) environment._processResources.Add(plan);
         return plan;
     }
 
     public static async Task<SourceSelectedLine> SelectLineAsync(SourceSelectPlan plan)
     {
-        CancellationToken cancellation = CurrentProcess()._rootCancellation.Token;
+        CancellationToken cancellation = CurrentSourceCancellation();
         SourceSelectedLine outcome = await plan.SelectAsync(cancellation);
         cancellation.ThrowIfCancellationRequested();
         return outcome;
     }
 
     public static Task<SourceSelectedLine> SelectLineAsync(long site, params SourceSelectCase[] cases)
+        => SelectLineAsync(StaticSelection(site, cases));
+
+    private static SourceSelectPlan StaticSelection(long site, SourceSelectCase[] cases)
     {
         SourceHttpEnvironment environment = CurrentProcess();
-        if (!environment._staticSelections.TryGetValue(site, out SourceSelectPlan? plan))
+        lock (environment._staticSelections)
         {
-            plan = CreateSelectPlan(cases);
-            environment._staticSelections.Add(site, plan);
+            var key = (site, TaskIdentity.Value);
+            if (!environment._staticSelections.TryGetValue(key, out SourceSelectPlan? plan))
+            {
+                plan = CreateSelectPlan(cases);
+                environment._staticSelections.Add(key, plan);
+            }
+            else if (!plan.Matches(cases)) throw new InvalidOperationException("Static selection endpoint identity changed");
+            return plan;
         }
-        else if (!plan.Matches(cases)) throw new InvalidOperationException("Static selection endpoint identity changed");
-        return SelectLineAsync(plan);
     }
 
-    public static SourceOperation<SourceTextTail, SourceIoError> OpenTextTail(string path, long window)
+    public static async Task<SourceSelectedValue> SelectValueAsync(long site, params SourceSelectCase[] cases)
+    {
+        CancellationToken cancellation = CurrentSourceCancellation();
+        SourceSelectedValue outcome = await StaticSelection(site, cases).SelectValueAsync(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        return outcome;
+    }
+
+    public static SourceChannel<T> CreateChannel<T>(long capacity)
     {
         SourceHttpEnvironment environment = CurrentProcess();
-        var result = SourceTextTail.Open(path, window, environment._reactor);
-        if (result.Error is null) environment._processResources.Add(result.Value);
+        var channel = new SourceChannel<T>(checked((int)capacity));
+        lock (environment._processResources) environment._processResources.Add(channel);
+        return channel;
+    }
+
+    public static async Task<SourceOperation<SourceTextTail, SourceIoError>> OpenTextTailAsync(string path, long window)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        var result = await SourceTextTail.OpenAsync(path, window, environment._reactor, CurrentSourceCancellation());
+        if (result.Error is null) lock (environment._processResources) environment._processResources.Add(result.Value);
         return result;
     }
 
@@ -226,8 +271,78 @@ public sealed class SourceHttpEnvironment
     {
         SourceHttpEnvironment environment = CurrentProcess();
         var result = SourceSqliteConnection.Open(path);
-        if (result.Error is null) environment._processResources.Add(result.Value);
+        if (result.Error is null) lock (environment._processResources) environment._processResources.Add(result.Value);
         return result;
+    }
+
+    public static CancellationToken CurrentSourceCancellation() => TaskCancellation.Value.CanBeCanceled
+        ? TaskCancellation.Value : CurrentProcess()._rootCancellation.Token;
+
+    public static async Task<SourceLocalActorRef> SpawnLocalActorAsync(ActorKind kind, SourceActorRequestContract[] contract,
+        Func<SourceLocalActorContext, SourceLocalActorBehavior> factory)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        CurrentSourceCancellation().ThrowIfCancellationRequested();
+        SourceLocalActorRef actor = await SourceLocalActorRef.SpawnAsync(environment._runtime, environment._scheduler, kind, contract, context =>
+        {
+            SourceLocalActorBehavior behavior = environment.InProcessContext(() => factory(context));
+            return new SourceLocalActorBehavior(mail => environment.InProcessContext(() => { behavior.RunReceive(mail); return true; }),
+                behavior.TearDown is null ? null : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; }));
+        });
+        lock (environment._localActors)
+        {
+            if (Volatile.Read(ref environment._stopping) == 0)
+            {
+                environment._localActors.Add(actor);
+                return actor;
+            }
+        }
+        actor.Stop();
+        await actor.GetDone();
+        throw new OperationCanceledException("Source root stopped during actor admission");
+    }
+
+    private T InProcessContext<T>(Func<T> callback)
+    {
+        SourceHttpEnvironment? prior = CurrentEnvironment.Value;
+        CurrentEnvironment.Value = this;
+        try { return callback(); }
+        finally { CurrentEnvironment.Value = prior; }
+    }
+
+    public static SourceTaskHandle<T> StartTask<T>(Func<Task<T>> body)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        lock (environment._childTasks)
+        {
+            CurrentSourceCancellation().ThrowIfCancellationRequested();
+            environment._childTasks.RemoveAll(task => task.TryRetireJoined());
+            if (environment._childTasks.Count >= 4096) throw new InvalidOperationException("Source structured task scope exceeded its quota");
+            long identity = checked(++environment._nextTaskIdentity);
+            if (TaskScope.Value is { } scope)
+                return scope.Admit(() => new SourceTaskHandle<T>(environment._scheduler, body, CurrentSourceCancellation(), identity));
+            var task = new SourceTaskHandle<T>(environment._scheduler, body, CurrentSourceCancellation(), identity);
+            environment._childTasks.Add(task);
+            return task;
+        }
+    }
+
+    public static SourceTaskScope OpenTaskScope()
+    {
+        _ = CurrentProcess();
+        return new SourceTaskScope();
+    }
+
+    private async Task RetireSourceChildrenAsync()
+    {
+        ISourceChildTask[] tasks;
+        SourceLocalActorRef[] actors;
+        lock (_childTasks) tasks = _childTasks.ToArray();
+        lock (_localActors) actors = _localActors.ToArray();
+        foreach (ISourceChildTask task in tasks) task.Cancel();
+        foreach (SourceLocalActorRef actor in actors) actor.Stop();
+        try { await Task.WhenAll(actors.Select(actor => actor.GetDone())); }
+        finally { await Task.WhenAll(tasks.Select(task => task.RetireAsync())); }
     }
 
     public static SourceContextAwait Await(Task task, SourceHttpMail? mail) => new(task, mail);

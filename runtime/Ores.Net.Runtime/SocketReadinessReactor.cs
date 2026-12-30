@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using Microsoft.Win32.SafeHandles;
 
 namespace Ores.Net.Runtime;
 
@@ -217,6 +218,28 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         if (input.Direction != SelectMode.SelectRead)
             throw new ArgumentException("Process descriptor is not readable", nameof(input));
         return TryWatchProcess(input, () => input.ReadReady(destination.Span), publish);
+    }
+
+    // A regular-file cursor has immediate readiness under POSIX. Admit a
+    // bounded positioned transfer on the same poll lease and publish only
+    // the trusted completion. The caller retains the file and destination
+    // until retirement; no separate file service thread is introduced.
+    internal Watch? TryReadFileAt(SafeFileHandle file, Memory<byte> destination, long offset,
+        Action<SocketReadiness, int> publish)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        ArgumentNullException.ThrowIfNull(publish);
+        if (file.IsInvalid || file.IsClosed || offset < 0 || destination.Length is < 1 or > 4096)
+            throw new ArgumentOutOfRangeException(nameof(destination));
+        return TryTimer(TimeSpan.Zero, outcome =>
+        {
+            if (outcome != SocketReadiness.Ready) { publish(outcome, 0); return; }
+            int count;
+            try { count = RandomAccess.Read(file, destination.Span, offset); }
+            catch (IOException) { publish(SocketReadiness.Failed, 0); return; }
+            catch (ObjectDisposedException) { publish(SocketReadiness.Closed, 0); return; }
+            publish(SocketReadiness.Ready, count);
+        });
     }
 
     private Watch? TryWatchProcess(PosixProcessDescriptor descriptor,
