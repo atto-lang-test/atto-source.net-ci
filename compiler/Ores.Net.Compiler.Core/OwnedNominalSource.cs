@@ -119,6 +119,7 @@ public static partial class OresStructuredParser
 
         private enum Access { Value, Place, Owned, Borrow }
         private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake, TerminalExchange }
+        private enum CallLabelKind { None, Ordinal, Declaration }
         private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default,
             bool FreshNominalDefault = false);
         private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode, string? NamedLifetime = null);
@@ -2390,10 +2391,14 @@ public static partial class OresStructuredParser
                 if (!classes.TryGetValue(name, out Class? owner))
                     throw Error("TYPE", "unknown constructor " + name);
                 IReadOnlyList<Parameter> parameters;
+                CallLabelKind labels;
                 if (owner.Constructors.Count == 0)
+                {
                     parameters = owner.Fields.Where(field => field.Default is null)
                         .Select(field => new Parameter(field.Name, field.Type,
                             field.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)).ToArray();
+                    labels = CallLabelKind.Declaration;
+                }
                 else
                 {
                     int arity = CallArity();
@@ -2402,8 +2407,10 @@ public static partial class OresStructuredParser
                     if (!constructor.Public && method!.Owner != owner.Name)
                         throw Error("VISIBILITY", "private constructor");
                     parameters = constructor.Parameters;
+                    labels = constructor.Suspend || constructor.Routine || parksForOutput.Contains(constructor)
+                        ? CallLabelKind.None : CallLabelKind.Ordinal;
                 }
-                string arguments = Arguments(parameters);
+                string arguments = Arguments(parameters, labels: labels);
                 return new Value(new NominalType(name), Access.Owned, $"new {TypeIdentifier(name)}({arguments})", Writable: true,
                     ReportOwner: borrowObserver?.InitializeTemporary(type, Current.Offset) ?? 0);
             }
@@ -2878,11 +2885,13 @@ public static partial class OresStructuredParser
                 throw Error("EFFECT", "fnc cannot call a blocking routine");
             List<string>? stageArguments = InStageActor && target.Suspend ? [] : null;
             bool parking = parksForOutput.Contains(target);
+            CallLabelKind labels = target.ActorKey is not null || target.Suspend || target.Routine || parking
+                ? CallLabelKind.None
+                : target.Owner is { } declaring && classes[declaring].Interface
+                    ? CallLabelKind.Declaration : CallLabelKind.Ordinal;
             string arguments = Arguments(target.Parameters, out bool scopedLoan,
                 receiverValue, target.MutableReceiver, stageArguments,
-                retainsTemporaryLoan: target.Suspend || parking, requireReceiverProof: true,
-                allowNamedArguments: target.Owner is null && target.ActorKey is null &&
-                    !target.Suspend && !target.Routine && !parking);
+                retainsTemporaryLoan: target.Suspend || parking, requireReceiverProof: true, labels: labels);
             string mail = parking ? ContextMailCode() : "null";
             if (parking)
             {
@@ -2932,13 +2941,14 @@ public static partial class OresStructuredParser
         private string FutureExpression(NominalType payload, string task) =>
             $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>.FromTask({task})";
 
-        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false) =>
-            Arguments(formal, out _, receiver, mutableReceiver);
+        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false,
+            CallLabelKind labels = CallLabelKind.None) =>
+            Arguments(formal, out _, receiver, mutableReceiver, labels: labels);
 
         private string Arguments(IReadOnlyList<Parameter> formal, out bool scopedLoan,
             Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null,
             bool retainsTemporaryLoan = false, bool requireReceiverProof = false,
-            bool allowNamedArguments = false)
+            CallLabelKind labels = CallLabelKind.None)
         {
             Expect("(");
             // A temporary loan owns its evaluated value on this call's CLR
@@ -3000,8 +3010,8 @@ public static partial class OresStructuredParser
                             (char.IsAsciiLetter(Current.Text.FirstOrDefault()) || Current.Text.StartsWith('_'));
                         if (named)
                         {
-                            if (!allowNamedArguments)
-                                throw Error("CALL", "named arguments require a checked ordinary synchronous function");
+                            if (labels == CallLabelKind.None)
+                                throw Error("CALL", "named arguments require a checked ordinary synchronous callable");
                             string name = Name();
                             index++; // The exact ':' or '=' argument separator.
                             sawNamed = true;
@@ -3032,7 +3042,13 @@ public static partial class OresStructuredParser
                         }
                         // C# evaluates named actuals once in their lexical order
                         // while binding them to the statically selected formal slots.
-                        actual.Add(named ? BindingIdentifier(parameter.Name, slot) + ": " + value.Code : value.Code);
+                        if (named)
+                        {
+                            string labelCode = labels == CallLabelKind.Declaration
+                                ? BindingIdentifier(parameter.Name) : BindingIdentifier(parameter.Name, slot);
+                            actual.Add(labelCode + ": " + value.Code);
+                        }
+                        else actual.Add(value.Code);
                     } while (Take(","));
                     Expect(")");
                 }

@@ -82,6 +82,7 @@ internal static class OwnedNominalLocalAuthorityTests
         RejectAmbiguousTemporary("return read(borrow! holder().item);");
         Reject("val x = new Boxed(); return read(take! x);", "BORROW");
         NamedArgumentLoans();
+        NamedMemberArguments();
         ExplicitWorkersSelection();
     }
 
@@ -125,6 +126,56 @@ internal static class OwnedNominalLocalAuthorityTests
         Deny("val x = new Boxed(); return inspect(first: x, first = x);", "CALL");
         Deny("val x = new Boxed(); return inspect(second: x, x);", "CALL");
         Deny("val x = new Boxed(); return inspect(unknown: x, first: x);", "CALL");
+    }
+
+    private static void NamedMemberArguments()
+    {
+        const string declarations = """
+            define class ImplicitDuo as pub val int left; pub val int right; end
+            define class ExplicitDuo as
+                pub val int left;
+                pub val int right;
+                pub constructor(int first, int second) { self.left = first; self.right = second; }
+            end
+            define interface Combiner as
+                combine(int left, int right): int;
+            end
+            define class ConcreteCombiner implements Combiner as
+                pub combine(int first, int second): int { return first*10 + second; }
+            end
+            fnc via_interface(Combiner c): int { return c.combine(right=2, left:4); }
+            define class PairOwners as pub val Boxed left; pub val Boxed right; end
+            define class OtherOwner as
+                pub val int number;
+                pub inspect(take! OtherOwner other): int { return self.number + other.number; }
+            end
+            """;
+        string Compile(string body) => OresStructuredParser.EmitOwnedNominalCSharp(Definitions + declarations +
+            "\npub fnc main(): int { " + body + " }");
+        void Deny(string body, string diagnostic)
+        {
+            try { Compile(body); }
+            catch (FormatException e) when (e.Message.Contains("NET_NOMINAL_" + diagnostic + ":", StringComparison.Ordinal)) { return; }
+            throw new Exception("Expected named member argument rejection for " + body);
+        }
+
+        string implicitConstructor = Compile("val d = new ImplicitDuo(right:2, left=4); return d.left*10+d.right;");
+        if (!implicitConstructor.Contains("Local_right: 2L, Local_left: 4L", StringComparison.Ordinal))
+            throw new Exception("implicit fields did not supply constructor labels");
+        string explicitConstructor = Compile("val d = new ExplicitDuo(second:2, first=4); return d.left*10+d.right;");
+        if (!explicitConstructor.Contains("Local_second_1: 2L, Local_first_0: 4L", StringComparison.Ordinal))
+            throw new Exception("explicit constructor labels lost their checked parameter slots");
+        string direct = Compile("val x = new ConcreteCombiner(); return x.combine(second:2,first=4);");
+        if (!direct.Contains("Call_combine(Local_second_1: 2L, Local_first_0: 4L)", StringComparison.Ordinal))
+            throw new Exception("concrete method labels do not match its declaration");
+        string contract = Compile("val x = new ConcreteCombiner(); return via_interface(x);");
+        if (!contract.Contains("Call_combine(Local_right: 2L, Local_left: 4L)", StringComparison.Ordinal))
+            throw new Exception("interface call must bind the statically selected contract names");
+        Compile("val a = new Boxed(); val b = new Boxed(); val d = new PairOwners(right: take! b,left:take! a); return d.left.value;");
+        Deny("val x = new Boxed(); val d = new PairOwners(right:take! x,left:take! x); return d.left.value;", "MOVED");
+        Deny("val x = new OtherOwner(21); return x.inspect(other: take! x);", "BORROW");
+        Deny("val d = new ImplicitDuo(left:4,left=2); return d.left;", "CALL");
+        Deny("val x = new ConcreteCombiner(); return x.combine(right:2,left=4);", "CALL");
     }
 
     private static void RejectAmbiguousTemporary(string body)
