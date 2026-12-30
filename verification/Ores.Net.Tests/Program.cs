@@ -1768,6 +1768,7 @@ SuiteLedger.Run("AttoXpScalarParityTests.Run", () => AttoXpScalarParityTests.Run
 SuiteLedger.Run("CfgVerifierTests.Run", () => CfgVerifierTests.Run());
 SuiteLedger.Run("CfgCilStressTests.Run", () => CfgCilStressTests.Run());
 SuiteLedger.Run("NominalReceiverMethodSlotTests.Run", () => NominalReceiverMethodSlotTests.Run());
+SuiteLedger.Run("OwnedNominalChannelImmediateTests.Run", () => OwnedNominalChannelImmediateTests.Run());
 SuiteLedger.Run("SupervisorStopLedgerSelfTest.Run", () => SupervisorStopLedgerSelfTest.Run());
 // The canonical Atto telemetry syntax is not an ordinary CIL call.
 // Both public frontends must reject it *specifically* until exception-safe
