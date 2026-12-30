@@ -87,6 +87,22 @@ internal static class OwnedNominalSuspendingLoanTests
         Reject("val pending = plain_later(p); return await pending;");
         Reject("val pending = (read_later(p)); return await pending;");
 
+        // Root last-use is limited to proven independent awaits. A dormant
+        // lexical name cannot be used or resurrected via a control-flow join.
+        Emit("val view = borrow! p; val n = view.value; await process.sleep_async(10); val q = take! p; return n + q.value;");
+        Emit("val pending = task<int> { return 21; }; val view = borrow! p; val n = view.value; val value = await pending; return n + value;");
+        Emit("val view = borrow! p; val n = view.value; if (n eq 21) { await process.sleep_async(10); } else { return view.value + view.value; } val q = take! p; return n + q.value;");
+        Emit("val view = borrow! p; val other = borrow! view; val n = other.value; await process.sleep_async(10); val q = take! p; return n + q.value;");
+        Reject("val view = borrow! p; if (p.value eq 21) { await process.sleep_async(10); } return view.value;");
+        // The first branch's expiration does not release the second branch's
+        // loan: before its own await, the owner is still borrowed.
+        Reject("val view = borrow! p; if (p.value eq 21) { await process.sleep_async(10); } else { val q = take! p; return q.value; } return 42;");
+        Reject("val view = borrow! p; loop { if (p.value eq 21) { await process.sleep_async(10); break; } } return view.value;");
+        Reject("val view = borrow! p; try { await process.sleep_async(10); return 42; } catch (e) { return view.value; }");
+        Reject("val values = Array.of(21); for (const item of values) { await process.sleep_async(10); } return 42;");
+        Reject("val view = borrow! mut p; await process.sleep_async(10); return 42;");
+        Reject("val view = borrow! p; val n = await read_later(p); return n + n;");
+
         // An HTTP actor can stop observing its task on cancellation before the task retires.
         ActorCall("await take_later(take! p)", allowed: true);
         ActorCall("await read_later(p)", allowed: false);

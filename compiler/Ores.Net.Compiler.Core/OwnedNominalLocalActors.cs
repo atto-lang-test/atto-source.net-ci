@@ -358,7 +358,7 @@ public static partial class OresStructuredParser
 
         private Value ReadSourceTask(bool discard = false)
         {
-            if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+            if (!method!.Suspend || method.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
                 throw Error("EFFECT", "structured task requires a root suspension scope without active loans");
             Expect("<"); NominalType payload = ReadType(); ValidateType(payload); Expect(">"); Expect("{");
             if (ContainsNioOwner(payload))
@@ -426,7 +426,7 @@ public static partial class OresStructuredParser
             {
                 Expect("await");
                 Value future = Prefix(awaitOperand: true);
-                if (inStateGuard || !method.Suspend || !future.Type.Future || localLoans.Count != 0 || callLoans.Count != 0)
+                if (inStateGuard || !method.Suspend || !future.Type.Future || HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("TRAP", "actor trap await requires an admitted suspension without active loans");
                 NominalType payload = future.Type.Argument!;
                 future = ConsumeIntrinsicReceiver(future);

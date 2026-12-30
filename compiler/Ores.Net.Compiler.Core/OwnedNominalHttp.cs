@@ -280,7 +280,7 @@ public static partial class OresStructuredParser
                 if (!actor.Helpers.TryGetValue(member, out Method? helper) || inStateGuard)
                     throw Error("ACTOR", "unknown source actor receiver operation");
                 bool parks = parksForOutput.Contains(helper);
-                if ((helper.Suspend || parks) && ((!method.Suspend && !parksForOutput.Contains(method)) || localLoans.Count != 0 || callLoans.Count != 0))
+                if ((helper.Suspend || parks) && ((!method.Suspend && !parksForOutput.Contains(method)) || HasActiveLocalLoans || callLoans.Count != 0))
                     throw Error("EFFECT", "suspended actor member requires an admitted caller without live loans");
                 string helperArguments = Arguments(helper.Parameters, out bool scopedLoan);
                 if ((helper.Suspend || parks) && scopedLoan)
@@ -640,7 +640,7 @@ public static partial class OresStructuredParser
             if (inStateGuard || actorTimerAwait || actorTerminalAwait ||
                 scopes.Count != 1 || httpActors[method!.ActorKey!].Unary)
                 throw Error("ACTOR", "timer suspension requires a straight-line owning HTTP receive frame");
-            if (localLoans.Count != 0 || callLoans.Count != 0)
+            if (HasActiveLocalLoans || callLoans.Count != 0)
                 throw Error("BORROW", "actor receive cannot suspend with active loans");
             Expect("await");
             Expect("sleep");
@@ -683,15 +683,33 @@ public static partial class OresStructuredParser
             Line(indentation, "return;");
         }
 
+        // The root retains its task scope until physical join. A direct
+        // scalar timer has no loan inputs. Other awaits may hold a borrowed
+        // provider/callee operand, so keep their existing admission rule.
+        // Expiration uses Binding.Live (including Restore/Join); removing
+        // entries from localLoans here would lose authority in sibling arms.
+        private void RetireReadLoansForAwait(Value future)
+        {
+            if (!HasActiveLocalLoans || method!.ActorKey is not null ||
+                callLoans.Count != 0 || inStateGuard || depth != 1 ||
+                nonRetiringFlowDepth != 0 ||
+                !(future.IndependentScalarTimer || future.Type.Name == "TaskFuture"))
+                return;
+            Loan[] active = ActiveLocalLoans.ToArray();
+            if (active.Any(loan => loan.Mutable || loan.Borrower is null)) return;
+            foreach (Loan loan in active) loan.Borrower!.Live = false;
+        }
+
         private Value AwaitValue(Value future)
         {
             if (inStateGuard) throw Error("STATE", "state guard may not suspend");
             if (!method!.Suspend || !future.Type.Future)
                 throw Error("EFFECT", "await requires a suspending callable and typed Future");
             NominalType result = future.Type.Argument!;
+            RetireReadLoansForAwait(future);
             if (future.Type.Name == "TaskFuture")
             {
-                if (method.ActorKey is not null || localLoans.Count != 0 || callLoans.Count != 0)
+                if (method.ActorKey is not null || HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("TASK", "task join requires a root task scope without active loans");
                 future = ConsumeIntrinsicReceiver(future);
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
@@ -699,7 +717,7 @@ public static partial class OresStructuredParser
             }
             if (InStageActor)
             {
-                if (localLoans.Count != 0 || callLoans.Count != 0)
+                if (HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("BORROW", "streaming actor await cannot preserve a scoped active loan");
                 future = ConsumeIntrinsicReceiver(future);
                 string task = result.Void ? future.Code : future.Code + ".TakeAsync()";
@@ -711,7 +729,7 @@ public static partial class OresStructuredParser
             {
                 if (httpActors[method.ActorKey].GeneralAsync)
                 {
-                    if (localLoans.Count != 0 || callLoans.Count != 0)
+                    if (HasActiveLocalLoans || callLoans.Count != 0)
                         throw Error("BORROW", "actor await cannot preserve a scoped active loan");
                     future = ConsumeIntrinsicReceiver(future);
                     string task = result.Void ? future.Code : future.Code + ".TakeAsync()";
@@ -730,7 +748,7 @@ public static partial class OresStructuredParser
                 future = ConsumeIntrinsicReceiver(future);
                 return new Value(Void, Access.Value, $"{mail.Code}.AwaitResponse({future.Code})");
             }
-            if (localLoans.Count != 0 || callLoans.Count != 0)
+            if (HasActiveLocalLoans || callLoans.Count != 0)
                 throw Error("BORROW", "await cannot preserve a scoped active loan");
             future = ConsumeIntrinsicReceiver(future);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
