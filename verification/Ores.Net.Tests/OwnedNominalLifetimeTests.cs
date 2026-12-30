@@ -77,6 +77,11 @@ internal static class OwnedNominalLifetimeTests
         RejectField("val view = get_child(p); val moved = take! p; return view.value;", "BORROW");
         RejectField("val view = get_child(p); val owned = take! view; return owned.value;", "OWNERSHIP");
         RejectField("val mut view = get_child(p); return view.value;", "BORROW");
+        RejectField("update(borrow! p); return p.child.value;", "MUTABILITY",
+            definitions.Replace("let mut Child child", "let Child child", StringComparison.Ordinal));
+        EmitField("update(borrow! p); return p.child.value;",
+            definitions.Replace("let mut Child child", "let Child child", StringComparison.Ordinal)
+                .Replace("set p.child.value <- p.child.value + 1;", "set p.child <- new Child();", StringComparison.Ordinal));
         RejectField("return get_child(p).value;", "LIFETIME", definitions.Replace(
             "return p.child;", "return new Child();", StringComparison.Ordinal));
         RejectField("return get_child(p).value;", "LIFETIME", definitions.Replace(

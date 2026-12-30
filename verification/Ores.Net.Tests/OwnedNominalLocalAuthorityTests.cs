@@ -8,7 +8,7 @@ internal static class OwnedNominalLocalAuthorityTests
           pub update(mut self)(): void { set self.value <- 42; }
         end
         fnc write(borrow! mut Boxed target): void { set target.value <- 42; }
-        define class Holder as pub let Boxed item; end
+        define class Holder as pub let mut Boxed item; end
         fnc forward(mut Boxed target): void { write(target); }
         """;
 

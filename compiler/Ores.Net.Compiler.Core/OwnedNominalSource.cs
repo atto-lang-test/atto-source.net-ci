@@ -172,7 +172,7 @@ public static partial class OresStructuredParser
             bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
             bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false,
             bool RequiresImmediateAwait = false, bool IndependentScalarTimer = false, int ReportOwner = 0,
-            bool ExplicitBorrow = false, bool ReturnedFieldBorrow = false);
+            bool ExplicitBorrow = false, bool ReturnedFieldBorrow = false, bool ReadonlyIntermediate = false);
 
         private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
@@ -526,7 +526,9 @@ public static partial class OresStructuredParser
                     Expect(";");
                     if (owner.Fields.Any(field => field.Name == fieldName) || owner.Methods.ContainsKey(fieldName))
                         throw Error("DUPLICATE", "field " + fieldName);
-                    owner.Fields.Add(new Field(fieldName, type, publicMember, mutableField, mutableAccess || mutableField && type.Owned, initial));
+                    // A rebindable field slot does not by itself grant writes
+                    // to the referenced object. Only explicit mut does so.
+                    owner.Fields.Add(new Field(fieldName, type, publicMember, mutableField, mutableAccess, initial));
                     continue;
                 }
                 if (Current.Text == "constructor")
@@ -1947,7 +1949,8 @@ public static partial class OresStructuredParser
                     : Prefix();
             }
             finally { parsingAssignmentTarget = false; }
-            if (!place.Rebind && place.Path.Length != 0 && place.Binding is { Owns: true, Writable: false })
+            if (!place.Rebind && place.Path.Length != 0 &&
+                (place.ReadonlyIntermediate || place.Binding is { Owns: true, Writable: false }))
                 throw Error("MUTABILITY", "interior assignment requires writable referent authority");
             if (!place.Rebind)
                 throw Error("OWNERSHIP", "assignment requires a rebindable place");
@@ -2696,7 +2699,9 @@ public static partial class OresStructuredParser
                     MoveCode: field.Type.Owned && receiver.Path.Length == 0 &&
                         (receiver.Binding is { Owns: true } || inStateGuard && receiver.Binding is { Writable: true })
                             ? $"OwnedMove.Take(ref {code}{FieldIdentifier(member)})" : null,
-                    ReturnedFieldBorrow: receiver.ReturnedFieldBorrow);
+                    ReturnedFieldBorrow: receiver.ReturnedFieldBorrow,
+                    ReadonlyIntermediate: field.Rebind && receiver.Path.Length != 0 && !receiver.Writable &&
+                        receiver.Binding is { Writable: true });
             }
             return receiver;
         }
