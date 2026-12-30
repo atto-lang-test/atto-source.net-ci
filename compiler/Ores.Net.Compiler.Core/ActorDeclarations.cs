@@ -53,7 +53,7 @@ public sealed record ActorDeclarationSignatureTable(
 /// uniqueness and balanced source spans. Handler bodies remain opaque source
 /// slices; this API does NOT type-check, lower or execute them.
 /// </summary>
-public static class OresActorDeclarationParser
+public static partial class OresActorDeclarationParser
 {
     private const int MaxUtf8Bytes = 1_048_576;
     private const int MaxTokens = 100_000;

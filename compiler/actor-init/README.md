@@ -1,5 +1,17 @@
 # Experimental integer actor initialization
 
+## Backend integration
+
+The existing emit-actor-csharp command now compiles the snapshot fixture and an isolated variant directly through the actor lexer. The generated .NET 10 programs ran locally, including checked integer expressions, private state and startup before DATA. This profile accepts a fixed go message and one reply per actor. NativeAOT qualification is pending.
+
+Run from the checkout root.
+
+```sh
+bash compiler/actor-init/native.sh
+```
+
+## Initial experimental runner
+
 Generated C# uses ActorRuntime, a bootstrap turn, a readiness task and ActorNativeScalarState. The isolated variant selects ActorKind.Private.
 
 From the repository root, run these commands with Node.js.
