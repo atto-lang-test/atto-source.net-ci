@@ -126,7 +126,7 @@ public static partial class OresStructuredParser
             bool Constructor = false, bool Static = false, bool ExpressionBody = false,
             bool Suspend = false, string? ActorKey = null, bool SignatureOnly = false,
             bool ActorHook = false, bool StateRead = false, bool StateWrite = false, bool ActorHelper = false,
-            LifetimeSelector? NamedLifetime = null);
+            LifetimeSelector? NamedLifetime = null, ReturnedFieldLoan? FieldLoan = null);
         private sealed class Class(string name, string unit, bool isPublic, bool interfaceType = false, bool actorState = false)
         {
             internal string Name { get; } = name;
@@ -156,11 +156,12 @@ public static partial class OresStructuredParser
             internal HashSet<string> MovedProjections { get; } = new(StringComparer.Ordinal);
         }
 
-        internal sealed class Loan(Binding root, string path, bool mutable)
+        internal sealed class Loan(Binding root, string path, bool mutable, bool returnedField = false)
         {
             internal Binding Root { get; } = root;
             internal string Path { get; } = path;
             internal bool Mutable { get; } = mutable;
+            internal bool ReturnedField { get; } = returnedField;
             // Synthetic iteration and temporary call loans have no lexical
             // borrower. Their authority cannot expire via local liveness.
             internal Binding? Borrower { get; set; }
@@ -171,7 +172,7 @@ public static partial class OresStructuredParser
             bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
             bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false,
             bool RequiresImmediateAwait = false, bool IndependentScalarTimer = false, int ReportOwner = 0,
-            bool ExplicitBorrow = false);
+            bool ExplicitBorrow = false, bool ReturnedFieldBorrow = false);
 
         private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
@@ -604,6 +605,14 @@ public static partial class OresStructuredParser
             if (!constructor && !(actorHook && name == "init" && Current.Text is "using" or "{"))
             {
                 if (!Take(":")) Expect("->");
+                if (Take("Borrow"))
+                {
+                    Expect("<");
+                    NominalType referent = ReadType();
+                    Expect(">");
+                    return ReadReturnedFieldLoan(name, referent, parameters, owner, isPublic, routine,
+                        constructor, staticMethod, suspend, actorKey, signatureOnly);
+                }
                 result = ReadType();
             }
             // A suspended invocation needs a retained exclusive-loan proof.
@@ -917,6 +926,7 @@ public static partial class OresStructuredParser
             foreach (Parameter parameter in declaration.Parameters)
                 ValidateType(parameter.Type);
             ValidateLifetimeSelector(declaration);
+            ValidateReturnedFieldLoan(declaration);
         }
 
         private bool Frozen(Class owner) =>
@@ -1285,6 +1295,7 @@ public static partial class OresStructuredParser
             scopes.Clear();
             nextBinding = 0;
             localLoans.Clear();
+            returnedFieldLastMention = null;
             callLoans.Clear();
             loops.Clear();
             exceptionalFlows.Clear();
@@ -1346,6 +1357,11 @@ public static partial class OresStructuredParser
             if (declaration.NamedLifetime is { } selector)
             {
                 EmitLifetimeSelector(declaration, selector);
+                returns = true;
+            }
+            else if (declaration.FieldLoan is { } fieldLoan)
+            {
+                EmitReturnedFieldLoan(declaration, fieldLoan);
                 returns = true;
             }
             else if (declaration.ExpressionBody)
@@ -1558,6 +1574,7 @@ public static partial class OresStructuredParser
                 if (Current.Text.Length == 0) throw Error("SYNTAX", "unterminated statement block");
                 if (returns) throw Error("FLOW", "unreachable statement");
                 if (++emittedStatements > 32768) throw Error("LIMIT", "statement budget");
+                EndUnusedReturnedFieldLoans();
                 if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
                     throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
                 if (method.ActorKey is not null && Current.Text == "self" &&
@@ -1910,7 +1927,7 @@ public static partial class OresStructuredParser
                 if (writable) EnsureWritable(value);
                 else EnsureReadable(value);
             }
-            Loan? loan = borrowed && value.Binding is { } root ? new Loan(root, value.Path, writable) : null;
+            Loan? loan = borrowed && value.Binding is { } root ? ReturnedOrLexicalLoan(value, root, writable) : null;
             Binding binding = Bind(name, type, owner, mutable, writable, loan, value.ResponseFuture, value.ReportOwner);
             return $"{TypeCode(type)} {binding.Code} = {value.Code}";
         }
@@ -2065,7 +2082,8 @@ public static partial class OresStructuredParser
                         yes.Writable && no.Writable, Path: yes.Path,
                         BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture,
                         RequiresImmediateAwait: yes.RequiresImmediateAwait || no.RequiresImmediateAwait,
-                        ExplicitBorrow: yes.ExplicitBorrow && no.ExplicitBorrow);
+                        ExplicitBorrow: yes.ExplicitBorrow && no.ExplicitBorrow,
+                        ReturnedFieldBorrow: yes.ReturnedFieldBorrow || no.ReturnedFieldBorrow);
                 }
                 return left;
             }
@@ -2222,7 +2240,7 @@ public static partial class OresStructuredParser
                 if (writable) EnsureWritable(operand);
                 if (!writable) EnsureReadable(operand);
                 return new Value(operand.Type, Access.Borrow, operand.Code, operand.Binding, writable,
-                    Path: operand.Path, ExplicitBorrow: true);
+                    Path: operand.Path, ExplicitBorrow: true, ReturnedFieldBorrow: operand.ReturnedFieldBorrow);
             }
             if (Current.Text is "copy!" or "copy!!")
             {
@@ -2677,7 +2695,8 @@ public static partial class OresStructuredParser
                     receiver.Path + "." + field.Name,
                     MoveCode: field.Type.Owned && receiver.Path.Length == 0 &&
                         (receiver.Binding is { Owns: true } || inStateGuard && receiver.Binding is { Writable: true })
-                            ? $"OwnedMove.Take(ref {code}{FieldIdentifier(member)})" : null);
+                            ? $"OwnedMove.Take(ref {code}{FieldIdentifier(member)})" : null,
+                    ReturnedFieldBorrow: receiver.ReturnedFieldBorrow);
             }
             return receiver;
         }
@@ -2706,7 +2725,8 @@ public static partial class OresStructuredParser
             EnsureReadable(receiver);
             return new Value(element, element.Copy ? Access.Value : Access.Borrow,
                 $"{receiver.Code}.Get({indexCode})", receiver.Binding,
-                !element.Scalar && projection && receiver.Writable, Path: receiver.Path + "[]");
+                !element.Scalar && projection && receiver.Writable, Path: receiver.Path + "[]",
+                ReturnedFieldBorrow: receiver.ReturnedFieldBorrow);
         }
 
         private Value ArrayMember(Value receiver, string member)
@@ -2820,6 +2840,8 @@ public static partial class OresStructuredParser
 
         private Value Call(Method target, string receiver, Value? receiverValue)
         {
+            if (target.FieldLoan is { } fieldLoan)
+                return CallReturnedFieldLoan(target, fieldLoan);
             if (target.NamedLifetime is not null)
                 throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
             ValidateType(target.Result, allowVoid: true);

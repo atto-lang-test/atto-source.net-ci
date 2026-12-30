@@ -48,5 +48,40 @@ internal static class OwnedNominalLifetimeTests
         Reject(One, "val alias = borrow! mut x; return pick(flag, x, y).value;", "BORROW");
         Reject(One, "return pick(flag, x, y).value;", definition: Class.Replace("val int", "let int", StringComparison.Ordinal));
         Reject(One, "set pick(flag, x, y).value <- 1; return 42;", "OWNERSHIP");
+        ReturnedFieldLoans();
+    }
+
+    private static void ReturnedFieldLoans()
+    {
+        const string definitions = """
+            define class Child as pub let int value = 21; end
+            define class Parent as pub let mut Child child; end
+            fnc get_child(Parent p): Borrow<Child> { return p.child; }
+            fnc update(mut Parent p): void { set p.child.value <- p.child.value + 1; return; }
+            """;
+        string EmitField(string body, string? source = null) =>
+            OresStructuredParser.EmitOwnedNominalCSharp((source ?? definitions) +
+                "\npub fnc main(): int { val p = new Parent(new Child()); " + body + " }");
+        void RejectField(string body, string error, string? source = null)
+        {
+            try { EmitField(body, source); }
+            catch (FormatException e) when (e.Message.Contains("NET_NOMINAL_" + error + ":", StringComparison.Ordinal)) { return; }
+            throw new Exception("Expected returned field loan rejection for " + body);
+        }
+
+        EmitField("val view = get_child(p); val old = view.value; update(borrow! p); return old + p.child.value - 1;");
+        EmitField("val view = get_child(borrow! p); val alias = borrow! view; val old = alias.value; update(borrow! p); return old + p.child.value - 1;");
+        EmitField("return get_child(p).value + get_child(borrow! p).value;");
+        RejectField("val view = get_child(p); update(borrow! p); return view.value;", "BORROW");
+        RejectField("val view = get_child(p); val alias = borrow! view; update(borrow! p); return alias.value;", "BORROW");
+        RejectField("val view = get_child(p); val moved = take! p; return view.value;", "BORROW");
+        RejectField("val view = get_child(p); val owned = take! view; return owned.value;", "OWNERSHIP");
+        RejectField("val mut view = get_child(p); return view.value;", "BORROW");
+        RejectField("return get_child(p).value;", "LIFETIME", definitions.Replace(
+            "return p.child;", "return new Child();", StringComparison.Ordinal));
+        RejectField("return get_child(p).value;", "LIFETIME", definitions.Replace(
+            "get_child(Parent p)", "get_child(Parent p, Parent other)", StringComparison.Ordinal));
+        RejectField("return get_child(p).value;", "LIFETIME", definitions.Replace(
+            "fnc get_child", "pub fnc get_child", StringComparison.Ordinal));
     }
 }
