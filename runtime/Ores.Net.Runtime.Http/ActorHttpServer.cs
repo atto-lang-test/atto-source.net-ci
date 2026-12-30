@@ -80,6 +80,9 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private int _active, _peakActive;
     private readonly SemaphoreSlim _admission;
     private readonly SemaphoreSlim _connections;
+    private readonly SemaphoreSlim _retirementWaitSlots;
+    private readonly int _retirementWaitCapacity;
+    private int _peakRetirementWaiters;
     private readonly SemaphoreSlim _rejections = new(16, 16);
     private readonly CancellationTokenSource _stopping = new();
     private readonly object _stopGate = new();
@@ -108,6 +111,8 @@ public sealed class ActorHttpServer : IAsyncDisposable
         // Reserve before binding so accepted operations can always retire.
         _scheduler = actors.CreateHostContinuationScheduler(4 * (options.MaxRequests + 16) + 8);
         _admission = new SemaphoreSlim(options.MaxRequests, options.MaxRequests);
+        _retirementWaitCapacity = Math.Min(options.MaxRequests, 16);
+        _retirementWaitSlots = new SemaphoreSlim(_retirementWaitCapacity, _retirementWaitCapacity);
         int connections = Math.Min(4095, checked(options.MaxRequests * 2 + 16));
         _connections = new SemaphoreSlim(connections, connections);
         _listener = new Socket(options.Address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
@@ -121,7 +126,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
         }
         catch
         {
-            _listener.Dispose(); _admission.Dispose(); _connections.Dispose(); _rejections.Dispose(); _stopping.Dispose(); _scheduler.Dispose();
+            _listener.Dispose(); _admission.Dispose(); _retirementWaitSlots.Dispose(); _connections.Dispose(); _rejections.Dispose(); _stopping.Dispose(); _scheduler.Dispose();
             throw;
         }
     }
@@ -132,6 +137,8 @@ public sealed class ActorHttpServer : IAsyncDisposable
     public long Rejected => Interlocked.Read(ref _rejected);
     public long Completed => Interlocked.Read(ref _completed);
     public long RetirementAdmissionWaits => Interlocked.Read(ref _retirementAdmissionWaits);
+    public int RetirementAdmissionWaiters => _retirementWaitCapacity - _retirementWaitSlots.CurrentCount;
+    public int PeakRetirementAdmissionWaiters => Volatile.Read(ref _peakRetirementWaiters);
     public int PeakActive => Volatile.Read(ref _peakActive);
 
     private async Task<bool> TryAdmissionAsync()
@@ -166,24 +173,40 @@ public sealed class ActorHttpServer : IAsyncDisposable
 
     private async Task<bool> WaitForRetirementAdmissionAsync()
     {
-        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
-        SocketReadinessReactor.Watch? deadline = _reactor.TryTimer(RetirementAdmissionGrace, outcome =>
+        // At most min(MaxRequests, 16) existing connections can hold this
+        // short wait, and each retains its existing connection admission.
+        // Refuse before allocating a timer or cancellation registration.
+        if (!await _retirementWaitSlots.WaitAsync(0)) return await _admission.WaitAsync(0);
+        int active = RetirementAdmissionWaiters;
+        int previous = Volatile.Read(ref _peakRetirementWaiters);
+        while (active > previous)
         {
-            // The waiter's continuation is admitted to the same carrier
-            // scheduler. The readiness callback itself runs no guest code.
-            if (outcome == SocketReadiness.Cancelled) return;
-            try { waiting.Cancel(); }
-            catch (ObjectDisposedException) { }
-        });
-        if (deadline is null) return await _admission.WaitAsync(0);
-        Interlocked.Increment(ref _retirementAdmissionWaits);
+            int observed = Interlocked.CompareExchange(ref _peakRetirementWaiters, active, previous);
+            if (observed == previous) break;
+            previous = observed;
+        }
         try
         {
-            await _admission.WaitAsync(waiting.Token);
-            return true;
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+            SocketReadinessReactor.Watch? deadline = _reactor.TryTimer(RetirementAdmissionGrace, outcome =>
+            {
+                // The waiter's continuation is admitted to the same carrier
+                // scheduler. The readiness callback itself runs no guest code.
+                if (outcome == SocketReadiness.Cancelled) return;
+                try { waiting.Cancel(); }
+                catch (ObjectDisposedException) { }
+            });
+            if (deadline is null) return await _admission.WaitAsync(0);
+            Interlocked.Increment(ref _retirementAdmissionWaits);
+            try
+            {
+                await _admission.WaitAsync(waiting.Token);
+                return true;
+            }
+            catch (OperationCanceledException) when (waiting.IsCancellationRequested) { return false; }
+            finally { _reactor.Cancel(deadline); }
         }
-        catch (OperationCanceledException) when (waiting.IsCancellationRequested) { return false; }
-        finally { _reactor.Cancel(deadline); }
+        finally { _retirementWaitSlots.Release(); }
     }
 
     public static Task<ActorHttpServer> StartAsync(ActorRuntime actors,
@@ -594,7 +617,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 if (_retirementFailure is not null)
                     throw new InvalidOperationException("HTTP retirement failed", _retirementFailure);
             }
-            finally { _stopping.Dispose(); _admission.Dispose(); _connections.Dispose(); _rejections.Dispose(); _scheduler.Dispose(); }
+            finally { _stopping.Dispose(); _admission.Dispose(); _retirementWaitSlots.Dispose(); _connections.Dispose(); _rejections.Dispose(); _scheduler.Dispose(); }
         }
     }
 }
