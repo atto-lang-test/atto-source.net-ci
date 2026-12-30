@@ -42,6 +42,7 @@ public sealed partial class OresVmHost
         public ulong Id { get; }
         internal ulong Epoch { get; }
         internal ActorMailbox Mailbox { get; }
+        internal ActorSpawnQuotaGate.Permit SpawnPermit { get; init; }
         // Bytes queued in this mailbox, charged to the tenant and host quotas.
         internal long QueuedBytes;
         internal int QueuedRecords;
@@ -166,6 +167,22 @@ public sealed partial class OresVmHost
     // slab page on first allocation, here and to ActorArenaBudget.Process.
     private readonly ActorArenaBudget _actorHeapBudget;
 
+    private readonly ActorSpawnQuotaGate? _spawnQuota;
+    private readonly int _stackBytesPerReceive;
+
+    // Optional shared admission policy. Stack bytes are a logical allowance per
+    // live receive. The native heap and queued mail retain their physical limits.
+    public OresVmHost(ActorSpawnQuotaGate spawnQuota, int stackBytesPerReceive,
+        int maxTenants = 32, long maxQueuedMailBytes = 256L * 1024 * 1024,
+        long maxActorHeapBytes = 256L * 1024 * 1024, int maxQueuedMailRecords = DefaultHostMailRecords)
+        : this(maxTenants, maxQueuedMailBytes, maxActorHeapBytes, maxQueuedMailRecords)
+    {
+        ArgumentNullException.ThrowIfNull(spawnQuota);
+        if (stackBytesPerReceive <= 0) throw new ArgumentOutOfRangeException(nameof(stackBytesPerReceive));
+        _spawnQuota = spawnQuota;
+        _stackBytesPerReceive = stackBytesPerReceive;
+    }
+
     public OresVmHost(int maxTenants = 32, long maxQueuedMailBytes = 256L * 1024 * 1024,
         long maxActorHeapBytes = 256L * 1024 * 1024)
         : this(maxTenants, maxQueuedMailBytes, maxActorHeapBytes, DefaultHostMailRecords) { }
@@ -283,19 +300,40 @@ public sealed partial class OresVmHost
             // Every actor incarnation owns exactly one heap, opened here, bound
             // to (id, epoch) and retired with the actor (atto-spec ch. 27 s. 1).
             ulong epoch = s.NextActorEpoch;
-            var heap = new AttoActorStateHeap(_actorHeapBudget);
-            ActorTicket actor;
+            const int messages = 1024, bytes = 4 * ActorMailbox.MaxMessageBytes;
+            int receives = serial ? 1 : maxLiveReceives;
+            var permit = _spawnQuota?.Reserve(new ActorSpawnQuotaGate.Charge(
+                AttoActorStateHeap.HeapBytes, (ulong)_stackBytesPerReceive * (ulong)receives,
+                bytes, messages)) ?? default;
+            AttoActorStateHeap? heap = null;
+            ActorMailbox? mailbox = null;
+            ActorSpawnQuotaGate.InitLease? init = null;
             try {
-                // Existing byte-copy mailbox enforces ActorRef capability and queue caps.
-                actor = new ActorTicket(handle, id, epoch, new ActorMailbox(id), heap, serial ? 1 : maxLiveReceives);
+                init = _spawnQuota?.BeginInit(permit);
+                heap = new AttoActorStateHeap(_actorHeapBudget);
+                mailbox = new ActorMailbox(id, messages, bytes);
+                var actor = new ActorTicket(handle, id, epoch, mailbox, heap, receives)
+                    { SpawnPermit = permit };
+                if (init is { } lease) {
+                    bool ready = _spawnQuota!.CompleteInit(lease, true);
+                    init = null;
+                    if (!ready) throw new InvalidOperationException("spawn retired during registration");
+                }
+                s.Actors.Add(id, actor);
+                try { s.PinsByActor.Add(actor, 0); }
+                catch { s.Actors.Remove(id); throw; }
+                s.NextActorEpoch++;
+                return actor;
             } catch {
-                heap.Retire();
+                mailbox?.Dispose();
+                heap?.Retire();
+                if (_spawnQuota != null) {
+                    if (init is { } failed) _spawnQuota.CompleteInit(failed, false);
+                    _spawnQuota.Retire(permit);
+                    _spawnQuota.ReleaseAfterQuiescence(permit);
+                }
                 throw;
             }
-            s.NextActorEpoch++;
-            s.Actors.Add(id, actor);
-            s.PinsByActor.Add(actor, 0);
-            return actor;
         }
     }
 
@@ -727,6 +765,8 @@ public sealed partial class OresVmHost
             actor.Heap.Retire();
             s.PinsByActor.Remove(actor);
             s.Actors.Remove(actor.Id);
+            _spawnQuota?.Retire(actor.SpawnPermit);
+            _spawnQuota?.ReleaseAfterQuiescence(actor.SpawnPermit);
             // Publish only after host retirement, into the pre-reserved record.
             // No DATA capacity, mailbox send, or guest callback is involved.
             CloseSupervisorTerminalWait(actor);

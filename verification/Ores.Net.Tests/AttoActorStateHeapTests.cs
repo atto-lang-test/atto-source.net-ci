@@ -21,8 +21,47 @@ internal static class AttoActorStateHeapTests
         throw new Exception("actor state heap: not refused: " + label);
     }
 
+    private static void SharedAdmission()
+    {
+        const ulong mail = 4UL * ActorMailbox.MaxMessageBytes;
+        var unit = new ActorSpawnQuotaGate.Charge(4096, 256, mail, 1024);
+        var limit = new ActorSpawnQuotaGate.Charge(8192, 512, mail * 2, 2048);
+        var gate = new ActorSpawnQuotaGate(limit, 4, 1);
+        var host = new OresVmHost(gate, 256);
+        var peer = new OresVmHost(gate, 256);
+        var a = host.CreateTrustedTenantVm("tenant-a");
+        var b = peer.CreateTrustedTenantVm("tenant-b");
+        host.Start(a);
+        peer.Start(b);
+        var parent = host.RegisterActor(a, 1, serial: true);
+        Require(gate.Usage == unit, "serial charge");
+        Refused(() => host.RegisterSupervisedActor(a, parent, 2, false, 2), "parallel stack charge");
+        Require(gate.Usage == unit && host.Snapshot(a).Actors == 1, "denial is atomic");
+        var child = host.RegisterSupervisedActor(a, parent, 2, serial: true);
+        host.ConfigureActorState(a, child, new[] { new OresVmHost.ActorStateField(Kind.Int64, 42) });
+        var pin = host.PinResource(a, child);
+        Refused(() => host.RetireActor(a, child), "live pin");
+        Refused(() => host.RetireActor(a, parent), "live supervisor debt");
+        Refused(() => peer.RegisterActor(b, 1, true), "cross-host quota");
+        Require(gate.Usage == limit && peer.Snapshot(b).Actors == 0, "no partial peer");
+        host.RetireResource(a, child, pin);
+        host.RetireFaultedActor(a, child);
+        Require(gate.Usage == unit && host.ActorHeapReservedBytes == 0, "scrub before refund");
+        Require(host.TryTakeSupervisorTerminal(a, parent, out var notice) &&
+            notice.ChildId == 2 && notice.Outcome == OresVmHost.SupervisorTerminalKind.Faulted,
+            "supervisor terminal after failed admission and retry");
+        var next = peer.RegisterActor(b, 1, true);
+        Refused(() => host.RetireActor(a, child), "stale child cannot refund successor");
+        Require(gate.Usage == limit, "successor charge preserved");
+        host.RetireActor(a, parent);
+        peer.RetireActor(b, next);
+        Require(gate.Usage == default, "shared gate drains");
+        Console.WriteLine("VM_SPAWN_QUOTA_PASS");
+    }
+
     public static void Run()
     {
+        SharedAdmission();
         HeapContract();
         HostMigrationKeepsOnePage();
         Console.WriteLine("PASS AttoActorStateHeapTests: 32-bit slab state, reuse fenced, one page through migration, exact charge and refund");
