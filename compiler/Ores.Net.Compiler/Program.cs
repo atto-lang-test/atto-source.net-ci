@@ -18,6 +18,9 @@ if (launcherCheck)
     args = new[] { "check", args[2] };
 }
 
+if (args.Length > 0 && args[0] == "--machine-v1")
+    return MachineV1.Run(args);
+
 // Explicit bounded Array source emission; no default-mode fallback.
 if (args.Length > 0 && args[0] == "emit-growing-array-host-backed-v1")
 {

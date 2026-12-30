@@ -189,8 +189,7 @@ public static partial class OresParser
             if (token.Text == "protocol" && tokens.Count > 0 &&
                 (tokens[^1].Text == "define" ||
                  (tokens[^1].Text == "pub" && tokens.Count > 1 && tokens[^2].Text == "define")))
-                throw new FormatException(
-                    $"E_PROTOCOL_RUNTIME_UNSUPPORTED: typed protocol authority and correlated reply lowering are not verified in .NET NativeAOT at offset {token.Offset}");
+                throw new UnarySessionPreflight(() => lexer.Read().Text, token.Offset).Denial();
             tokens.Add(token);
             // Multiple actor forward signatures and file namespace headers
             // require an actual nominal actor linker and NativeAOT CIL actor

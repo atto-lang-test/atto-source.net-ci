@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse
 import re
+import os
 import hashlib
 import subprocess
 from tempfile import TemporaryDirectory
@@ -101,13 +102,47 @@ def verify(compiler, mode, native, extra):
             else:
                 run(["dotnet", "build", project, "-c", "Release", *extra], timeout=600)
                 cmd = ["dotnet", work / "bin/Release/net10.0/Guest.dll"]
+            for cap in ("0", "9", "01", "+1", "1 ", "bad", ""):
+                denied = subprocess.run(cmd, capture_output=True, timeout=30,
+                                        env={**os.environ, "ATTO_WORKERS_MAX_CHILDREN": cap})
+                if (denied.returncode, denied.stdout, denied.stderr) != (1, b"", b"E_SPAWN_POLICY\n"):
+                    raise RuntimeError((cap, denied))
             result = run(cmd, timeout=30)
             if result.stdout != expected or result.stderr.decode().splitlines() != [
-                f"{mode} ready", "sent", "output", "done"
+                ("ready Serial" if mode == "serial" else "ready Concurrent"), "sent", "output", "done"
             ]:
                 raise RuntimeError((path, result))
             print(mode, path.name, expected.decode(), result.stderr.decode().splitlines(), flush=True)
             cs.unlink()
+
+
+def reject_invalid_siblings(compiler):
+    original = (HERE / "siblings.atto").read_text()
+    with TemporaryDirectory() as td:
+        path = Path(td) / "bad.atto"
+        cs = Path(td) / "bad.cs"
+        for before, after in [
+            ("val second =", "val first ="),
+            ("val intermediate =", "val second ="),
+            ("val result =", "val intermediate ="),
+            ("second.get_ready()", "first.get_ready()"),
+            ("second.send(intermediate.value)", "first.send(intermediate.value)"),
+            ("second.send(intermediate.value)", "second.send(result.value)"),
+            ("second.outputs", "first.outputs"),
+            ("write(result.value)", "write(intermediate.value)"),
+            ("second.get_done()", "first.get_done()"),
+            ("supervisor = workers", "supervisor = first"),
+            (" with { supervisor = workers; }", ""),
+            ("28", "9223372036854775800"),
+            ("+ 7", "+ -9223372036854775808"),
+        ]:
+            if original.count(before) != 1:
+                raise ValueError(before)
+            path.write_text(original.replace(before, after))
+            failure = run([*compiler, "emit-csharp", path, "--out", cs], False)
+            if failure.returncode != 1 or b"oresnet:" not in failure.stderr or cs.exists():
+                raise RuntimeError((before, failure))
+    print("Invalid sibling forwarding and ownership rejected", flush=True)
 
 
 if __name__ == "__main__":
@@ -119,5 +154,7 @@ if __name__ == "__main__":
     command = [opts.compiler.resolve()]
     if opts.compiler.suffix == ".dll":
         command.insert(0, "dotnet")
+    os.environ["ATTO_WORKERS_MAX_CHILDREN"] = "1"
+    reject_invalid_siblings(command)
     for mode in ([opts.mode] if opts.mode else HASHES):
         verify(command, mode, opts.native, extra)

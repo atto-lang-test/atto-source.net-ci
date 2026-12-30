@@ -398,8 +398,7 @@ public static partial class OresStructuredParser
             if (token.Text == "protocol" && tokens.Count > 0 &&
                 (tokens[^1].Text == "define" ||
                  (tokens[^1].Text == "pub" && tokens.Count > 1 && tokens[^2].Text == "define")))
-                throw new FormatException(
-                    $"E_PROTOCOL_RUNTIME_UNSUPPORTED: typed protocol authority and correlated reply lowering are not verified in .NET NativeAOT at offset {token.Offset}");
+                throw new UnarySessionPreflight(() => lexer.Read().Text, token.Offset).Denial();
             // Probe only direct top-level nominal struct declaration headers.
             // Expression-level with retains its original lexical gate.
             if (braceDepth == 0 && token.Text == "struct" && tokens.Count >= 3 &&
