@@ -1,60 +1,84 @@
 using System.Runtime.InteropServices;
+using System.Net.Sockets;
 
 namespace Ores.Net.Runtime;
 
-/// <summary>Trusted process-owned POSIX output capability. The owner maintains
+/// <summary>Trusted process-owned POSIX descriptor capability. The owner maintains
 /// nonblocking mode until its shared-reactor registrations have retired.</summary>
-internal sealed unsafe partial class PosixOutputDescriptor : IDisposable
+internal sealed unsafe partial class PosixProcessDescriptor : IDisposable
 {
     private const int GetFlags = 3, SetFlags = 4;
-    private const short Out = 0x004, Error = 0x008, Hangup = 0x010, Invalid = 0x020;
+    private const short In = 0x001, Out = 0x004, Error = 0x008, Hangup = 0x010, Invalid = 0x020;
     private readonly int _descriptor;
     private readonly int _originalFlags;
     private readonly int _nonblocking;
+    internal SelectMode Direction { get; }
     private bool _disposed;
 
-    internal PosixOutputDescriptor(int descriptor)
+    internal PosixProcessDescriptor(int descriptor, SelectMode direction)
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
             throw new PlatformNotSupportedException("POSIX process descriptor readiness");
+        if (direction is not (SelectMode.SelectRead or SelectMode.SelectWrite))
+            throw new ArgumentOutOfRangeException(nameof(direction));
         _descriptor = descriptor;
+        Direction = direction;
         _nonblocking = OperatingSystem.IsMacOS() ? 0x0004 : 0x0800;
         _originalFlags = Fcntl(descriptor, GetFlags, 0);
         if (_originalFlags < 0 || Fcntl(descriptor, SetFlags, _originalFlags | _nonblocking) != 0)
-            throw new IOException("Unable to configure process output descriptor for readiness");
+            throw new IOException("Unable to configure process descriptor for readiness");
         int configured = Fcntl(descriptor, GetFlags, 0);
         if (configured < 0 || (configured & _nonblocking) == 0)
         {
             Fcntl(descriptor, SetFlags, _originalFlags);
-            throw new IOException("Unable to verify process output descriptor mode");
+            throw new IOException("Unable to verify process descriptor mode");
         }
     }
 
-    internal SocketReadiness ProbeWrite()
+    internal SocketReadiness ProbeReadiness()
     {
         if (_disposed) return SocketReadiness.Closed;
-        PollEntry descriptor = new() { Descriptor = _descriptor, Events = Out };
+        short events = Direction == SelectMode.SelectRead ? In : Out;
+        PollEntry descriptor = new() { Descriptor = _descriptor, Events = events };
         int status = Poll(&descriptor, 1, 0);
         if (status < 0) return Marshal.GetLastPInvokeError() == 4
             ? SocketReadiness.Retry : SocketReadiness.Failed;
-        if ((descriptor.Returned & (Error | Hangup | Invalid)) != 0) return SocketReadiness.Failed;
-        return (descriptor.Returned & Out) != 0 ? SocketReadiness.Ready : SocketReadiness.Retry;
+        if ((descriptor.Returned & (Error | Invalid)) != 0) return SocketReadiness.Failed;
+        if ((descriptor.Returned & Hangup) != 0)
+            return Direction == SelectMode.SelectRead ? SocketReadiness.Ready : SocketReadiness.Failed;
+        return (descriptor.Returned & events) != 0 ? SocketReadiness.Ready : SocketReadiness.Retry;
     }
 
     internal (SocketReadiness State, int Count) WriteReady(ReadOnlySpan<byte> bytes)
     {
-        if (_disposed) return (SocketReadiness.Closed, 0);
-        int flags = Fcntl(_descriptor, GetFlags, 0);
-        if (flags < 0 || (flags & _nonblocking) == 0)
-            return (SocketReadiness.Failed, 0);
+        SocketReadiness mode = ValidateMode(SelectMode.SelectWrite);
+        if (mode != SocketReadiness.Ready) return (mode, 0);
         fixed (byte* data = bytes)
-        {
-            nint written = Write(_descriptor, data, (nuint)bytes.Length);
-            if (written >= 0) return (SocketReadiness.Ready, checked((int)written));
-            int error = Marshal.GetLastPInvokeError();
-            return error is 4 or 11 or 35
-                ? (SocketReadiness.Retry, 0) : (SocketReadiness.Failed, 0);
-        }
+            return TransferResult(Write(_descriptor, data, (nuint)bytes.Length));
+    }
+
+    internal (SocketReadiness State, int Count) ReadReady(Span<byte> bytes)
+    {
+        SocketReadiness mode = ValidateMode(SelectMode.SelectRead);
+        if (mode != SocketReadiness.Ready) return (mode, 0);
+        fixed (byte* data = bytes)
+            return TransferResult(Read(_descriptor, data, (nuint)bytes.Length));
+    }
+
+    private SocketReadiness ValidateMode(SelectMode direction)
+    {
+        if (_disposed) return SocketReadiness.Closed;
+        if (Direction != direction) return SocketReadiness.Failed;
+        int flags = Fcntl(_descriptor, GetFlags, 0);
+        return flags >= 0 && (flags & _nonblocking) != 0 ? SocketReadiness.Ready : SocketReadiness.Failed;
+    }
+
+    private static (SocketReadiness State, int Count) TransferResult(nint count)
+    {
+        if (count >= 0) return (SocketReadiness.Ready, checked((int)count));
+        int error = Marshal.GetLastPInvokeError();
+        return error is 4 or 11 or 35
+            ? (SocketReadiness.Retry, 0) : (SocketReadiness.Failed, 0);
     }
 
     public void Dispose()
@@ -91,4 +115,6 @@ internal sealed unsafe partial class PosixOutputDescriptor : IDisposable
     private static partial int Poll(PollEntry* entries, nuint count, int timeoutMilliseconds);
     [LibraryImport("libc", EntryPoint = "write", SetLastError = true)]
     private static partial nint Write(int descriptor, byte* data, nuint count);
+    [LibraryImport("libc", EntryPoint = "read", SetLastError = true)]
+    private static partial nint Read(int descriptor, byte* data, nuint count);
 }

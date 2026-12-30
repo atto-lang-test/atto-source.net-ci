@@ -1363,7 +1363,7 @@ public static partial class OresStructuredParser
                     index++;
                 if (word == "nb" && StaticSelectAdmission.FollowedByRetiredSelect(source, index))
                     throw StaticSelectAdmission.Retired(offset);
-                if (word == "select" &&
+                if (!ownedNominal && word == "select" &&
                     StaticSelectAdmission.FollowedByStaticSelect(source, offset))
                     throw StaticSelectAdmission.Unsupported(offset);
                 // Ownership spelling is recognized from lexical tokens, not
@@ -1762,6 +1762,11 @@ public static partial class OresStructuredParser
                         if (Current.Text.Length == 0) throw Error("import namespace requires manifest-verified multi-file package linker");
                         selector += "." + Current.Text;
                         index++;
+                        if (selector == "std.db" && Take("."))
+                        {
+                            selector += "." + Current.Text;
+                            index++;
+                        }
                     }
                     string? canonical = selector switch
                     {
@@ -1773,9 +1778,10 @@ public static partial class OresStructuredParser
                     if (canonical is null)
                     {
                         string[] parts = selector.Split('.');
-                        if (parts.Length == 2 && (parts[0] is "core" or "alloc" or "std") && parts[1] == selected)
+                        if ((parts.Length == 2 || selector == "std.db.sqlite") &&
+                            (parts[0] is "core" or "alloc" or "std") && parts[^1] == selected)
                         {
-                            string path = "atto." + parts[0] + "/" + parts[1];
+                            string path = "atto." + parts[0] + "/" + string.Join('/', parts.Skip(1));
                             // The same bundled registry authenticates both
                             // the namespace view and the historical module view.
                             if (OresSourceModuleCompiler.ResolveLayered(path) is not null)

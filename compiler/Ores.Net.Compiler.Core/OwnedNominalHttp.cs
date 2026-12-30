@@ -697,14 +697,14 @@ public static partial class OresStructuredParser
         {
             if (method!.Constructor) RequireCompleteConstructor();
             Expect("{");
-            Dictionary<Binding, bool> before = LiveBindings();
+            Dictionary<Binding, BindingLiveness> before = LiveBindings();
             Line(indentation, "try");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
             bool successReturns = Statements(indentation + 1, "}");
             Expect("}");
             LeaveScope();
-            Dictionary<Binding, bool> afterSuccess = LiveBindings();
+            Dictionary<Binding, BindingLiveness> afterSuccess = LiveBindings();
             Line(indentation, "}");
             Expect("catch");
             Expect("(");

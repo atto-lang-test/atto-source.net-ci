@@ -90,6 +90,10 @@ public static class OresSourceModuleCompiler
             // Exact atto-common-source 5848329e allocation String source.
             ["alloc/string"] = ("alloc", "Atto.Lib.Alloc.String", "d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47"),
             ["core/html_text_width_v1"] = ("core", "Atto.Lib.Core.HtmlTextWidthV1", "5269bef3fc9214df54da131d68ca681ec1f531f0aeb4c4d0eb56d4d1ee5d0459"),
+            // Exact atto-common-source fe680e47 text-object JSON source.
+            ["std/json_text_object"] = ("std", "Atto.Lib.Std.JsonTextObject", "15dc738ffc789b0884ff8d4895e542d6f6e299125f8096ae48d188a38f4ab8f2"),
+            ["std/fs"] = ("std", "Atto.Lib.Std.NativeFs", "900fa1ad8244dd24a13208a0b0fcbd9e1f87aa86fd4d11af9fb0157748d01b70"),
+            ["std/db/sqlite"] = ("std", "Atto.Lib.Std.NativeSqlite", "9dd8934d6b0366e7d49eec36d5677da7d998c602abe3c0ef6502c581b2b474ba"),
         };
     private static readonly HashSet<string> V1Catalog = new(StringComparer.Ordinal)
     {
@@ -114,7 +118,8 @@ public static class OresSourceModuleCompiler
         string layer = root.Replace("atto.", "", StringComparison.Ordinal).TrimEnd('/');
         string unit = specifier[root.Length..];
         if (unit.EndsWith(".atto", StringComparison.Ordinal)) unit = unit[..^5];
-        bool valid = unit.Length is > 0 and <= 64 && unit[0] is >= 'a' and <= 'z' &&
+        bool valid = layer == "std" && unit == "db/sqlite" ||
+            unit.Length is > 0 and <= 64 && unit[0] is >= 'a' and <= 'z' &&
             unit.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_');
         string key = layer + "/" + unit;
         if (key is "alloc/budget_growth_v2" or "std/html_text_width_v1") key = "core/" + unit;

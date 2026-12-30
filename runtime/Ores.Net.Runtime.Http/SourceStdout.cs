@@ -10,7 +10,8 @@ namespace Ores.Net.Runtime.Http;
 /// Drain retains partial writes until the reactor completes each suffix.</summary>
 internal sealed class SourceStdout : IAsyncDisposable
 {
-    private const int MaximumRecordBytes = 65_536;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private readonly int _maximumRecordBytes;
     private readonly Channel<byte[]> _records = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
     {
         FullMode = BoundedChannelFullMode.Wait,
@@ -19,16 +20,19 @@ internal sealed class SourceStdout : IAsyncDisposable
     });
     private readonly SocketReadinessReactor _reactor;
     private readonly HostContinuationScheduler _scheduler;
-    private readonly PosixOutputDescriptor _descriptor;
+    private readonly PosixProcessDescriptor _descriptor;
     private readonly Task _drain;
     private readonly CancellationTokenSource _drainDeadline = new();
     internal Task Completion => _drain;
 
-    internal SourceStdout(SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
+    internal SourceStdout(SocketReadinessReactor reactor, HostContinuationScheduler scheduler, int descriptor = 1,
+        int maximumRecordBytes = 65_536)
     {
+        if (maximumRecordBytes is < 1 or > 1_048_577) throw new ArgumentOutOfRangeException(nameof(maximumRecordBytes));
+        _maximumRecordBytes = maximumRecordBytes;
         _reactor = reactor;
         _scheduler = scheduler;
-        _descriptor = new PosixOutputDescriptor(1);
+        _descriptor = new PosixProcessDescriptor(descriptor, System.Net.Sockets.SelectMode.SelectWrite);
         try { _drain = scheduler.Run(DrainAsync); }
         catch { _descriptor.Dispose(); throw; }
     }
@@ -36,9 +40,9 @@ internal sealed class SourceStdout : IAsyncDisposable
     internal Task WriteLineAsync(string text, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(text);
-        if (Encoding.UTF8.GetByteCount(text) >= MaximumRecordBytes)
-            throw new IOException("Source stdout record exceeds bounded admission");
-        byte[] record = Encoding.UTF8.GetBytes(text + "\n");
+        if (StrictUtf8.GetByteCount(text) >= _maximumRecordBytes)
+            throw new IOException("Source output record exceeds bounded admission");
+        byte[] record = StrictUtf8.GetBytes(text + "\n");
         // Register admission before leaving the caller's turn. The channel
         // holds the pending record until its exact admission or cancellation.
         // No new physical thread or continuation is needed for immediate
@@ -79,14 +83,14 @@ internal sealed class SourceStdout : IAsyncDisposable
                     {
                         var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(
                             TaskCreationOptions.RunContinuationsAsynchronously);
-                        var watch = _reactor.TryWriteOutput(_descriptor, remaining,
+                        var watch = _reactor.TryWriteOutput(_descriptor, remaining[..Math.Min(65_536, remaining.Length)],
                             (state, count) => completion.TrySetResult((state, count)));
-                        if (watch is null) throw new IOException("Source stdout readiness admission exhausted");
+                        if (watch is null) throw new IOException("Source output readiness admission exhausted");
                         using var deadline = _drainDeadline.Token.Register(() => _reactor.Cancel(watch));
                         var result = await completion.Task;
                         if (result.State == SocketReadiness.Retry) continue;
                         if (result.State != SocketReadiness.Ready || result.Count <= 0)
-                            throw new IOException("Source stdout physical write failed");
+                            throw new IOException("Source output physical write failed");
                         remaining = remaining[result.Count..];
                     }
                 }

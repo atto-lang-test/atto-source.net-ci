@@ -16,15 +16,38 @@ public sealed class SourceHttpEnvironment
     private static readonly AsyncLocal<SourceHttpEnvironment?> CurrentEnvironment = new();
     private readonly ActorRuntime _runtime;
     private readonly SourceStdout _stdout;
+    private readonly SourceStdout? _stderr;
     private readonly HostContinuationScheduler _scheduler;
+    private readonly SocketReadinessReactor _reactor;
+    private readonly CancellationTokenSource _rootCancellation;
+    private readonly object _inputGate = new();
+    private SourceLineInput? _stdin;
+    private readonly List<IDisposable> _processResources = [];
+    private readonly Dictionary<long, SourceSelectPlan> _staticSelections = [];
     private readonly List<SourceHttpListener> _listeners = [];
     private readonly object _listenerGate = new();
     private int _stopping;
 
-    private SourceHttpEnvironment(ActorRuntime runtime, SourceStdout stdout, HostContinuationScheduler scheduler)
-    { _runtime = runtime; _stdout = stdout; _scheduler = scheduler; }
+    private SourceHttpEnvironment(ActorRuntime runtime, SourceStdout stdout, SourceStdout? stderr,
+        HostContinuationScheduler scheduler, SocketReadinessReactor reactor, CancellationTokenSource rootCancellation)
+    {
+        _runtime = runtime; _stdout = stdout; _stderr = stderr; _scheduler = scheduler;
+        _reactor = reactor; _rootCancellation = rootCancellation;
+    }
 
-    public static async Task RunAsync(Func<Task> main)
+    public static Task RunAsync(Func<Task> main) => RunCoreAsync(main, processIo: false);
+
+    public static Task RunAsync(Func<Task> main, bool processIo) => RunCoreAsync(main, processIo);
+
+    public static async Task<long> RunProcessAsync(Func<Task<long>> main)
+    {
+        ArgumentNullException.ThrowIfNull(main);
+        long result = 0;
+        bool terminated = await RunCoreAsync(async () => { result = await main(); }, processIo: true);
+        return terminated ? 143L : result;
+    }
+
+    private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo)
     {
         ArgumentNullException.ThrowIfNull(main);
         int? configuredCarriers = ReadConfiguredCarriers();
@@ -46,15 +69,20 @@ public sealed class SourceHttpEnvironment
         });
         using var scheduler = runtime.CreateHostContinuationScheduler(32);
         using var outputScheduler = runtime.CreateHostContinuationScheduler(8192);
-        await using var stdout = new SourceStdout(reactor, outputScheduler);
-        var environment = new SourceHttpEnvironment(runtime, stdout, scheduler);
+        await using var stdout = new SourceStdout(reactor, outputScheduler,
+            maximumRecordBytes: processIo ? 1_048_577 : 65_536);
+        await using var stderr = processIo ? new SourceStdout(reactor, outputScheduler, 2) : null;
+        using var rootCancellation = new CancellationTokenSource();
+        var environment = new SourceHttpEnvironment(runtime, stdout, stderr, scheduler, reactor, rootCancellation);
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int terminated = 0;
         // The OS signal publisher only publishes an event. The root
         // supervisor's carrier continuation owns listener cancellation and
         // physical retirement, just as it does for normal source shutdown.
         using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
         {
             context.Cancel = true;
+            Volatile.Write(ref terminated, 1);
             signal.TrySetResult();
         });
         Task mainTask = scheduler.Run(async () =>
@@ -72,12 +100,32 @@ public sealed class SourceHttpEnvironment
         });
         Task monitor = scheduler.Run(async () =>
         {
-            Task outcome = await Task.WhenAny(mainTask, signal.Task, stdout.Completion);
+            Task outcome = stderr is null
+                ? await Task.WhenAny(mainTask, signal.Task, stdout.Completion)
+                : await Task.WhenAny(mainTask, signal.Task, stdout.Completion, stderr.Completion);
             if (outcome != mainTask)
                 await environment.StopListenersAsync();
         });
         try { await mainTask.ConfigureAwait(false); }
-        finally { await monitor.ConfigureAwait(false); }
+        finally
+        {
+            try { await monitor.ConfigureAwait(false); }
+            finally
+            {
+                ExceptionDispatchInfo? failure = null;
+                foreach (IDisposable resource in environment._processResources.AsEnumerable().Reverse())
+                {
+                    try { resource.Dispose(); }
+                    catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+                }
+                try
+                {
+                    if (environment._stdin is not null) await environment._stdin.DisposeAsync().ConfigureAwait(false);
+                }
+                finally { failure?.Throw(); }
+            }
+        }
+        return Volatile.Read(ref terminated) != 0;
     }
 
     private static int? ReadConfiguredCarriers()
@@ -95,11 +143,13 @@ public sealed class SourceHttpEnvironment
     private async Task StopListenersAsync()
     {
         SourceHttpListener[] listeners;
+        bool firstStop;
         lock (_listenerGate)
         {
-            Volatile.Write(ref _stopping, 1);
+            firstStop = Interlocked.Exchange(ref _stopping, 1) == 0;
             listeners = _listeners.ToArray();
         }
+        if (firstStop) _rootCancellation.Cancel();
         foreach (SourceHttpListener listener in listeners)
             await listener.DisposeAsync();
     }
@@ -109,6 +159,76 @@ public sealed class SourceHttpEnvironment
     public static Task PrintAsync(string text, SourceHttpMail? mail = null) =>
         (mail?.Output ?? CurrentEnvironment.Value?._stdout ??
             throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? default);
+
+    public static Task ErrorLineAsync(string text) =>
+        (CurrentEnvironment.Value?._stderr ?? throw new InvalidOperationException("stderr requires process I/O authority"))
+            .WriteLineAsync(text, default);
+
+    public static async Task<SourceLineOutcome> ReadLineAsync()
+    {
+        var environment = CurrentProcess();
+        try
+        {
+            var outcome = await environment.GetInput().ReadAsync(environment._rootCancellation.Token);
+            environment._rootCancellation.Token.ThrowIfCancellationRequested();
+            return outcome;
+        }
+        catch (IOException failure) { return new SourceLineOutcome(null, new SourceIoError(3, failure.Message)); }
+    }
+
+    private static SourceHttpEnvironment CurrentProcess() => CurrentEnvironment.Value ??
+        throw new InvalidOperationException("Operation requires the source root process context");
+
+    private SourceLineInput GetInput()
+    {
+        lock (_inputGate) return _stdin ??= new SourceLineInput(_reactor);
+    }
+
+    public static SourceSelectCase StdinReadCase() => new(CurrentProcess().GetInput());
+
+    public static SourceSelectPlan CreateSelectPlan(params SourceSelectCase[] cases)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        SourceSelectPlan plan = SourceSelectPlan.FromList(cases);
+        environment._processResources.Add(plan);
+        return plan;
+    }
+
+    public static async Task<SourceSelectedLine> SelectLineAsync(SourceSelectPlan plan)
+    {
+        CancellationToken cancellation = CurrentProcess()._rootCancellation.Token;
+        SourceSelectedLine outcome = await plan.SelectAsync(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        return outcome;
+    }
+
+    public static Task<SourceSelectedLine> SelectLineAsync(long site, params SourceSelectCase[] cases)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        if (!environment._staticSelections.TryGetValue(site, out SourceSelectPlan? plan))
+        {
+            plan = CreateSelectPlan(cases);
+            environment._staticSelections.Add(site, plan);
+        }
+        else if (!plan.Matches(cases)) throw new InvalidOperationException("Static selection endpoint identity changed");
+        return SelectLineAsync(plan);
+    }
+
+    public static SourceOperation<SourceTextTail, SourceIoError> OpenTextTail(string path, long window)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        var result = SourceTextTail.Open(path, window, environment._reactor);
+        if (result.Error is null) environment._processResources.Add(result.Value);
+        return result;
+    }
+
+    public static SourceOperation<SourceSqliteConnection, SourceDbError> OpenSqliteReadonly(string path)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        var result = SourceSqliteConnection.Open(path);
+        if (result.Error is null) environment._processResources.Add(result.Value);
+        return result;
+    }
 
     public static SourceContextAwait Await(Task task, SourceHttpMail? mail) => new(task, mail);
     public static SourceContextAwait<T> Await<T>(Task<T> task, SourceHttpMail? mail) => new(task, mail);
