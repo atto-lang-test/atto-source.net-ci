@@ -3,6 +3,7 @@
 
 import argparse
 import http.client
+import importlib.util
 import queue
 import signal
 import threading
@@ -181,6 +182,12 @@ def main():
     verify_signal_shutdown(binaries["examples/render.atto"], "/page?name=signal",
                            out / "render-sigterm.log", "SPIN_RENDER_READY")
     verify_carrier_configuration(spin, env, binaries["examples/mixed.atto"], out)
+    if os.name == "posix":
+        receipt_script = Path(__file__).resolve().parent / "verify-scheduler-receipt-native-aot.py"
+        spec = importlib.util.spec_from_file_location("scheduler_receipt", receipt_script)
+        receipt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(receipt)
+        receipt.execute(binaries["examples/mixed.atto"], out, spin=True)
 
 
 if __name__ == "__main__":

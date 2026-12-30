@@ -1,0 +1,58 @@
+define actor SharedProbe as
+  suspends checkpoint(): int {
+    rt cooperate;
+    return 1;
+  }
+  suspends receive(ActorMail<String> mail): void {
+    val request = http.claim(mail.value);
+    await sleep(2ms);
+    val int checkpoint = self.checkpoint();
+    if checkpoint == 1 do
+      request.set_header("X-Work-Verified", "1");
+    fi
+    await request.respond(200, "text/plain", "shared");
+    self.end();
+    return;
+  }
+end
+
+define isolated actor IsolatedProbe as
+  suspends checkpoint(): int {
+    rt cooperate;
+    return 1;
+  }
+  suspends receive(ActorMail<String> mail): void {
+    val request = http.claim(mail.value);
+    await sleep(2ms);
+    val int checkpoint = self.checkpoint();
+    if checkpoint == 1 do
+      request.set_header("X-Work-Verified", "1");
+    fi
+    await request.respond(200, "text/plain", "isolated");
+    self.end();
+    return;
+  }
+end
+
+pub susp fnc main(): void {
+  val shared = http.handler("SharedProbe");
+  val isolated = http.handler("IsolatedProbe");
+  val server = http.listen("127.0.0.1", 0, 32, 1024, 5000);
+  stdio.println(server.port);
+  loop {
+    val request = await server.accept();
+    if request.target eq "/shared" do
+      shared.dispatch(borrow! request);
+    elif request.target eq "/isolated" do
+      isolated.dispatch(borrow! request);
+    elif request.target eq "/__fail" do
+      await request.respond(200, "text/plain", "failing");
+      panic! new Error("GUEST RECEIPT FAILURE");
+    else
+      await request.respond(200, "text/plain", "stopping");
+      break;
+    fi
+  }
+  await server.shutdown(1000);
+  return;
+}

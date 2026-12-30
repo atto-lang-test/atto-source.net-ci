@@ -75,41 +75,109 @@ public sealed class SourceHttpEnvironment
         bool split = control is not null || shared is not null || isolated is not null;
         if (split && (control is null || shared is null || isolated is null || legacy is not null))
             throw new InvalidOperationException("Split scheduling requires ATTO_CONTROL_CARRIERS, ATTO_SHARED_CARRIERS and ATTO_ISOLATED_CARRIERS without ATTO_ROOT_CARRIERS");
-        using var receipt = SourceSchedulerReceipt.OpenConfigured();
-        using var reactor = new SocketReadinessReactor(4096);
-        var runtime = new ActorRuntime(new ActorRuntimeOptions
-        {
-            MaxActors = 4096,
-            ActorPersistentBytes = 2 * 1024 * 1024,
-            ActorScratchBytes = 4096,
-            DemandBackedActorHeaps = true,
-            Dispatcher = new ActorDispatcherOptions
-            {
-                ControlWorkers = control,
-                SharedWorkers = shared ?? legacy ?? defaults.SharedWorkers,
-                PrivateWorkers = isolated ?? legacy ?? defaults.PrivateWorkers,
-                CaptureTopology = receipt is not null,
-                SharedReactor = reactor,
-                QueueCapacityPerDomain = 8192
-            }
-        });
-        ActorDispatchTopology? startup = receipt is null ? null : runtime.CaptureDispatchTopology();
-        bool completed = false;
+        // Experimental trusted split profile uses the common 64-carrier
+        // aggregate launcher bound; legacy and embedding options are unchanged.
+        if (split && control!.Value + shared!.Value + isolated!.Value > 64)
+            throw new InvalidOperationException("Split carrier counts must total at most 64");
+        string? receiptPath = SourceSchedulerReceipt.ConfiguredPath(split);
+        var reactor = new SocketReadinessReactor(4096);
+        ActorRuntime runtime;
         try
         {
-            bool terminated = await RunHostedAsync(main, processIo, outboundHttp, tcpNetwork, runtime, reactor).ConfigureAwait(false);
-            completed = true;
-            return terminated;
+            runtime = new ActorRuntime(new ActorRuntimeOptions
+            {
+                MaxActors = 4096,
+                ActorPersistentBytes = 2 * 1024 * 1024,
+                ActorScratchBytes = 4096,
+                DemandBackedActorHeaps = true,
+                Dispatcher = new ActorDispatcherOptions
+                {
+                    ControlWorkers = control,
+                    SharedWorkers = shared ?? legacy ?? defaults.SharedWorkers,
+                    PrivateWorkers = isolated ?? legacy ?? defaults.PrivateWorkers,
+                    CaptureTopology = receiptPath is not null,
+                    SharedReactor = reactor,
+                    QueueCapacityPerDomain = 8192
+                }
+            });
         }
+        catch
+        {
+            try { reactor.Dispose(); }
+            catch (Exception failure)
+            {
+                await SourceSchedulerReceipt.ReportFailureAsync("runtime startup cleanup", failure).ConfigureAwait(false);
+            }
+            throw;
+        }
+        SourceSchedulerReceipt? receipt = null;
+        ActorDispatchTopology? startup = null;
+        ExceptionDispatchInfo? guestFailure = null, retirementFailure = null;
+        bool completed = false, terminated = false, runtimeDisposed = false, reactorDisposed = false;
+        try
+        {
+            // Open only after runtime construction so a failed startup cannot
+            // strand an empty diagnostic file. A rejected output path is a
+            // launcher configuration error; no guest main has run yet.
+            if (receiptPath is not null)
+            {
+                receipt = SourceSchedulerReceipt.Open(receiptPath);
+                try { startup = runtime.CaptureDispatchTopology(); }
+                catch (Exception failure)
+                {
+                    await SourceSchedulerReceipt.ReportFailureAsync("startup capture", failure).ConfigureAwait(false);
+                }
+            }
+            terminated = await RunHostedAsync(main, processIo, outboundHttp, tcpNetwork, runtime, reactor).ConfigureAwait(false);
+            completed = true;
+        }
+        catch (Exception failure) { guestFailure = ExceptionDispatchInfo.Capture(failure); }
         finally
         {
-            // All provider schedulers have retired before the runtime joins
-            // its domain carriers. Capture final physical counts only then.
-            runtime.Dispose();
+            // All provider schedulers retire before the runtime joins its
+            // carriers. A diagnostic failure may never replace the original
+            // guest or physical retirement failure.
+            try { runtime.Dispose(); runtimeDisposed = true; }
+            catch (Exception failure) { retirementFailure = ExceptionDispatchInfo.Capture(failure); }
+            // The host owns the reactor only after the carrier join. A failed
+            // join is not permission to free a poller that may still be live.
+            if (runtimeDisposed)
+            {
+                try { reactor.Dispose(); reactorDisposed = true; }
+                catch (Exception failure) { retirementFailure = ExceptionDispatchInfo.Capture(failure); }
+            }
             if (receipt is not null)
-                await receipt.WriteAsync(startup!, runtime.CaptureDispatchTopology(), completed,
-                    runtime.LiveActors, reactor.PendingCount, reactor.Failure).ConfigureAwait(false);
+            {
+                try
+                {
+                    await receipt.WriteAsync(startup, runtime.CaptureDispatchTopology(), completed, runtimeDisposed,
+                        reactorDisposed, runtime.LiveActors, reactor.PendingCount,
+                        reactor.Failure ?? runtime.SharedReactorFailure, retirementFailure?.SourceException)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception failure)
+                {
+                    await SourceSchedulerReceipt.ReportFailureAsync("write or final capture", failure).ConfigureAwait(false);
+                }
+                finally
+                {
+                    try { receipt.Dispose(); }
+                    catch (Exception failure)
+                    {
+                        await SourceSchedulerReceipt.ReportFailureAsync("close", failure).ConfigureAwait(false);
+                    }
+                }
+            }
         }
+        if (guestFailure is not null)
+        {
+            // Both failures are observable; the original guest failure wins.
+            if (retirementFailure is not null)
+                await SourceSchedulerReceipt.ReportFailureAsync("runtime retirement", retirementFailure.SourceException).ConfigureAwait(false);
+            guestFailure.Throw();
+        }
+        retirementFailure?.Throw();
+        return terminated;
     }
 
     private static async Task<bool> RunHostedAsync(Func<Task> main, bool processIo, bool outboundHttp,
