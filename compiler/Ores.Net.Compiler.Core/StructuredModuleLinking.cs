@@ -80,11 +80,11 @@ public static class OresSourceModuleCompiler
         new Dictionary<string, (string, string, string)>(StringComparer.Ordinal)
         {
             ["core/num"] = ("core", "Atto.Lib.Core.Num", "42b0adc66e34c44918538e71b3b6de935ee2c48e0b047ac443191db35614e1e3"),
-            ["core/cmp"] = ("core", "Atto.Lib.Core.Cmp", "798cc7fd12f6e679ed4c7bf6876c8685bd8c59f0168c06d8fdb0883a3b05dafe"),
+            ["core/cmp"] = ("core", "Atto.Lib.Core.Cmp", "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d"),
             ["core/mem"] = ("core", "Atto.Lib.Core.Mem", "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4"),
-            ["core/byte_budget"] = ("core", "Atto.Lib.Core.ByteBudget", "862f0393fab9df148f376cc84ed27e10cf68082a8899e2ba67e600d561e3b31a"),
+            ["core/byte_budget"] = ("core", "Atto.Lib.Core.ByteBudget", "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876"),
             ["alloc/capacity_plan"] = ("alloc", "Atto.Lib.Alloc.CapacityPlan", "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428"),
-            ["std/stream_watermarks"] = ("std", "Atto.Lib.Std.StreamWatermarks", "e68572c4e9af518416894bcdae6cad20bed7f9d464793f84be795e8901f60eae"),
+            ["std/stream_watermarks"] = ("std", "Atto.Lib.Std.StreamWatermarks", "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41"),
             ["core/utf8_width_v1"] = ("core", "Atto.Lib.Core.Utf8WidthV1", "eb6ec2e83eac3d07a798fb49e4e6c8dd09e2af104d1d9ea733d2ef17b67683bf"),
             ["core/budget_growth_v2"] = ("core", "Atto.Lib.Core.BudgetGrowthV2", "5d5d6baf82a03f6f46864f3bd461ed24a00b854d0f349606b817af7f3f86eba7"),
             // Exact atto-common-source 5848329e allocation String source.

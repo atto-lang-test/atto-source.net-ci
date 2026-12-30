@@ -44,11 +44,11 @@ internal static class AttoLibrariesV1SelfTest
     private static readonly Dictionary<string, string> PinnedLayeredSources = new(StringComparer.Ordinal)
     {
         ["@atto.core/num.atto"] = "42b0adc66e34c44918538e71b3b6de935ee2c48e0b047ac443191db35614e1e3",
-        ["@atto.core/cmp.atto"] = "798cc7fd12f6e679ed4c7bf6876c8685bd8c59f0168c06d8fdb0883a3b05dafe",
+        ["@atto.core/cmp.atto"] = "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d",
         ["@atto.core/mem.atto"] = "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4",
-        ["@atto.core/byte_budget.atto"] = "862f0393fab9df148f376cc84ed27e10cf68082a8899e2ba67e600d561e3b31a",
+        ["@atto.core/byte_budget.atto"] = "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876",
         ["@atto.alloc/capacity_plan.atto"] = "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428",
-        ["@atto.std/stream_watermarks.atto"] = "e68572c4e9af518416894bcdae6cad20bed7f9d464793f84be795e8901f60eae"
+        ["@atto.std/stream_watermarks.atto"] = "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41"
     };
 
     private static void VerifyLayeredWitnesses(string name, SourceModuleCompilation compiled)
