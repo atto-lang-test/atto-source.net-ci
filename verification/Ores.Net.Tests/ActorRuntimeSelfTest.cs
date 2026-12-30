@@ -97,6 +97,32 @@ internal static class ActorRuntimeSelfTest
         var done = peer.ObserveTermination(successor);
         peer.Stop(successor);
         Require(done.Wait(TimeSpan.FromSeconds(5)) && gate.Usage == default, "replacement refunded");
+        using var borrowed = new ActorRuntime(Options(quota: gate, nativeSlotBytes: 16));
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var busy = borrowed.SpawnBorrowed(ActorKind.Private, (_, payload) =>
+        {
+            if (payload.Length == 1 && payload[0] == 42) entered.Set();
+            if (!resume.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+        });
+        var idle = borrowed.ObserveTermination(busy);
+        try
+        {
+            borrowed.Send(busy, new byte[] { 42 });
+            Require(entered.Wait(TimeSpan.FromSeconds(5)), "borrowed turn started");
+            borrowed.Stop(busy);
+            Require(gate.Usage == charge && !idle.IsCompleted, "active turn retains quota");
+        }
+        finally { resume.Set(); }
+        Require(idle.Wait(TimeSpan.FromSeconds(5)) && gate.Usage == default &&
+            borrowed.NativeReservedBytes == 0, "native mailbox and turn refunded");
+
+        var fault = peer.Spawn(ActorKind.Shared, (_, _) => throw new Exception("synthetic fault"));
+        var failed = peer.ObserveTermination(fault);
+        peer.Send(fault, new byte[] { 1 });
+        Require(WaitUntil(() => failed.IsCompleted) && failed.IsFaulted &&
+            failed.Exception!.InnerException is InvalidOperationException &&
+            gate.Usage == default, "fault releases quota before notification");
         Console.WriteLine("ACTOR_SPAWN_PHYSICAL_QUOTA_PASS");
     }
 
@@ -947,7 +973,8 @@ internal static class ActorRuntimeSelfTest
 
     private static ActorRuntimeOptions Options(
         int ioBytes = 64 * 1024 * 1024, int ioRecords = 65_536,
-        ActorSpawnQuotaGate? quota = null, long nativeBytes = 1024 * 1024) => new()
+        ActorSpawnQuotaGate? quota = null, long nativeBytes = 1024 * 1024,
+        int nativeSlotBytes = 0) => new()
     {
         MaxIoQueuedBytes = ioBytes,
         MaxIoQueuedRecords = ioRecords,
@@ -960,6 +987,7 @@ internal static class ActorRuntimeSelfTest
         ActorMaxAllocations = 64,
         ActorMaxLifetimePins = 16,
         ActorMaxReadLoans = 16,
+        NativeMailboxSlotBytes = nativeSlotBytes,
         SpawnQuota = quota,
         NativeBudgetBytes = nativeBytes,
         Dispatcher = new ActorDispatcherOptions
