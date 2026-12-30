@@ -394,6 +394,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                         !mail.Span.SequenceEqual(responseTicket))
                         throw new InvalidOperationException("Invalid HTTP response continuation");
                     resumed = true;
+                    _actors.RecordActorWake(context);
                     (incarnation ?? endpoint).AfterResponse!(context, _actors);
                     return;
                 }

@@ -10,6 +10,7 @@ internal static class ActorDispatchDomainsSelfTest
         IdleReactorCarrierReentersPollWithoutLaneDelay();
         RealReadinessAndActorDataUseTheSameCarrier();
         RealTcpAcceptReadWriteUseTheSameCarrier();
+        SplitControlSharedAndIsolatedCarriers();
         var options = new ActorDispatcherOptions
         {
             PrivateWorkers = 2,
@@ -105,6 +106,95 @@ internal static class ActorDispatchDomainsSelfTest
 
         Console.WriteLine(
             "PASS .NET three lazy actor dispatch domains with no per-actor pools");
+    }
+
+    private static void SplitControlSharedAndIsolatedCarriers()
+    {
+        using var reactor = new SocketReadinessReactor(16);
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = 16,
+            Dispatcher = new ActorDispatcherOptions
+            {
+                ControlWorkers = 2, SharedWorkers = 3, PrivateWorkers = 4,
+                UntrustedWorkers = 1, QueueCapacityPerDomain = 32,
+                SharedReactor = reactor, CaptureTopology = true
+            }
+        });
+        using var root = runtime.CreateHostContinuationScheduler(16);
+        using var entered = new CountdownEvent(9);
+        using var release = new ManualResetEventSlim();
+        var names = new System.Collections.Concurrent.ConcurrentDictionary<int, string>();
+        void Hold(string prefix)
+        {
+            string name = Thread.CurrentThread.Name ?? "";
+            Require(name.StartsWith(prefix, StringComparison.Ordinal), "work migrated across execution domains");
+            Require(!Thread.CurrentThread.IsThreadPoolThread, "guest work entered the CLR threadpool");
+            Require(names.TryAdd(Environment.CurrentManagedThreadId, name), "physical carrier reused while held");
+            entered.Signal();
+            Require(release.Wait(TimeSpan.FromSeconds(10)), "split domain test release deadline");
+        }
+        var rootTasks = new List<Task>();
+        var actors = new List<ActorRef>();
+        try
+        {
+            for (int index = 0; index < 2; ++index)
+                rootTasks.Add(root.Run(() => { Hold("ores-net-control-"); return Task.CompletedTask; }));
+            for (int index = 0; index < 3; ++index)
+            {
+                ActorRef actor = runtime.Spawn(ActorKind.Shared, (_, _) => Hold("ores-net-shared-"));
+                actors.Add(actor);
+                runtime.Send(actor, ReadOnlySpan<byte>.Empty);
+            }
+            for (int index = 0; index < 4; ++index)
+            {
+                ActorRef actor = runtime.Spawn(ActorKind.Private, (_, _) => Hold("ores-net-private-"));
+                actors.Add(actor);
+                runtime.Send(actor, ReadOnlySpan<byte>.Empty);
+            }
+            Require(entered.Wait(TimeSpan.FromSeconds(5)), "all independently sized physical carriers entered");
+            ActorDispatchTopology active = runtime.CaptureDispatchTopology();
+            Require(active.Control?.Started == 2 && active.Control.Running == 2 &&
+                active.Shared.Started == 3 && active.Shared.Running == 3 &&
+                active.Isolated.Started == 4 && active.Isolated.Running == 4 &&
+                active.Untrusted.Started == 0 && names.Count == 9,
+                "2/3/4 independently active root/shared/private carriers");
+        }
+        finally { release.Set(); }
+        Require(Task.WaitAll(rootTasks.ToArray(), TimeSpan.FromSeconds(5)), "control turns retired");
+        foreach (ActorRef actor in actors) runtime.Stop(actor);
+        Require(SpinWait.SpinUntil(() => runtime.LiveActors == 0, TimeSpan.FromSeconds(5)), "actors physically retired");
+
+        var timer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int pollCarrier = 0, resumeCarrier = 0;
+        Task resumed = root.Run(async () =>
+        {
+            Require(reactor.TryTimer(TimeSpan.FromMilliseconds(10), outcome =>
+            {
+                Require(outcome == SocketReadiness.Ready, "control timer readiness");
+                pollCarrier = Environment.CurrentManagedThreadId;
+                timer.TrySetResult();
+            }) is not null, "control timer admitted");
+            await timer.Task;
+            resumeCarrier = Environment.CurrentManagedThreadId;
+            Require(Thread.CurrentThread.Name?.StartsWith("ores-net-control-", StringComparison.Ordinal) == true,
+                "root wake must resume on its own control domain");
+        });
+        Require(resumed.Wait(TimeSpan.FromSeconds(5)), "control timer continuation completed");
+        Require(names[pollCarrier].StartsWith("ores-net-control-", StringComparison.Ordinal) &&
+            names[resumeCarrier].StartsWith("ores-net-control-", StringComparison.Ordinal),
+            "poll and continuation run on existing control carriers");
+        Require(SpinWait.SpinUntil(() => reactor.PendingCount == 0, TimeSpan.FromSeconds(5)), "control reactor drained");
+        root.Dispose();
+        runtime.Dispose();
+        ActorDispatchTopology final = runtime.CaptureDispatchTopology();
+        Require(final.Control is { WorkItems: > 0, IoPolls: > 0, Running: 0, Queued: 0 } &&
+            final.Shared is { WorkItems: 3, IoPolls: 0, Running: 0, Queued: 0 } &&
+            final.Isolated is { WorkItems: 4, IoPolls: 0, Running: 0, Queued: 0 } &&
+            final.Control.ActorWorkItems == 0 && final.Shared.HostWorkItems == 0 &&
+            final.Isolated.HostWorkItems == 0 && runtime.StartedCarrierThreads == 9,
+            "disjoint physical execution accounting and joined lanes");
+        Console.WriteLine("PASS .NET split control/shared/coarse isolated physical carriers 2/3/4 and control-owned reactor");
     }
 
     private static void DisposalWaitsForEveryActiveDomain()

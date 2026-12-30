@@ -8,8 +8,8 @@ using System.Threading.Channels;
 namespace Ores.Net.Runtime.Http;
 
 /// <summary>Compiler-bound root HTTP capability. The root's awaits and
-/// main continuation execute on the same shared carrier scheduler as the
-/// HTTP transport. No request routing or application response is supplied
+/// main continuation execute on the authorized host carrier domain with the
+/// HTTP transport. Actor DATA remains on its owning execution pool. No request routing or application response is supplied
 /// by this host adapter.</summary>
 public sealed class SourceHttpEnvironment
 {
@@ -67,10 +67,17 @@ public sealed class SourceHttpEnvironment
     private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false, bool tcpNetwork = false)
     {
         ArgumentNullException.ThrowIfNull(main);
-        int? configuredCarriers = ReadConfiguredCarriers();
         var defaults = new ActorDispatcherOptions();
+        int? legacy = ReadConfiguredCarriers("ATTO_ROOT_CARRIERS");
+        int? control = ReadConfiguredCarriers("ATTO_CONTROL_CARRIERS");
+        int? shared = ReadConfiguredCarriers("ATTO_SHARED_CARRIERS");
+        int? isolated = ReadConfiguredCarriers("ATTO_ISOLATED_CARRIERS");
+        bool split = control is not null || shared is not null || isolated is not null;
+        if (split && (control is null || shared is null || isolated is null || legacy is not null))
+            throw new InvalidOperationException("Split scheduling requires ATTO_CONTROL_CARRIERS, ATTO_SHARED_CARRIERS and ATTO_ISOLATED_CARRIERS without ATTO_ROOT_CARRIERS");
+        using var receipt = SourceSchedulerReceipt.OpenConfigured();
         using var reactor = new SocketReadinessReactor(4096);
-        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        var runtime = new ActorRuntime(new ActorRuntimeOptions
         {
             MaxActors = 4096,
             ActorPersistentBytes = 2 * 1024 * 1024,
@@ -78,12 +85,36 @@ public sealed class SourceHttpEnvironment
             DemandBackedActorHeaps = true,
             Dispatcher = new ActorDispatcherOptions
             {
-                SharedWorkers = configuredCarriers ?? defaults.SharedWorkers,
-                PrivateWorkers = configuredCarriers ?? defaults.PrivateWorkers,
+                ControlWorkers = control,
+                SharedWorkers = shared ?? legacy ?? defaults.SharedWorkers,
+                PrivateWorkers = isolated ?? legacy ?? defaults.PrivateWorkers,
+                CaptureTopology = receipt is not null,
                 SharedReactor = reactor,
                 QueueCapacityPerDomain = 8192
             }
         });
+        ActorDispatchTopology? startup = receipt is null ? null : runtime.CaptureDispatchTopology();
+        bool completed = false;
+        try
+        {
+            bool terminated = await RunHostedAsync(main, processIo, outboundHttp, tcpNetwork, runtime, reactor).ConfigureAwait(false);
+            completed = true;
+            return terminated;
+        }
+        finally
+        {
+            // All provider schedulers have retired before the runtime joins
+            // its domain carriers. Capture final physical counts only then.
+            runtime.Dispose();
+            if (receipt is not null)
+                await receipt.WriteAsync(startup!, runtime.CaptureDispatchTopology(), completed,
+                    runtime.LiveActors, reactor.PendingCount, reactor.Failure).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> RunHostedAsync(Func<Task> main, bool processIo, bool outboundHttp,
+        bool tcpNetwork, ActorRuntime runtime, SocketReadinessReactor reactor)
+    {
         using var scheduler = runtime.CreateHostContinuationScheduler(tcpNetwork ? 1024 : 32);
         using var outputScheduler = runtime.CreateHostContinuationScheduler(8192);
         await using var stdout = new SourceStdout(reactor, outputScheduler,
@@ -158,9 +189,8 @@ public sealed class SourceHttpEnvironment
         return Volatile.Read(ref terminated) != 0;
     }
 
-    private static int? ReadConfiguredCarriers()
+    private static int? ReadConfiguredCarriers(string variable)
     {
-        const string variable = "ATTO_ROOT_CARRIERS";
         string? configured = Environment.GetEnvironmentVariable(variable);
         if (configured is null)
             return null;

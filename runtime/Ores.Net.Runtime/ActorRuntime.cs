@@ -423,9 +423,9 @@ public sealed class ActorContext
 /// Serial actor runtime integrating bounded mailbox transport, one actor-owned
 /// unmanaged arena per actor, and the three runtime-wide execution domains.
 ///
-/// CONTROL does not own a carrier pool. Stop/fault is published by changing the
-/// actor cell's control state and the already-scheduled actor-domain token
-/// performs finalization after the current physical turn.
+/// Trusted stop/fault publication changes the actor cell's control state;
+/// its actor-domain token performs finalization after the current physical
+/// turn. Root/provider continuations may use a distinct control pool.
 /// </summary>
 public sealed class ActorRuntime : IDisposable
 {
@@ -570,6 +570,7 @@ public sealed class ActorRuntime : IDisposable
     public long CompletedIoTurns => Interlocked.Read(ref _completedIoTurns);
     public long FaultedTurns => Interlocked.Read(ref _faultedTurns);
     public int StartedCarrierThreads => _domains.TotalStartedWorkers;
+    public ActorDispatchTopology CaptureDispatchTopology() => _domains.CaptureTopology();
     public Exception? SharedReactorFailure => _domains.SharedReactorFailure;
     /// <summary>Host-only socket readiness capability already bound to this
     /// runtime's carrier pool. Consumers must retire their registrations before
@@ -920,6 +921,12 @@ public sealed class ActorRuntime : IDisposable
     // bounded mailbox admission, not a socket send or asynchronous offload.
     internal void PostHostMessage(ActorRef actor, ReadOnlySpan<byte> payload = default) =>
         Send(actor, payload);
+
+    internal void RecordActorWake(ActorContext context)
+    {
+        context.ValidateActiveTurn();
+        _domains.RecordActorWake(context.Kind);
+    }
 
     public void Dispose()
     {

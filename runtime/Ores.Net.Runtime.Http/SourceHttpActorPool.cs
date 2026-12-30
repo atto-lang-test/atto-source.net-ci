@@ -221,6 +221,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         Invocation invocation = delivery.Invocation;
         try
         {
+            if (delivery.Phase != Phase.Initial) _runtime.RecordActorWake(context);
             switch (delivery.Phase)
             {
                 case Phase.Initial:
