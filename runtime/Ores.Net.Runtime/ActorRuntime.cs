@@ -538,6 +538,18 @@ public sealed class ActorRuntime : IDisposable
     public long FaultedTurns => Interlocked.Read(ref _faultedTurns);
     public int StartedCarrierThreads => _domains.TotalStartedWorkers;
     public Exception? SharedReactorFailure => _domains.SharedReactorFailure;
+    /// <summary>Host-only socket readiness capability already bound to this
+    /// runtime's carrier pool. Consumers must retire their registrations before
+    /// disposing either the runtime or its externally owned reactor.</summary>
+    public SocketReadinessReactor? SharedSocketReactor => _options.Dispatcher.SharedReactor as SocketReadinessReactor;
+
+    /// <summary>Reserved host async continuations run on existing shared
+    /// carriers, including when ordinary actor-turn admission is saturated.
+    /// A provider must reserve for its maximum admitted operations and drain
+    /// the scheduler before disposal; guest code cannot acquire this capability.</summary>
+    public HostContinuationScheduler CreateHostContinuationScheduler(int reservation) =>
+        _domains.CreateHostScheduler(reservation);
+
 
     public ActorRef Spawn(ActorKind kind, ActorMessageHandler handler) =>
         SpawnCore(kind, handler, null);

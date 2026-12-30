@@ -4,6 +4,7 @@ using Ores.Net.Runtime;
 using Ores.Net.Runtime.Http;
 using Oreslang.Generated;
 
+using var reactor = new SocketReadinessReactor(256);
 using var actors = new ActorRuntime(new ActorRuntimeOptions
 {
     MaxActors = 48,
@@ -13,7 +14,7 @@ using var actors = new ActorRuntime(new ActorRuntimeOptions
     Dispatcher = new ActorDispatcherOptions
     {
         SharedWorkers = 2, PrivateWorkers = 2, UntrustedWorkers = 1,
-        QueueCapacityPerDomain = 64
+        QueueCapacityPerDomain = 64, SharedReactor = reactor
     }
 });
 var resumed = new ConcurrentDictionary<ActorRef, ActorKind>();

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Ores.Net.Runtime;
 using Ores.Net.Runtime.Http;
@@ -20,12 +21,13 @@ static async Task Until(Func<bool> condition, Func<string>? describe = null)
     }
 }
 
+using var reactor = new SocketReadinessReactor(256);
 using var actors = new ActorRuntime(new ActorRuntimeOptions
 {
     MaxActors = 32, ActorPersistentBytes = 4096, ActorScratchBytes = 1024,
     NativeBudgetBytes = 1024 * 1024, ActorMaxLifetimePins = 1,
     Dispatcher = new ActorDispatcherOptions
-    { PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1, QueueCapacityPerDomain = 32 }
+    { PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1, QueueCapacityPerDomain = 32, SharedReactor = reactor }
 });
 var ids = new ConcurrentDictionary<ulong, bool>();
 ActorHttpExchange? retained = null;
@@ -37,7 +39,11 @@ void Resume(ActorContext context, ActorRuntime runtime)
     Interlocked.Increment(ref responseContinuations);
     runtime.Stop(context.Self);
 }
-ActorHttpEndpoint Resolve(string method, string path) => new(
+ActorHttpEndpoint Resolve(string method, string path)
+{
+    Require(ActorDispatchDomains.CurrentLane >= 0 &&
+        TaskScheduler.Current is HostContinuationScheduler, "HTTP routing admitted on shared carrier");
+    return new(
     path == "/private" ? ActorKind.Private : ActorKind.Shared,
     (context, exchange) =>
     {
@@ -119,8 +125,9 @@ ActorHttpEndpoint Resolve(string method, string path) => new(
         AfterResponse = path is "/resume" or "/fault" or "/oversized-response" or "/timeout"
             ? Resume : null
     };
+}
 
-// Kestrel HTTP does not imply an actor-owned, generation-fenced WebSocket
+// TCP HTTP does not imply an actor-owned, generation-fenced WebSocket
 // guest transport. Unsupported options must be denied before a port is bound.
 foreach (var (upgrade, live) in new[] { (true, false), (false, true), (true, true) })
 {
@@ -137,6 +144,62 @@ foreach (var (upgrade, live) in new[] { (true, false), (false, true), (true, tru
 }
 await using var server = await ActorHttpServer.StartAsync(actors, Resolve,
     new ActorHttpServerOptions { MaxRequests = 16, MaxBodyBytes = 1024, MaxResponseBytes = 1024, RequestTimeout = TimeSpan.FromSeconds(2) });
+// Exercise the provider directly from raw sockets, in addition to HttpClient.
+// The framing checks use the existing actor routes and cannot pass if an
+// invalid duplicate or conflicting framing reaches the guest.
+async Task<string> RawAsync(string request)
+{
+    using var peer = new TcpClient();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    await peer.ConnectAsync(IPAddress.Loopback, server.Address.Port, deadline.Token);
+    using NetworkStream stream = peer.GetStream();
+    byte[] wire = Encoding.ASCII.GetBytes(request);
+    // Fragmented headers/body test the reactor's partial-read state.
+    foreach (var chunk in wire.Chunk(17))
+        await stream.WriteAsync(chunk, deadline.Token);
+    peer.Client.Shutdown(SocketShutdown.Send);
+    using var reply = new MemoryStream();
+    byte[] buffer = new byte[4096];
+    int count;
+    try
+    {
+        while ((count = await stream.ReadAsync(buffer, deadline.Token)) != 0)
+            reply.Write(buffer, 0, count);
+    }
+    catch (IOException) when (reply.Length > 0) { }
+    return Encoding.UTF8.GetString(reply.ToArray());
+}
+if (args.SequenceEqual(new[] { "--wire-server" }))
+{
+    // Allows the existing external Spin raw-wire corpus to drive this host
+    // prerequisite without treating the probe as the compiled application.
+    Console.WriteLine(server.Address.Port);
+    Console.Out.Flush();
+    await Console.In.ReadLineAsync();
+    return;
+}
+string wirePrefix = "POST /echo HTTP/1.1\r\nHost: localhost\r\n";
+string sentinel = "GET /shared HTTP/1.1\r\nHost: localhost\r\n\r\n";
+foreach (string invalid in new[]
+{
+    wirePrefix + "Transfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n" + sentinel,
+    wirePrefix + "Content-Length: 0\r\nContent-Length: 0\r\n\r\n" + sentinel,
+    wirePrefix + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" + sentinel,
+    wirePrefix + "Transfer-Encoding: chunked\r\n\r\nZ\r\n" + sentinel,
+    "GET /shared HTTP/1.1\r\nHost: localhost:bogus\r\n\r\n",
+    "GET /shared HTTP/1.1\r\nHost: localhost\r\nhOSt: another.example\r\n\r\n"
+})
+{
+    string reply = await RawAsync(invalid);
+    Require(reply.StartsWith("HTTP/1.1 400 ") && !reply.Contains("HTTP/1.1 200 ") &&
+        reply.EndsWith("\r\n\r\n"), "strict framing rejects invalid or ambiguous requests");
+}
+string goodChunk = await RawAsync(wirePrefix + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+Require(goodChunk.StartsWith("HTTP/1.1 200 ") && goodChunk.EndsWith("\r\n\r\nabc"),
+    "fragmented chunked request decoded into owned actor body");
+Require(reactor.Failure is null && actors.SharedReactorFailure is null,
+    "HTTP work leaves the shared reactor healthy");
+Console.WriteLine("ATTO_NET_HTTP_CARRIER_FRAMING_PASS");
 using var client = new HttpClient { BaseAddress = server.Address, Timeout = TimeSpan.FromSeconds(6) };
 Require(await client.GetStringAsync("/shared") == "shared", "shared HTTP actor");
 Require(await client.GetStringAsync("/private") == "private", "isolated HTTP actor");

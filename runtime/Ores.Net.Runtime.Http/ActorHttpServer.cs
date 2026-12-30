@@ -1,12 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 
 namespace Ores.Net.Runtime.Http;
 
@@ -25,7 +19,7 @@ public sealed class ActorHttpServerOptions
     public int MaxBodyBytes { get; init; } = 1024 * 1024;
     public int MaxResponseBytes { get; init; } = 1024 * 1024;
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
-    // Explicit capability admission: neither a Kestrel HTTP listener nor an
+    // Explicit capability admission: neither a TCP HTTP listener nor an
     // HTTP actor ticket currently grants an Oreslang guest WebSocket socket.
     public bool EnableWebSocketUpgrade { get; init; }
     public bool EnableLiveViewUpdates { get; init; }
@@ -50,77 +44,158 @@ public sealed class ActorHttpServerOptions
 /// </summary>
 public sealed class ActorHttpServer : IAsyncDisposable
 {
-    private readonly WebApplication _application;
+    private readonly Socket _listener;
+    private readonly SocketReadinessReactor _reactor;
+    private readonly HostContinuationScheduler _scheduler;
     private readonly ActorRuntime _actors;
     private readonly ActorHttpServerOptions _options;
     private readonly Func<string, string, ActorHttpEndpoint> _resolve;
     private readonly SemaphoreSlim _admission;
+    private readonly SemaphoreSlim _rejections = new(16, 16);
     private readonly CancellationTokenSource _stopping = new();
     private readonly object _stopGate = new();
     private Task? _stopTask;
+    private Task _acceptLoop = Task.CompletedTask;
     private readonly object _retirementGate = new();
-    private readonly HashSet<Task> _retirements = [];
+    private sealed class Session
+    {
+        internal Task Completion = Task.CompletedTask;
+    }
+
+    private readonly HashSet<Session> _retirements = [];
+    private Exception? _retirementFailure;
 
     private ActorHttpServer(ActorRuntime actors, ActorHttpServerOptions options,
         Func<string, string, ActorHttpEndpoint> resolve)
     {
         _actors = actors; _options = options; _resolve = resolve;
+        _reactor = actors.SharedSocketReactor ??
+            throw new InvalidOperationException("HTTP transport requires a socket reactor on the actor runtime's shared carrier pool");
+        // One outstanding accept, one request task, its response completion
+        // and observation/retirement continuations per admitted connection.
+        // Reserve before binding so accepted operations can always retire.
+        _scheduler = actors.CreateHostContinuationScheduler(4 * (options.MaxRequests + 16) + 8);
         _admission = new SemaphoreSlim(options.MaxRequests, options.MaxRequests);
-        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
-        builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(server =>
+        _listener = new Socket(options.Address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        try
         {
-            server.Listen(options.Address, options.Port, listen =>
-                listen.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1);
-            server.Limits.MaxRequestBodySize = options.MaxBodyBytes;
-            server.Limits.MaxRequestHeadersTotalSize = 32 * 1024;
-            server.Limits.MaxRequestLineSize = 8 * 1024;
-            server.Limits.RequestHeadersTimeout = options.RequestTimeout;
-        });
-        _application = builder.Build();
-        _application.Run(DispatchAsync);
+            _listener.Blocking = false;
+            _listener.Bind(new IPEndPoint(options.Address, options.Port));
+            _listener.Listen(Math.Min(options.MaxRequests, 512));
+            var local = (IPEndPoint)_listener.LocalEndPoint!;
+            Address = new UriBuilder("http", local.Address.ToString(), local.Port).Uri;
+        }
+        catch
+        {
+            _listener.Dispose(); _admission.Dispose(); _rejections.Dispose(); _stopping.Dispose(); _scheduler.Dispose();
+            throw;
+        }
     }
 
-    public Uri Address { get; private set; } = null!;
+    public Uri Address { get; }
     public int ActiveRequests => _options.MaxRequests - _admission.CurrentCount;
 
-    public static async Task<ActorHttpServer> StartAsync(ActorRuntime actors,
+    public static Task<ActorHttpServer> StartAsync(ActorRuntime actors,
         Func<string, string, ActorHttpEndpoint> resolve, ActorHttpServerOptions? options = null,
         CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(actors);
         ArgumentNullException.ThrowIfNull(resolve);
         options ??= new ActorHttpServerOptions(); options.Validate();
+        cancellation.ThrowIfCancellationRequested();
         var server = new ActorHttpServer(actors, options, resolve);
-        try
-        {
-            await server._application.StartAsync(cancellation).ConfigureAwait(false);
-            var addresses = server._application.Services.GetRequiredService<IServer>()
-                .Features.Get<IServerAddressesFeature>()!;
-            server.Address = new Uri(addresses.Addresses.Single());
-            return server;
-        }
-        catch { await server.DisposeAsync().ConfigureAwait(false); throw; }
+        server._acceptLoop = server._scheduler.Run(server.AcceptAsync);
+        return Task.FromResult(server);
     }
 
-    private async Task DispatchAsync(HttpContext http)
+    private async Task AcceptAsync()
     {
-        if (!await _admission.WaitAsync(0, http.RequestAborted).ConfigureAwait(false))
-        { http.Response.StatusCode = 503; return; }
-        var timeout = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, _stopping.Token);
+        while (!_stopping.IsCancellationRequested)
+        {
+            var ready = new TaskCompletionSource<(SocketReadiness State, Socket? Socket)>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var watch = _reactor.TryAccept(_listener, Timeout.InfiniteTimeSpan,
+                (state, socket) => ready.TrySetResult((state, socket)));
+            if (watch is null)
+                throw new IOException("HTTP accept readiness admission exhausted");
+            using var registration = _stopping.Token.Register(() => _reactor.Cancel(watch));
+            var accepted = await ready.Task;
+            if (_stopping.IsCancellationRequested)
+            {
+                accepted.Socket?.Dispose();
+                break;
+            }
+            if (accepted.State == SocketReadiness.Retry) continue;
+            if (accepted.State != SocketReadiness.Ready || accepted.Socket is null)
+                throw new IOException($"HTTP accept readiness ended: {accepted.State}");
+            try { accepted.Socket.NoDelay = true; }
+            catch (SocketException) { accepted.Socket.Dispose(); continue; }
+            var http = new CarrierHttpConnection(accepted.Socket, _reactor);
+            bool admitted = await _admission.WaitAsync(0);
+            if (!admitted && !await _rejections.WaitAsync(0))
+            {
+                http.Dispose();
+                continue;
+            }
+            var session = new Session();
+            lock (_retirementGate) _retirements.Add(session);
+            session.Completion = RunSessionAsync(session, http, admitted);
+        }
+    }
+
+    private async Task RejectAsync(CarrierHttpConnection http)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(1));
+            // Consume the bounded header/body before sending the overload
+            // response. Closing with unread request bytes can reset TCP before
+            // the peer sees a correctly framed 503.
+            try
+            {
+                byte[] discarded = await http.ReadRequestAsync(_options.MaxBodyBytes, timeout.Token);
+                CryptographicOperations.ZeroMemory(discarded);
+            }
+            catch (HttpFramingException) { }
+            await ErrorAsync(http, 503);
+        }
+        catch (IOException) { }
+        catch (OperationCanceledException) { }
+        finally { http.Dispose(); _rejections.Release(); }
+    }
+
+    private async Task ErrorAsync(CarrierHttpConnection http, int status)
+    {
+        if (http.HasStarted || _stopping.IsCancellationRequested) return;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(1));
+        try
+        {
+            await http.WriteResponseAsync(status, "", ReadOnlyMemory<byte>.Empty,
+                new Dictionary<string, string>(), timeout.Token);
+        }
+        catch (IOException) { }
+        catch (OperationCanceledException) { }
+        catch (InvalidOperationException) when (http.HasStarted) { }
+    }
+
+    private async Task DispatchAsync(CarrierHttpConnection http)
+    {
+        var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
         timeout.CancelAfter(_options.RequestTimeout);
         HttpExchangeLease? lease = null; ActorRef actor = default; byte[]? body = null;
         Task rootTermination = Task.CompletedTask;
         Task responseContinuation = Task.CompletedTask;
         try
         {
-            body = await ReadBodyAsync(http, timeout.Token).ConfigureAwait(false);
-            var endpoint = _resolve(http.Request.Method, http.Request.Path.Value ?? "/");
+            body = await http.ReadRequestAsync(_options.MaxBodyBytes, timeout.Token);
+            var endpoint = _resolve(http.Method, http.Path);
             ArgumentNullException.ThrowIfNull(endpoint);
             ArgumentNullException.ThrowIfNull(endpoint.Handle);
             if (endpoint.Kind is not (ActorKind.Private or ActorKind.Shared))
                 throw new ArgumentException("HTTP route requires a shared or isolated actor");
-            lease = new HttpExchangeLease(_actors, http, body, _options.MaxResponseBytes, timeout.Token);
+            lease = new HttpExchangeLease(_actors, _scheduler, http, body, _options.MaxResponseBytes, timeout.Token);
             body = null;
             HttpExchangeTicket? ticket = null;
             byte[]? responseTicket = endpoint.AfterResponse is null
@@ -148,27 +223,31 @@ public sealed class ActorHttpServer : IAsyncDisposable
             _actors.PostHostMessage(actor);
             if (responseTicket is not null)
                 responseContinuation = EnqueueResponseContinuationAsync(lease, actor, responseTicket, timeout.Token);
-            await lease.Completion.WaitAsync(timeout.Token).ConfigureAwait(false);
+            await lease.Completion.WaitAsync(timeout.Token);
         }
-        catch (BadHttpRequestException failure) when (failure.StatusCode == 413)
-        { if (!http.Response.HasStarted) http.Response.StatusCode = 413; else http.Abort(); }
-        catch (OperationCanceledException)
-        { if (!http.Response.HasStarted && !http.RequestAborted.IsCancellationRequested) http.Response.StatusCode = 504; else http.Abort(); }
-        catch (Exception)
-        { if (!http.Response.HasStarted) http.Response.StatusCode = 500; else http.Abort(); }
+        catch (HttpFramingException failure) { await ErrorAsync(http, failure.Status); }
+        catch (EndOfStreamException) { }
+        catch (OperationCanceledException) { await ErrorAsync(http, lease is null ? 408 : 504); }
+        catch (Exception) { await ErrorAsync(http, 500); }
         finally
         {
             if (body is not null) CryptographicOperations.ZeroMemory(body);
-            if (lease is not null)
+            try
             {
-                // HttpContext is released before this callback returns. Actor
-                // retirement retains admission independently of keep-alive I/O.
-                await lease.CloseAsync().ConfigureAwait(false);
-                if (lease.Completion.IsFaulted) _ = lease.Completion.Exception;
+                if (lease is not null)
+                {
+                    await lease.CloseAsync();
+                    if (lease.Completion.IsFaulted) _ = lease.Completion.Exception;
+                }
             }
-            Task retirement = RetireAsync(lease, actor, rootTermination, responseContinuation, timeout);
-            lock (_retirementGate) _retirements.Add(retirement);
-            _ = ObserveRetirementAsync(retirement);
+            finally
+            {
+                // Complete the physical write and cancel any pending exchange
+                // accesses before closing the socket. Keep the request permit
+                // until both initial and transferred actor generations retire.
+                http.Dispose();
+                await RetireAsync(lease, actor, rootTermination, responseContinuation, timeout);
+            }
         }
     }
 
@@ -177,7 +256,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
     {
         try
         {
-            await lease.Completion.WaitAsync(cancellation).ConfigureAwait(false);
+            await lease.Completion.WaitAsync(cancellation);
         }
         catch (Exception)
         {
@@ -203,18 +282,18 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 try
                 {
                     await AwaitPhysicalRetirementAsync(lease.OwnerTermination)
-                        .WaitAsync(timeout.Token).ConfigureAwait(false);
+                        .WaitAsync(timeout.Token);
                 }
                 catch (OperationCanceledException) { }
-                await AwaitPhysicalRetirementAsync(lease.StopOwner()).ConfigureAwait(false);
+                await AwaitPhysicalRetirementAsync(lease.StopOwner());
             }
         }
         finally
         {
             timeout.Cancel();
             if (actor.Id != 0) { try { _actors.Stop(actor); } catch (InvalidOperationException) { } }
-            await responseContinuation.ConfigureAwait(false);
-            await AwaitPhysicalRetirementAsync(rootTermination).ConfigureAwait(false);
+            await responseContinuation;
+            await AwaitPhysicalRetirementAsync(rootTermination);
             timeout.Dispose();
             _admission.Release();
         }
@@ -222,7 +301,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
 
     private static async Task AwaitPhysicalRetirementAsync(Task termination)
     {
-        try { await termination.ConfigureAwait(false); }
+        try { await termination; }
         catch (InvalidOperationException) when (termination.IsFaulted)
         {
             // ActorRuntime publishes the fault outcome only after physical
@@ -230,28 +309,20 @@ public sealed class ActorHttpServer : IAsyncDisposable
         }
     }
 
-    private async Task ObserveRetirementAsync(Task retirement)
+    private async Task RunSessionAsync(Session session, CarrierHttpConnection http, bool admitted)
     {
-        try { await retirement.ConfigureAwait(false); }
-        finally { lock (_retirementGate) _retirements.Remove(retirement); }
-    }
-
-    private async Task<byte[]> ReadBodyAsync(HttpContext http, CancellationToken cancellation)
-    {
-        if (http.Request.ContentLength > _options.MaxBodyBytes)
-            throw new BadHttpRequestException("HTTP body limit exceeded", 413);
-        byte[] buffer = new byte[_options.MaxBodyBytes + 1]; int count = 0;
         try
         {
-            while (true)
-            {
-                int read = await http.Request.Body.ReadAsync(buffer.AsMemory(count), cancellation).ConfigureAwait(false);
-                count += read;
-                if (count > _options.MaxBodyBytes) throw new BadHttpRequestException("HTTP body limit exceeded", 413);
-                if (read == 0) return buffer.AsSpan(0, count).ToArray();
-            }
+            if (admitted) await DispatchAsync(http);
+            else await RejectAsync(http);
         }
-        finally { CryptographicOperations.ZeroMemory(buffer); }
+        catch (Exception failure)
+        {
+            // Preserve unexpected teardown faults for the server's disposal
+            // receipt when a session retires before shutdown begins.
+            lock (_retirementGate) _retirementFailure ??= failure;
+        }
+        finally { lock (_retirementGate) _retirements.Remove(session); }
     }
 
     public ValueTask DisposeAsync()
@@ -262,11 +333,19 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private async Task StopAsync()
     {
         _stopping.Cancel();
-        await _application.StopAsync().ConfigureAwait(false);
-        Task[] retirements;
-        lock (_retirementGate) retirements = _retirements.ToArray();
-        await Task.WhenAll(retirements).ConfigureAwait(false);
-        await _application.DisposeAsync().ConfigureAwait(false);
-        _stopping.Dispose(); _admission.Dispose();
+        try { await _acceptLoop; }
+        finally
+        {
+            _listener.Dispose();
+            Task[] retirements;
+            lock (_retirementGate) retirements = _retirements.Select(session => session.Completion).ToArray();
+            try
+            {
+                await Task.WhenAll(retirements);
+                if (_retirementFailure is not null)
+                    throw new InvalidOperationException("HTTP retirement failed", _retirementFailure);
+            }
+            finally { _stopping.Dispose(); _admission.Dispose(); _rejections.Dispose(); _scheduler.Dispose(); }
+        }
     }
 }

@@ -155,6 +155,16 @@ public sealed class ActorDispatchDomains : IDisposable
         return Pool(kind).TryEnqueue(work, preferredLane, out placedLane);
     }
 
+    internal HostContinuationScheduler CreateHostScheduler(int reservation)
+    {
+        if (Volatile.Read(ref _closed) != 0)
+            throw new ObjectDisposedException(nameof(ActorDispatchDomains));
+        _shared.ReserveHostContinuations(reservation);
+        return new HostContinuationScheduler(reservation,
+            work => _shared.TryEnqueue(work, -1, out _, hostContinuation: true),
+            () => _shared.ReleaseHostContinuations(reservation));
+    }
+
     /// <summary>The calling carrier's lane in its domain, or -1 off-carrier.</summary>
     public static int CurrentLane => ActorDispatchPool.CurrentLaneIndex;
 
@@ -238,6 +248,8 @@ public sealed class ActorDispatchDomains : IDisposable
 
         private int _startedLanes;
         private int _queued;
+        private int _hostQueued;
+        private int _hostCapacity;
         private bool _closed;
         private long _completed;
         private long _faulted;
@@ -289,16 +301,37 @@ public sealed class ActorDispatchDomains : IDisposable
         internal long Steals => Interlocked.Read(ref _steals);
 
         /// <summary>Accepted turns not yet claimed by a carrier.</summary>
-        internal int QueuedTurns => Volatile.Read(ref _queued);
+        internal int QueuedTurns => Volatile.Read(ref _queued) + Volatile.Read(ref _hostQueued);
 
-        internal bool TryEnqueue(Action work, int preferredLane, out int placedLane)
+        internal void ReserveHostContinuations(int count)
+        {
+            lock (_gate)
+            {
+                if (_closed) throw new ObjectDisposedException(nameof(ActorDispatchPool));
+                // Bound the aggregate reservations from independent transport
+                // providers. Each provider reserves before admitting sockets.
+                if (count <= 0 || count > 1_048_576 - _hostCapacity)
+                    throw new ArgumentOutOfRangeException(nameof(count));
+                _hostCapacity += count;
+            }
+        }
+
+        internal void ReleaseHostContinuations(int count)
+        {
+            lock (_gate) _hostCapacity -= count;
+        }
+
+        internal bool TryEnqueue(Action work, int preferredLane, out int placedLane,
+            bool hostContinuation = false)
         {
             placedLane = -1;
             Lane? probeLane = null;
             Turn turn;
             lock (_gate)
             {
-                if (_closed || Volatile.Read(ref _queued) >= _capacity)
+                if (_closed || (hostContinuation
+                        ? Volatile.Read(ref _hostQueued) >= _hostCapacity
+                        : Volatile.Read(ref _queued) >= _capacity))
                     return false;
 
                 // Failure to create the first carrier must happen before work
@@ -308,9 +341,10 @@ public sealed class ActorDispatchDomains : IDisposable
 
                 Lane target = SelectLaneLocked(preferredLane);
                 bool behindOtherWork = target.Queued > 0 || target.Running > 0;
-                turn = new Turn(this, work, target);
+                turn = new Turn(this, work, target, hostContinuation);
                 // Decrements happen outside _gate (on claim), so this must be atomic too.
-                Interlocked.Increment(ref _queued);
+                if (hostContinuation) Interlocked.Increment(ref _hostQueued);
+                else Interlocked.Increment(ref _queued);
                 Interlocked.Increment(ref target.Queued);
                 target.Queue.Add(turn);
                 placedLane = target.Index;
@@ -504,14 +538,16 @@ public sealed class ActorDispatchDomains : IDisposable
             private readonly ActorDispatchPool _pool;
             private readonly Action _work;
             private readonly Lane _assigned;
+            private readonly bool _hostContinuation;
             private int _claim; // 0 pending, 1 claimed
             internal readonly long EnqueuedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
-            internal Turn(ActorDispatchPool pool, Action work, Lane assigned)
+            internal Turn(ActorDispatchPool pool, Action work, Lane assigned, bool hostContinuation)
             {
                 _pool = pool;
                 _work = work;
                 _assigned = assigned;
+                _hostContinuation = hostContinuation;
             }
 
             internal bool Pending => Volatile.Read(ref _claim) == 0;
@@ -528,7 +564,8 @@ public sealed class ActorDispatchDomains : IDisposable
                 if (!ReferenceEquals(lane, _assigned))
                     Interlocked.Increment(ref _pool._steals);
                 Interlocked.Decrement(ref _assigned.Queued);
-                Interlocked.Decrement(ref _pool._queued);
+                if (_hostContinuation) Interlocked.Decrement(ref _pool._hostQueued);
+                else Interlocked.Decrement(ref _pool._queued);
                 try
                 {
                     _work();

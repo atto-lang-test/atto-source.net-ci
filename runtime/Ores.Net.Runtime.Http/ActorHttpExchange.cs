@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.AspNetCore.Http;
 
 namespace Ores.Net.Runtime.Http;
 
@@ -29,12 +28,12 @@ public sealed class ActorHttpExchange
     public static ActorHttpExchange Claim(ActorContext actor, HttpExchangeTicket ticket) =>
         ticket.Lease.Claim(actor, ticket);
 
-    public string Method(ActorContext actor) => _lease.Read(actor, _generation, c => c.Request.Method);
-    public string Path(ActorContext actor) => _lease.Read(actor, _generation, c => c.Request.Path.Value ?? "/");
+    public string Method(ActorContext actor) => _lease.Read(actor, _generation, c => c.Method);
+    public string Path(ActorContext actor) => _lease.Read(actor, _generation, c => c.Path);
     public string RequestId(ActorContext actor) =>
         _lease.Read(actor, _generation, _ => _lease.RequestId);
     public string Header(ActorContext actor, string name) =>
-        _lease.Read(actor, _generation, c => c.Request.Headers[name].ToString());
+        _lease.Read(actor, _generation, c => c.Headers.GetValueOrDefault(name, ""));
     public int BodyLength(ActorContext actor) => _lease.BodyLength(actor, _generation);
     public void CopyBody(ActorContext actor, Span<byte> destination) =>
         _lease.CopyBody(actor, _generation, destination);
@@ -69,8 +68,9 @@ internal sealed class HttpExchangeLease
         "Proxy-Connection", "TE", "Trailer", "Transfer-Encoding", "Upgrade"
     };
     private readonly object _gate = new();
-    private HttpContext? _http;
+    private CarrierHttpConnection? _http;
     private readonly ActorRuntime _runtime;
+    private readonly HostContinuationScheduler _scheduler;
     private readonly CancellationToken _cancellation;
     private readonly int _maxResponseBytes;
     private readonly Dictionary<string, string> _responseHeaders = new(StringComparer.OrdinalIgnoreCase);
@@ -85,9 +85,9 @@ internal sealed class HttpExchangeLease
     private ActorArenaHandle? _body;
     private int _responseHeaderBytes;
 
-    internal HttpExchangeLease(ActorRuntime runtime, HttpContext http, byte[] body, int maxResponseBytes,
+    internal HttpExchangeLease(ActorRuntime runtime, HostContinuationScheduler scheduler, CarrierHttpConnection http, byte[] body, int maxResponseBytes,
         CancellationToken cancellation)
-    { _runtime = runtime; _http = http; _transitBody = body; _maxResponseBytes = maxResponseBytes; _cancellation = cancellation; }
+    { _runtime = runtime; _scheduler = scheduler; _http = http; _transitBody = body; _maxResponseBytes = maxResponseBytes; _cancellation = cancellation; }
     internal Task Completion => _completion.Task;
     internal string RequestId { get; } = Guid.NewGuid().ToString("D");
     internal Task OwnerTermination { get; private set; } = Task.CompletedTask;
@@ -151,7 +151,7 @@ internal sealed class HttpExchangeLease
         _cancellation.ThrowIfCancellationRequested();
     }
 
-    internal T Read<T>(ActorContext actor, ulong generation, Func<HttpContext, T> read)
+    internal T Read<T>(ActorContext actor, ulong generation, Func<CarrierHttpConnection, T> read)
     {
         lock (_gate) { RequireOwner(actor, generation); return read(_http!); }
     }
@@ -202,19 +202,26 @@ internal sealed class HttpExchangeLease
             RequireOwner(actor, generation);
             if (_pending) throw new InvalidOperationException("HTTP response already started");
             if (status is < 200 or > 599 || string.IsNullOrWhiteSpace(contentType) ||
-                contentType.Contains('\r') || contentType.Contains('\n'))
+                contentType.Any(c => c < ' ' || c > '~'))
                 throw new ArgumentException("Invalid HTTP response metadata");
             if (Encoding.UTF8.GetByteCount(body) > _maxResponseBytes)
                 throw new ArgumentOutOfRangeException(nameof(body), "HTTP response body limit exceeded");
             // Admit the lifetime pin before copying the response or committing
             // the exchange. A quota denial leaves the response retryable.
-            Task physical = actor.TrackExternalCompletion(() =>
+            var pin = actor.PinLifetime();
+            byte[]? bytes = null;
+            try
             {
-                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                bytes = Encoding.UTF8.GetBytes(body);
+                _physicalOperation = _scheduler.Run(() => WritePinnedResponseAsync(status, contentType, bytes, pin));
                 _pending = true;
-                return WriteResponseAsync(status, contentType, bytes);
-            });
-            _physicalOperation = PublishResponseCompletionAsync(physical);
+            }
+            catch
+            {
+                if (bytes is not null) CryptographicOperations.ZeroMemory(bytes);
+                pin.Dispose();
+                throw;
+            }
         }
     }
 
@@ -251,28 +258,22 @@ internal sealed class HttpExchangeLease
     {
         try
         {
-            var http = _http!;
-            http.Response.StatusCode = status;
-            http.Response.ContentType = contentType;
-            http.Response.ContentLength = status is 204 or 304 ? null : bytes.Length;
-            foreach (var header in _responseHeaders)
-                http.Response.Headers[header.Key] = header.Value;
-            if (http.Request.Method != "HEAD" && status is not (204 or 304))
-                await http.Response.Body.WriteAsync(bytes, _cancellation).ConfigureAwait(false);
-            await http.Response.CompleteAsync().ConfigureAwait(false);
+            await _http!.WriteResponseAsync(status, contentType, bytes, _responseHeaders, _cancellation);
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    private async Task PublishResponseCompletionAsync(Task physical)
+    private async Task WritePinnedResponseAsync(int status, string contentType, byte[] bytes,
+        ActorArenaLifetimePin pin)
     {
-        // The adapter settles only after the physical write and pin release.
-        try
-        {
-            await physical.ConfigureAwait(false);
-            _completion.TrySetResult();
-        }
-        catch (Exception failure) { _completion.TrySetException(failure); }
+        Exception? failure = null;
+        try { await WriteResponseAsync(status, contentType, bytes); }
+        catch (Exception error) { failure = error; }
+        finally { pin.Dispose(); }
+        // Publish only after the physical write and pin retirement, on the
+        // same shared carrier scheduler that executes transport work.
+        if (failure is null) _completion.TrySetResult();
+        else _completion.TrySetException(failure);
     }
 
     internal async Task CloseAsync()
@@ -285,7 +286,7 @@ internal sealed class HttpExchangeLease
             _transitBody = [];
             physical = _physicalOperation ?? Task.CompletedTask;
         }
-        await physical.ConfigureAwait(false);
+        await physical;
         lock (_gate) _http = null;
     }
 }

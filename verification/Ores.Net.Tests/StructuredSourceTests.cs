@@ -291,7 +291,7 @@ pub async routine main(): void {
             "fnc main():int{return 42;} // define isoactor A1 as end"
         ).Body.Count == 1, "line comment actor decoys must remain inert");
 
-        // The optional Kestrel host provider is not a source HTTP actor compiler.
+        // The optional HTTP host provider is not a source HTTP actor compiler.
         // Neither the serial alias nor explicit or 3x4 concurrency may silently
         // become a scalar function or a generic mailbox actor in Native AOT.
         foreach (var source in new[] {
