@@ -177,11 +177,11 @@ NEGATIVE_DIAGNOSTICS = {
         "reject.structural": r"oresforge: expected integer at byte (?P<offset>[0-9]+)",
     },
     "net": {
-        "reject.unknown": r"oresnet: Expected integer at offset (?P<offset>[0-9]+)",
-        "reject.division": r"oresnet: Division requires float result lowering; unsupported in the i64 source subset",
+        "reject.unknown": r"oresnet: Unknown or unsupported scalar identifier at offset (?P<offset>[0-9]+)",
+        "reject.division": r"oresnet: Checked integer division requires typed guest error lowering; unsupported in the i64 source subset",
         "reject.actor": r"oresnet: Source actor lowering requires sealed state/handle_state and scheduler-owned logical continuation frames at offset (?P<offset>[0-9]+)",
-        "reject.async": r"oresnet: Expected 'fnc' at offset (?P<offset>[0-9]+)",
-        "reject.structural": r"oresnet: Expected integer at offset (?P<offset>[0-9]+)",
+        "reject.async": r"oresnet: E_CALLABLE_MODIFIERS: async fnc is removed; use suspends at offset (?P<offset>[0-9]+)",
+        "reject.structural": r"oresnet: Unknown or unsupported scalar identifier at offset (?P<offset>[0-9]+)",
     },
 }
 
@@ -234,6 +234,10 @@ def capture_bounded(argv, timeout):
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # macOS reports EPERM, not ESRCH, once every group member is a zombie.
+                if proc.poll() is None:
+                    raise
         elif proc.poll() is None:
             proc.kill()
 

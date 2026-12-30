@@ -8,22 +8,8 @@ public static partial class OresParser
     public static VerifiedCfgModule? TryLowerVerifiedRefinementModule(string source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        if (source.Length > 1_048_576) return null;
-        List<Token> tokens;
-        if (HasVerifiedRefinementPrefix(source))
-            tokens = Tokenize(source);
-        else
-        {
-            if (!HasMeasurementMainPrefix(source)) return null;
-            tokens = Tokenize(source);
-            if (!RequestsMeasurePrelude(tokens)) return null;
-            // Preserve source offsets in user tokens. Catalog declarations have
-            // their own bounded compile-time token budget and never execute.
-            var declarations = Tokenize(MeasureSource.Value);
-            declarations.RemoveAt(declarations.Count - 1);
-            declarations.AddRange(tokens);
-            tokens = declarations;
-        }
+        if (source.Length > 1_048_576 || !HasVerifiedRefinementPrefix(source)) return null;
+        var tokens = Tokenize(source);
         RejectUnsupportedInvertedClasses(tokens);
         var reader = new Reader(tokens, DotnetHostImportPolicy.DenyAll, source, null);
         var prelude = reader.ParseVerifiedPrelude();
@@ -38,7 +24,7 @@ public static partial class OresParser
         ArgumentNullException.ThrowIfNull(source);
         if (source.Length > 1_048_576 || !HasVerifiedRefinementPrefix(source))
             throw new FormatException("E_VERIFY_UNSUPPORTED: strict refinement profile required");
-        var tokens = Tokenize(source, strictBoolean: true);
+        var tokens = Tokenize(source, strictBoolean: true, allowScalarTupleProjection: true);
         RejectUnsupportedInvertedClasses(tokens);
         var reader = new Reader(tokens, DotnetHostImportPolicy.DenyAll, source, null) { StrictI64 = true };
         var prelude = reader.ParseVerifiedPrelude();
@@ -138,7 +124,7 @@ public static partial class OresParser
 
             public void Require(RefinedQuantity actual, string category, string operation)
             {
-                // A binding compares its declared type; a scalar return is an erasure boundary.
+                // An incompatible declared binding is a quantity type mismatch.
                 if (category != "E_REFINEMENT_BINDING" && Unit.IsScalar && !actual.Unit.IsScalar)
                     throw new FormatException($"E_UNIT_ERASURE: {operation} requires dimensionless scale one");
                 Unit.RequireCompatible(actual.Unit);
@@ -159,6 +145,15 @@ public static partial class OresParser
         private readonly Dictionary<string, RefinedQuantity> verifiedLocals = new(StringComparer.Ordinal);
         private readonly Dictionary<string, IReadOnlyCollection<string>> verifiedUpperBounds = new(StringComparer.Ordinal);
         private readonly Dictionary<string, RefinedQuantity> strictMutable = new(StringComparer.Ordinal);
+        private sealed class StrictLoopExitContext(Dictionary<string,RefinedQuantity> writes)
+        {
+            internal readonly Dictionary<string,RefinedQuantity> Writes = writes;
+            internal bool HasBreak;
+        }
+        private readonly Stack<StrictLoopExitContext> strictLoopExits = new();
+        private readonly Dictionary<string,IReadOnlyList<QuantityTerm>> strictArrays=new(StringComparer.Ordinal);
+        private int strictArrayCells;
+        private const string StrictCellPrefix="__atto_strict_cell_";
         private readonly Dictionary<string, VerifiedFunction> verifiedFunctions = new(StringComparer.Ordinal);
 
         internal static bool IsVerifiedIdentifier(string name) => IsSourceIdentifier(name);
@@ -166,7 +161,7 @@ public static partial class OresParser
         private string ReadVerifiedName()
         {
             var token = Current;
-            if (!IsSourceIdentifier(token.Text) || token.Text is
+            if (!IsSourceIdentifier(token.Text) || (StrictI64 && token.Text.StartsWith(StrictCellPrefix,StringComparison.Ordinal)) || token.Text is
                 "int" or "i32" or "type" or "fnc" or "val" or "let" or "return" or "pub" or "private" or "self")
                 throw new FormatException($"E_REFINEMENT_NAME: expected a name at offset {token.Offset}");
             _index++;
@@ -284,6 +279,19 @@ public static partial class OresParser
             while (Current.Text.Length != 0)
             {
                 if (functions.Count >= 64) throw new FormatException("E_REFINEMENT_LIMIT: too many verified functions");
+                var annotations = new List<(int Start,int End,bool Requires)>();
+                while(Take("@")) {
+                    if(annotations.Count>=16)throw new FormatException("E_REFINEMENT_CONTRACT: contract budget");
+                    bool requires=Take("requires");
+                    if(!requires&&!Take("ensures"))throw new FormatException("E_REFINEMENT_CONTRACT: unsupported annotation");
+                    Expect("(");int start=_index;
+                    while(Current.Text!=")") {
+                        if(Current.Text.Length==0||_index-start>=32||Current.Text is ("(" or "{" or "}" or ";" or "@"))
+                            throw new FormatException("E_REFINEMENT_CONTRACT: invalid bounded annotation predicate");
+                        _index++;
+                    }
+                    annotations.Add((start,_index,requires));Expect(")");
+                }
                 bool isPublic = Take("pub");
                 if (!isPublic) Take("private");
                 Expect("fnc");
@@ -295,6 +303,8 @@ public static partial class OresParser
                 verifiedLocals.Clear();
                 verifiedUpperBounds.Clear();
                 strictMutable.Clear();
+                strictLoopExits.Clear();
+                strictArrays.Clear();strictArrayCells=0;
                 Expect("(");
                 var parameters = new List<StructuredParameter>();
                 if (Current.Text != ")")
@@ -316,19 +326,38 @@ public static partial class OresParser
                 if (main && (parameters.Count != 0 || !declared.Unit.IsScalar
                         || !declared.Range.Includes(VerifiedI64Range.Full)))
                     throw new FormatException("E_REFINEMENT_EXPORT: main must have signature () -> int");
-                while (Take("requires"))
-                {
+                int contractStart = _index, clauseCount=annotations.Count;
+                if(main&&clauseCount!=0)throw new FormatException("E_REFINEMENT_CONTRACT: entrypoint annotations");
+                var requireSpans=annotations.Where(a=>a.Requires).ToArray();
+                int nextRequires=0;
+                while(true) {
+                    int resume=_index;
+                    bool annotated=nextRequires<requireSpans.Length;
+                    var span=annotated?requireSpans[nextRequires++]:default;
+                    if(annotated)_index=span.Start;
+                    else {if(!Take("requires"))break;if(++clauseCount>16)throw new FormatException("E_REFINEMENT_CONTRACT: contract budget");}
                     if (main) throw new FormatException("E_REFINEMENT_EXPORT: main cannot require caller facts");
                     string param = ReadVerifiedName();
                     if (!verifiedLocals.TryGetValue(param, out var type))
                         throw new FormatException("E_REFINEMENT_NAME: requires must name a parameter");
-                    verifiedLocals[param] = ReadVerifiedBound(type, ReadQuantityComparison());
+                    string comparison;
+                    if (Take("!=")) comparison = "!=";
+                    else if(Current.Text == "!" && _index+1<tokens.Count && tokens[_index+1].Text=="=" && tokens[_index+1].Offset==Current.Offset+1) { _index+=2; comparison="!="; }
+                    else comparison=ReadQuantityComparison();
+                    verifiedLocals[param] = ReadVerifiedBound(type, comparison);
+                    if(annotated){if(_index!=span.End)throw new FormatException("E_REFINEMENT_CONTRACT: trailing annotation tokens");_index=resume;}
                 }
                 var required = parameters.Select(param => verifiedLocals[param.Name]).ToArray();
                 var guaranteed = declared;
                 var upperParameters = new List<int>();
-                while (Take("ensures"))
-                {
+                var ensureSpans=annotations.Where(a=>!a.Requires).ToArray();
+                int nextEnsures=0;
+                while(true) {
+                    int resume=_index;
+                    bool annotated=nextEnsures<ensureSpans.Length;
+                    var span=annotated?ensureSpans[nextEnsures++]:default;
+                    if(annotated)_index=span.Start;
+                    else {if(!Take("ensures"))break;if(++clauseCount>16)throw new FormatException("E_REFINEMENT_CONTRACT: contract budget");}
                     Expect("result");
                     var op = ReadQuantityComparison();
                     if (op == "<=" && IsSourceIdentifier(Current.Text))
@@ -344,8 +373,24 @@ public static partial class OresParser
                     {
                         guaranteed = ReadVerifiedBound(guaranteed, op);
                     }
+                    if(annotated){if(_index!=span.End)throw new FormatException("E_REFINEMENT_CONTRACT: trailing annotation tokens");_index=resume;}
                 }
-                Expect("{");
+                bool contracted = annotations.Count != 0 || _index != contractStart;
+                string closer = "}";
+                if (!Take("{"))
+                {
+                    if (Take("::")) closer = "end";
+                    else if (Current.Text == "begin")
+                    {
+                        if (contracted && !VerifiedHeaderHasNewline())
+                            throw new FormatException("E_SYNTAX: contracted begin must start on a later line");
+                        Expect("begin");
+                        closer = "end";
+                    }
+                    else throw new FormatException("E_SYNTAX: expected verified callable body opener");
+                }
+                if (closer == "end" && Current.Text is ("begin" or "::" or "{"))
+                    throw new FormatException("E_SYNTAX: combined verified callable body openers");
                 var body = new List<StructuredStmt>();
                 while (!StrictI64 && Take("val"))
                 {
@@ -379,9 +424,10 @@ public static partial class OresParser
                     verifiedUpperBounds.Add(local, value.UpperBounds);
                     body.Add(new StructuredLet(at, local, IrValueType.I64, value.Expression, StructuredBindingKind.Val));
                 }
-                if (StrictI64) {
+                if (StrictI64)
+                {
                     body.AddRange(ParseStrictReturns(declared, guaranteed, name, upperParameters, parameters, required, 0));
-                    if(!StrictAlwaysReturns(body))throw new FormatException("E_VERIFY_UNSUPPORTED: strict function must return on all paths");
+                    if (!StrictAlwaysReturns(body)) throw new FormatException("E_VERIFY_UNSUPPORTED: strict function must return on all paths");
                 }
                 else
                 {
@@ -400,7 +446,7 @@ public static partial class OresParser
                     Expect(";");
                     body.Add(new StructuredReturn(returnAt, returned.Expression));
                 }
-                Expect("}");
+                if (!Take(closer)) throw new FormatException("E_SYNTAX: missing or mismatched verified callable closer");
                 if (main)
                 {
                     if (Current.Text.Length != 0)
@@ -483,14 +529,22 @@ public static partial class OresParser
             };
             var right=VerifiedExpression(0);left.Type.Unit.RequireCompatible(right.Type.Unit);
             var yes=SnapshotStrict();var no=SnapshotStrict();
-            if(left.Expression is StructuredRead read && facts.TryGetValue(read.Name,out var binding)
-                && right.Type.Range.Minimum==right.Type.Range.Maximum)
+            void Project(QuantityTerm operand, VerifiedI64Range peer, string cmpOp)
             {
-                string inverse=op switch {"<"=>">=","<="=>">",">"=>"<=",">="=>"<","=="=>"!=",_=>"=="};
-                long n=right.Type.Range.Minimum;
-                yes[read.Name]=binding with { Range=binding.Range.Restrict(op,n) };
-                no[read.Name]=binding with { Range=binding.Range.Restrict(inverse,n) };
+                if(operand.Expression is not StructuredRead read || !facts.TryGetValue(read.Name,out var binding))return;
+                var original=binding.Range;
+                VerifiedI64Range Edge(string test)
+                {
+                    if(test=="==")return original.Restrict(">=",peer.Minimum).Restrict("<=",peer.Maximum);
+                    if(test=="!="&&peer.Minimum!=peer.Maximum)return original;
+                    return original.Restrict(test,test is "<" or "<="?peer.Maximum:peer.Minimum);
+                }
+                string inverse=cmpOp switch {"<"=>">=","<="=>">",">"=>"<=",">="=>"<","=="=>"!=",_=>"=="};
+                yes[read.Name]=binding with { Range=Edge(cmpOp) };
+                no[read.Name]=binding with { Range=Edge(inverse) };
             }
+            Project(left,right.Type.Range,op);
+            Project(right,left.Type.Range,op switch {"<"=>">","<="=>">=",">"=>"<",">="=>"<=",_=>op});
             return new(new StructuredBinary(at,cmp,left.Expression,right.Expression,IrValueType.Bool),yes,no);
         }
         private List<StructuredStmt> ParseStrictReturns(RefinedQuantity declared,RefinedQuantity guaranteed,
@@ -498,32 +552,59 @@ public static partial class OresParser
             RefinedQuantity[] required,int depth)
         {
             if(depth>16)throw new FormatException("E_VERIFY_UNSUPPORTED: strict return depth");
-            if(Current.Text=="}")return new();
+            // A nested brace body may fall through; the callable closer may also be end.
+            // Each caller checks its own closer and the top level requires all-path return.
+            if(Current.Text is "}" or "end")return new();
             int at=Current.Offset;
-            // A val captures the current value and proof facts before later writes.
-            // Keep the declaration in source order in the structured CFG.
+            if(Current.Text is "break" or "continue"){
+                if(strictLoopExits.Count==0)throw new FormatException("E_VERIFY_UNSUPPORTED: loop exit outside strict while");
+                bool breaking=Take("break");
+                if(!breaking)Expect("continue");
+                Expect(";");
+                if(Current.Text!="}")throw new FormatException("E_VERIFY_UNSUPPORTED: statement after unconditional loop exit");
+                var loop=strictLoopExits.Peek();
+                if(breaking)loop.HasBreak=true;
+                else foreach(var pair in loop.Writes)
+                    pair.Value.Require(verifiedLocals[pair.Key],"E_REFINEMENT_BINDING","continue backedge "+pair.Key);
+                return new(){breaking?(StructuredStmt)new StructuredBreak(at):new StructuredContinue(at)};
+            }
             if(Take("val"))
             {
-                RefinedQuantity? type = null;
+                RefinedQuantity? type=null;
                 string local;
-                if (_index + 1 < tokens.Count && tokens[_index + 1].Text == "=")
-                    local = ReadVerifiedName();
-                else if (_index + 1 < tokens.Count && tokens[_index + 1].Text == ":")
-                {
-                    local = ReadVerifiedName();
-                    Expect(":");
-                    type = ReadRefinedType();
+                if(_index+1<tokens.Count&&tokens[_index+1].Text=="=")local=ReadVerifiedName();
+                else if(_index+1<tokens.Count&&tokens[_index+1].Text==":"){
+                    local=ReadVerifiedName();Expect(":");type=ReadRefinedType();
+                }else{type=ReadRefinedType();local=ReadVerifiedName();}
+                if(strictArrays.ContainsKey(local))throw new FormatException("E_VERIFY_UNSUPPORTED: reused array binding");
+                if(Current.Text==";")throw new FormatException("E_MISSING_INITIALIZER: explicit initializer required");
+                Expect("=");
+                if(Take("Array")){
+                    if(type is not null||verifiedLocals.ContainsKey(local))
+                        throw new FormatException("E_VERIFY_UNSUPPORTED: fixed array requires fresh inferred val");
+                    Expect(".");Expect("of");Expect("(");
+                    var cells=new List<QuantityTerm>();var statements=new List<StructuredStmt>();
+                    do{
+                        if(cells.Count>=16||strictArrayCells>=64)throw new FormatException("E_UNIT_LIMIT: fixed array cell budget");
+                        var cell=VerifiedExpression(0);
+                        RefinedQuantity.Scalar.Unit.RequireCompatible(cell.Type.Unit);
+                        string generated=StrictCellPrefix+(strictArrayCells++);
+                        statements.Add(new StructuredLet(at,generated,IrValueType.I64,cell.Expression,StructuredBindingKind.Val));
+                        cells.Add(new QuantityTerm(new StructuredRead(at,generated,IrValueType.I64),cell.Type));
+                    }while(Take(","));
+                    Expect(")");Expect(";");
+                    var range=cells[0].Type.Range;
+                    foreach(var cell in cells)range=range.Join(cell.Type.Range);
+                    verifiedLocals.Add(local,RefinedQuantity.Scalar with {Range=range});
+                    verifiedUpperBounds.Add(local,Array.Empty<string>());strictArrays.Add(local,cells);
+                    statements.AddRange(ParseStrictReturns(declared,guaranteed,name,upperParameters,parameters,required,depth+1));
+                    return statements;
                 }
-                else
-                {
-                    type = ReadRefinedType();
-                    local = ReadVerifiedName();
-                }
-                Expect("="); var value = VerifiedExpression(0); Expect(";");
-                type ??= value.Type;
-                type.Require(value.Type,"E_REFINEMENT_BINDING","immutable snapshot "+local);
+                var value=VerifiedExpression(0);Expect(";");
+                type??=value.Type;
+                type.Require(value.Type,"E_REFINEMENT_BINDING","immutable binding "+local);
                 if(!verifiedLocals.TryAdd(local,type with {Range=value.Type.Range}))
-                    throw new FormatException("E_REFINEMENT_DUPLICATE: duplicate verified binding");
+                    throw new FormatException("E_REFINEMENT_DUPLICATE: duplicate immutable binding");
                 verifiedUpperBounds.Add(local,value.UpperBounds);
                 var tail=ParseStrictReturns(declared,guaranteed,name,upperParameters,parameters,required,depth+1);
                 tail.Insert(0,new StructuredLet(at,local,IrValueType.I64,value.Expression,StructuredBindingKind.Val));
@@ -533,6 +614,8 @@ public static partial class OresParser
             {
                 var type=ReadRefinedType();
                 string local=ReadVerifiedName();
+                if(strictArrays.ContainsKey(local))throw new FormatException("E_VERIFY_UNSUPPORTED: reused array binding");
+                if(Current.Text==";")throw new FormatException("E_MISSING_INITIALIZER: explicit initializer required");
                 Expect("=");var value=VerifiedExpression(0);Expect(";");
                 type.Require(value.Type,"E_REFINEMENT_BINDING","mutable binding "+local);
                 if(!verifiedLocals.TryAdd(local,type with {Range=value.Type.Range}))
@@ -579,14 +662,27 @@ public static partial class OresParser
                     invariant.Require(header[key],"E_REFINEMENT_BINDING","loop entry "+key);
                     header[key]=invariant;verifiedUpperBounds[key]=Array.Empty<string>();
                 }
+                // Invalidate all relations referencing a written identity.
+                foreach(var key in verifiedUpperBounds.Keys.ToArray())
+                    verifiedUpperBounds[key]=verifiedUpperBounds[key].Where(bound=>!writes.Contains(bound)).ToArray();
                 var headerBounds=new Dictionary<string,IReadOnlyCollection<string>>(verifiedUpperBounds,StringComparer.Ordinal);
                 var p=StrictCondition(header,0);
                 Expect("{");RestoreStrict(p.Yes);
-                var loopBody=ParseStrictReturns(declared,guaranteed,name,upperParameters,parameters,required,depth+1);
+                var invariants=new Dictionary<string,RefinedQuantity>(StringComparer.Ordinal);
+                foreach(var key in writes)invariants.Add(key,savedMutable[key]);
+                var loop=new StrictLoopExitContext(invariants);
+                strictLoopExits.Push(loop);
+                List<StructuredStmt> loopBody;
+                try { loopBody=ParseStrictReturns(declared,guaranteed,name,upperParameters,parameters,required,depth+1); }
+                finally { strictLoopExits.Pop(); }
                 Expect("}");
-                if(!StrictAlwaysReturns(loopBody))foreach(var key in writes)
+                // Validate the body first so missing initializers and unsafe
+                // expressions are diagnosed even for a zero-trip loop.
+                if(writes.Count==0 && !loop.HasBreak && !StrictAlwaysReturns(loopBody))
+                    throw new FormatException("E_VERIFY_UNSUPPORTED: strict while requires an update or exit");
+                if(!StrictAlwaysStops(loopBody))foreach(var key in writes)
                     savedMutable[key].Require(verifiedLocals[key],"E_REFINEMENT_BINDING","loop backedge "+key);
-                RestoreStrict(p.No);
+                RestoreStrict(loop.HasBreak?header:p.No);
                 verifiedUpperBounds.Clear();
                 foreach(var pair in headerBounds)verifiedUpperBounds.Add(pair.Key,pair.Value);
                 strictMutable.Clear();
@@ -619,7 +715,7 @@ public static partial class OresParser
                 }
                 var noFacts=SnapshotStrict();
                 var noBounds=new Dictionary<string,IReadOnlyCollection<string>>(verifiedUpperBounds,StringComparer.Ordinal);
-                bool yr=StrictAlwaysReturns(yes),nr=StrictAlwaysReturns(no);
+                bool yr=StrictAlwaysStops(yes),nr=StrictAlwaysStops(no);
                 var statements=new List<StructuredStmt>{new StructuredIf(at,p.Test,yes,no)};
                 RestoreStrict(incoming);
                 verifiedUpperBounds.Clear();strictMutable.Clear();
@@ -641,11 +737,19 @@ public static partial class OresParser
             foreach(int upper in upperParameters)
             {
                 string parameter=parameters[upper].Name;
-                if(!returned.UpperBounds.Contains(parameter)&&!returned.Type.Range.AtMost(required[upper].Range))
+                if(!returned.UpperBounds.Contains(parameter)&&!returned.Type.Range.AtMost(verifiedLocals[parameter].Range))
                     throw new FormatException("E_REFINEMENT_POSTCONDITION: cannot prove result <= "+parameter);
             }
             Expect(";");
             return new(){new StructuredReturn(at,returned.Expression)};
+        }
+
+        private static bool StrictAlwaysStops(IReadOnlyList<StructuredStmt> body)
+        {
+            if(body.Count==0)return false;
+            return body[^1] is StructuredReturn or StructuredBreak or StructuredContinue ||
+                body[^1] is StructuredIf branch && branch.Else is not null &&
+                StrictAlwaysStops(branch.Then) && StrictAlwaysStops(branch.Else);
         }
 
         private static bool StrictAlwaysReturns(IReadOnlyList<StructuredStmt> body)
@@ -856,6 +960,22 @@ public static partial class OresParser
             {
                 if (!verifiedLocals.TryGetValue(name, out var type))
                     throw new FormatException($"E_REFINEMENT_NAME: unknown immutable value '{name}'");
+                if(strictArrays.TryGetValue(name,out var cells)){
+                    if(!Take("["))throw new FormatException("E_VERIFY_UNSUPPORTED: array cannot escape or be used as scalar");
+                    var index=VerifiedExpression(depth+1);Expect("]");
+                    RefinedQuantity.Scalar.Unit.RequireCompatible(index.Type.Unit);
+                    long lo=index.Type.Range.Minimum,hi=index.Type.Range.Maximum;
+                    if(lo<0||hi>=cells.Count)throw new FormatException("E_VERIFY_UNPROVEN: index not proved within receiver bounds");
+                    if(index.Expression is not (StructuredRead or StructuredInt))
+                        throw new FormatException("E_VERIFY_UNSUPPORTED: fixed index requires local or literal");
+                    StructuredExpr value=cells[(int)hi].Expression;
+                    var range=cells[(int)hi].Type.Range;
+                    for(long k=hi-1;k>=lo;k--){
+                        var cell=cells[(int)k];range=range.Join(cell.Type.Range);
+                        value=new StructuredConditional(at,new StructuredBinary(at,StructuredOperator.EqualI64,index.Expression,new StructuredInt(at,k),IrValueType.Bool),cell.Expression,value,IrValueType.I64);
+                    }
+                    return new(value,RefinedQuantity.Scalar with {Range=range},depth+1);
+                }
                 return new(new StructuredRead(at, name, IrValueType.I64), type, Bounds: verifiedUpperBounds[name]);
             }
             if (!verifiedFunctions.TryGetValue(name, out var function))

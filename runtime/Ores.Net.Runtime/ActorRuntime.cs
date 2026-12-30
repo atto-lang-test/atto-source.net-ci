@@ -8,6 +8,11 @@ namespace Ores.Net.Runtime;
 public delegate void ActorMessageHandler(
     ActorContext context, ReadOnlyMemory<byte> message);
 
+// Synchronous borrowed payload; unlike ReadOnlyMemory this cannot be retained
+// in ordinary safe C# heap state or cross a suspension.
+public delegate void ActorBorrowedMessageHandler(ActorContext context,
+    scoped ReadOnlySpan<byte> message);
+
 /// <summary>
 /// Host-substrate I/O continuation: executes on the actor's existing bounded
 /// carrier domain, with the same non-reentrant actor turn as mailbox DATA.
@@ -21,6 +26,8 @@ public delegate void ActorIoReadyHandler(ActorContext context);
 /// </summary>
 public sealed class ActorRuntimeOptions
 {
+    // Optional aggregate admission limits. Share one gate across runtimes for a tenant.
+    public ActorSpawnQuotaGate? SpawnQuota { get; init; }
     public int MaxActors { get; init; } = 4096;
     public int MessagesPerDispatch { get; init; } = 64;
     public int MailboxMessages { get; init; } = 1024;
@@ -184,6 +191,10 @@ public sealed class ActorContext
 
     public ActorArenaLifetimePin PinLifetime() =>
         _arena.AcquireLifetimePin(_turn);
+
+    // Trusted host transport adapter; the callback receives no new turn authority.
+    internal Task TrackExternalCompletion(Func<Task> start) =>
+        _arena.TrackExternalCompletion(_turn, start);
 
     public ActorScratchHandle AllocateScratch(int bytes, int alignment = 8) =>
         _arena.AllocateScratch(_turn, bytes, alignment);
@@ -432,10 +443,12 @@ public sealed class ActorRuntime : IDisposable
     {
         private readonly ActorRuntime _owner;
 
+        internal ActorSpawnQuotaGate.Permit SpawnPermit;
+
         internal ActorCell(ActorRuntime owner, ActorKind kind,
-            ActorMailbox mailbox, ActorArena arena, ActorMessageHandler handler,
+            ActorMailbox mailbox, ActorArena arena, ActorMessageHandler? handler,
             int stackBytes, int maxStackFrames, ActorIoBudget ioBudget,
-            ActorIoReadyHandler? ioReadyHandler)
+            ActorIoReadyHandler? ioReadyHandler, ActorBorrowedMessageHandler? borrowedHandler)
         {
             _owner = owner;
             Kind = kind;
@@ -443,6 +456,7 @@ public sealed class ActorRuntime : IDisposable
             Arena = arena;
             FrameStorage = new ActorFrameStorage(arena, stackBytes, maxStackFrames);
             Handler = handler;
+            BorrowedHandler = borrowedHandler;
             IoReadyHandler = ioReadyHandler;
             Reference = mailbox.CurrentRef;
             Io = new ActorIoEnvelope(mailbox, ioBudget);
@@ -459,7 +473,8 @@ public sealed class ActorRuntime : IDisposable
         internal ulong NextExecutionSequence;
         internal ActorIoEnvelope Io { get; }
         internal ActorIoHostPort HostIo { get; }
-        internal ActorMessageHandler Handler { get; }
+        internal ActorMessageHandler? Handler { get; }
+        internal ActorBorrowedMessageHandler? BorrowedHandler { get; }
         internal ActorIoReadyHandler? IoReadyHandler { get; }
         internal ActorRef Reference { get; }
         internal Action DispatchAction { get; }
@@ -526,17 +541,28 @@ public sealed class ActorRuntime : IDisposable
     public ActorRef Spawn(ActorKind kind, ActorMessageHandler handler) =>
         SpawnCore(kind, handler, null);
 
-    private ActorRef SpawnCore(ActorKind kind, ActorMessageHandler handler,
-        ActorIoReadyHandler? ioReadyHandler)
+    // Explicit restricted native profile; the existing retainable API is unchanged.
+    public ActorRef SpawnBorrowed(ActorKind kind, ActorBorrowedMessageHandler handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
+        if (_options.NativeMailboxSlotBytes == 0)
+            throw new InvalidOperationException("Borrowed dispatch requires bounded native mailbox storage");
+        return SpawnCore(kind, null, null, handler);
+    }
+
+    private ActorRef SpawnCore(ActorKind kind, ActorMessageHandler? handler,
+        ActorIoReadyHandler? ioReadyHandler, ActorBorrowedMessageHandler? borrowedHandler = null)
+    {
+        if (borrowedHandler is null) ArgumentNullException.ThrowIfNull(handler);
+        Delegate selected = (Delegate?)borrowedHandler ?? handler!;
+
         // A C# async lambda can otherwise bind to this void-returning delegate
         // as async-void. It returns to RunCell at the first suspension, which
         // would end the physical actor turn and allow the next message to run
         // while the continuation later resumes outside actor admission.
         // Oreslang suspension requires a compiler/runtime-owned logical turn
         // ledger; until that exists on this host surface, fail closed.
-        if (handler.Method.IsDefined(typeof(AsyncStateMachineAttribute), inherit: false))
+        if (selected.GetInvocationList().Any(d => d.Method.IsDefined(typeof(AsyncStateMachineAttribute), inherit: false)))
             throw new ArgumentException(
                 "async/async-void host actor handlers are forbidden; suspension requires scheduler-owned logical actor continuation lowering",
                 nameof(handler));
@@ -552,10 +578,25 @@ public sealed class ActorRuntime : IDisposable
                 throw new OverflowException("Actor runtime ID space exhausted");
 
             ulong candidateId = _nextActorId + 1;
+            int stackBytes = _options.ActorStackBytes == 0
+                ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4))
+                : _options.ActorStackBytes;
+            var quota = _options.SpawnQuota;
+            // Stack capacity is a separate policy dimension within persistent storage.
+            // NativeBudgetBytes still limits physical allocation independently.
+            // Native mailboxes reserve a full slab, even if the queue byte cap is smaller.
+            // Account for the larger capacity across all runtimes sharing this tenant gate.
+            ulong mailboxCharge = Math.Max((ulong)_options.MailboxBytes,
+                (ulong)_options.NativeMailboxSlotBytes * (ulong)_options.MailboxMessages);
+            var permit = quota?.Reserve(new ActorSpawnQuotaGate.Charge(
+                (ulong)_options.ActorPersistentBytes + (ulong)_options.ActorScratchBytes,
+                (ulong)stackBytes, mailboxCharge, (ulong)_options.MailboxMessages)) ?? default;
+            ActorSpawnQuotaGate.InitLease? init = null;
             ActorArena? arena = null;
             ActorMailbox? mailbox = null;
             try
             {
+                init = quota?.BeginInit(permit);
                 mailbox = _options.NativeMailboxSlotBytes == 0
                     ? new ActorMailbox(candidateId,
                         _options.MailboxMessages, _options.MailboxBytes)
@@ -574,11 +615,15 @@ public sealed class ActorRuntime : IDisposable
                     _nativeBudget,
                     _options.DemandBackedActorHeaps);
 
-                int stackBytes = _options.ActorStackBytes == 0
-                    ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4))
-                    : _options.ActorStackBytes;
                 var cell = new ActorCell(this, kind, mailbox, arena, handler,
-                    stackBytes, _options.ActorMaxStackFrames, _ioBudget, ioReadyHandler);
+                    stackBytes, _options.ActorMaxStackFrames, _ioBudget, ioReadyHandler, borrowedHandler);
+                if (init is { } lease)
+                {
+                    bool ready = quota!.CompleteInit(lease, true);
+                    init = null;
+                    if (!ready) throw new InvalidOperationException("Actor spawn retired during initialization");
+                    cell.SpawnPermit = permit;
+                }
                 _actors.Add(candidateId, cell);
                 try
                 {
@@ -597,6 +642,12 @@ public sealed class ActorRuntime : IDisposable
                 // Rollback must refund the native queued slab AND actor arena.
                 arena?.Dispose();
                 mailbox?.Dispose();
+                if (quota != null)
+                {
+                    if (init is { } failed) quota.CompleteInit(failed, false);
+                    quota.Retire(permit);
+                    quota.ReleaseAfterQuiescence(permit);
+                }
                 throw;
             }
         }
@@ -685,6 +736,10 @@ public sealed class ActorRuntime : IDisposable
     }
 
     public void Send(ActorRef destination, ReadOnlySpan<byte> payload)
+        => SendMailboxMessage(destination, payload);
+
+    // Bounded in-process mailbox admission, not transport I/O.
+    internal void SendMailboxMessage(ActorRef destination, ReadOnlySpan<byte> payload)
     {
         ActorCell cell = Lookup(destination);
 
@@ -817,7 +872,8 @@ public sealed class ActorRuntime : IDisposable
 
     // Statically bound capability-provider dispatch. This is the existing
     // bounded mailbox admission, not a socket send or asynchronous offload.
-    internal void PostHostMessage(ActorRef actor) => Send(actor, ReadOnlySpan<byte>.Empty);
+    internal void PostHostMessage(ActorRef actor, ReadOnlySpan<byte> payload = default) =>
+        Send(actor, payload);
 
     public void Dispose()
     {
@@ -894,11 +950,18 @@ public sealed class ActorRuntime : IDisposable
     // Call only while cell.Gate is held. Native queue delivery may allocate a
     // managed owned copy; a faulted dequeue stops the actor instead of leaking
     // native leases or rescheduling forever.
-    private bool TryReceiveMailbox(ActorCell cell, out byte[]? payload, out bool faulted)
+    private bool TryReceiveMailbox(ActorCell cell, scoped Span<byte> borrowed,
+        out byte[]? payload, out int length, out bool faulted)
     {
         faulted = false;
+        length = 0;
         try
         {
+            if (cell.BorrowedHandler is not null)
+            {
+                payload = null;
+                return cell.Mailbox.TryReceiveInto(borrowed, out length);
+            }
             return cell.Mailbox.TryReceive(out payload);
         }
         catch (Exception)
@@ -921,11 +984,14 @@ public sealed class ActorRuntime : IDisposable
 
         try
         {
+            // One bounded stack buffer per carrier dispatch, never per message.
+            Span<byte> borrowed = stackalloc byte[cell.BorrowedHandler is null ? 0 : _options.NativeMailboxSlotBytes];
             int processed = 0;
             while (processed < _options.MessagesPerDispatch)
             {
                 byte[] payload = Array.Empty<byte>();
                 bool ioReadyTurn;
+                int borrowedLength = 0;
                 ActorArenaTurn turn;
 
                 lock (cell.Gate)
@@ -945,10 +1011,9 @@ public sealed class ActorRuntime : IDisposable
                         ioReadyTurn = true;
                         cell.PreferIo = false;
                     }
-                    else if (TryReceiveMailbox(cell, out byte[]? dequeued, out bool dequeueFaulted) &&
-                        dequeued is not null)
+                    else if (TryReceiveMailbox(cell, borrowed, out byte[]? dequeued, out borrowedLength, out bool dequeueFaulted))
                     {
-                        payload = dequeued;
+                        payload = dequeued ?? Array.Empty<byte>();
                         ioReadyTurn = false;
                         cell.PreferIo = true;
                     }
@@ -979,7 +1044,10 @@ public sealed class ActorRuntime : IDisposable
                         // signal owns no buffer. Failed admission retires the
                         // actor and scrubs any pending I/O at finalization.
                         if (!ioReadyTurn)
+                        {
                             CryptographicOperations.ZeroMemory(payload);
+                            CryptographicOperations.ZeroMemory(borrowed);
+                        }
                         Interlocked.Increment(ref _faultedTurns);
                         cell.Faulted = true;
                         MarkStoppingLocked(cell);
@@ -1008,8 +1076,10 @@ public sealed class ActorRuntime : IDisposable
                                 cell.IoReadyHandler!(context);
                                 inputRecordsRead = context.IoInputRecordsRead;
                             }
+                            else if (cell.BorrowedHandler is not null)
+                                cell.BorrowedHandler(context, borrowed[..borrowedLength]);
                             else
-                                cell.Handler(context, payload);
+                                cell.Handler!(context, payload);
                             // Swallowing a quota fault cannot turn this receive
                             // into successful completion of its actor generation.
                             execution.Stack.ValidateSynchronousTurnExit(turn);
@@ -1033,7 +1103,10 @@ public sealed class ActorRuntime : IDisposable
                 finally
                 {
                     if (!ioReadyTurn)
+                    {
                         CryptographicOperations.ZeroMemory(payload);
+                        CryptographicOperations.ZeroMemory(borrowed);
+                    }
                     if (succeeded)
                     {
                         if (ioReadyTurn)
@@ -1138,8 +1211,7 @@ public sealed class ActorRuntime : IDisposable
         // Only the physical finalizer disposes I/O: in-flight actor turns
         // must finish before their private DATA buffers can be scrubbed.
         cell.Io.Dispose();
-        cell.Arena.Retire();
-        cell.Arena.TryReclaim();
+        bool reclaimed = cell.Arena.Retire();
         _pubSub.RetireActor(cell.Reference);
 
         lock (_gate)
@@ -1148,14 +1220,38 @@ public sealed class ActorRuntime : IDisposable
                 ReferenceEquals(current, cell))
                 _actors.Remove(cell.Reference.Id);
         }
-        // The observer capability is a terminal *outcome*, not just a
-        // physical-retirement notification. Do not retain or expose a
-        // thrown guest exception (which could capture actor-private data).
-        if (cell.Faulted)
-            cell.Terminated.TrySetException(new InvalidOperationException(
+        // Logical retirement frees the registry slot. External owners may
+        // still hold the native arena, so gate the terminal outcome on its
+        // exact reclamation without blocking a carrier.
+        var quota = _options.SpawnQuota;
+        quota?.Retire(cell.SpawnPermit);
+        if (reclaimed)
+        {
+            quota?.ReleaseAfterQuiescence(cell.SpawnPermit);
+            PublishTermination(cell.Terminated, cell.Faulted);
+        }
+        else
+            _ = PublishAfterReclamationAsync(cell.Arena.WaitForReclamationAsync(),
+                cell.Terminated, cell.Faulted, quota, cell.SpawnPermit);
+    }
+
+    private static async Task PublishAfterReclamationAsync(Task reclaimed,
+        TaskCompletionSource terminated, bool faulted, ActorSpawnQuotaGate? quota,
+        ActorSpawnQuotaGate.Permit permit)
+    {
+        await reclaimed.ConfigureAwait(false);
+        quota?.ReleaseAfterQuiescence(permit);
+        PublishTermination(terminated, faulted);
+    }
+
+    private static void PublishTermination(TaskCompletionSource terminated, bool faulted)
+    {
+        // Keep actor-private data in the actor. Only publish the outcome.
+        if (faulted)
+            terminated.SetException(new InvalidOperationException(
                 "Actor terminated after an unhandled fault"));
         else
-            cell.Terminated.TrySetResult();
+            terminated.SetResult();
     }
 
     private void EnsureOpenLocked()

@@ -20,11 +20,16 @@ static class Program
 
     private static void HostMailboxTickets()
     {
-        var a = new HostProxyMailboxTicketsV1(13, 14, 1);
-        var b = new HostProxyMailboxTicketsV1(13, 14, 1);
+        var a = new HostProxyMailboxTicketsV1(11, 13, 14, 1);
+        var b = new HostProxyMailboxTicketsV1(11, 13, 14, 1);
+        Check(a.TrySendTicket(Route(101) with { Tenant = 88 }, 7).Status == HostTicketAdmissionStateV1.Stale);
+        Check(a.Begin() is null);
         var first = Admit(a, Route(101), 11);
         var firstTurn = a.Begin()!;
         Check(firstTurn.Value == 11);
+        var forged = new HostTurnV1(first, 999);
+        Check(!a.Commit(forged, 999) && !a.Panic(forged));
+        Check(a.Snapshot(first)!.State == HostTicketStateV1.Started);
         var queued = Admit(a, Route(102), 12);
         Check(a.TrySendTicket(Route(103), 13).Status == HostTicketAdmissionStateV1.Full);
         var other = Admit(b, Route(104), 70);
@@ -45,7 +50,7 @@ static class Program
         Check(a.Snapshot(first)!.Result == 111 && a.Snapshot(queued)!.Result == 112);
         Check(a.CheckConservation() && b.CheckConservation());
 
-        var parallel = new HostProxyMailboxTicketsV1(13, 14, 256);
+        var parallel = new HostProxyMailboxTicketsV1(11, 13, 14, 256);
         var delivered = new System.Collections.Concurrent.ConcurrentBag<
             (long Input, HostMailboxTicketV1 Ticket)>();
         var producers = new System.Threading.Tasks.Task[4];
@@ -77,7 +82,7 @@ static class Program
         }
         Check(parallel.CheckConservation());
 
-        var doomed = new HostProxyMailboxTicketsV1(13, 14, 2);
+        var doomed = new HostProxyMailboxTicketsV1(11, 13, 14, 2);
         var fault = Admit(doomed, Route(201), -1);
         var faultTurn = doomed.Begin()!;
         var abandoned = Admit(doomed, Route(202), 20);
@@ -89,7 +94,7 @@ static class Program
             HostTicketAdmissionStateV1.Closed);
         Check(doomed.CheckConservation());
 
-        var restart = new HostProxyMailboxTicketsV1(13, 15, 1);
+        var restart = new HostProxyMailboxTicketsV1(11, 13, 15, 1);
         Check(restart.TrySendTicket(Route(204), 1).Status ==
             HostTicketAdmissionStateV1.Stale);
         Check(restart.Snapshot(fault) is null);
@@ -97,7 +102,7 @@ static class Program
         Check(restart.Commit(restart.Begin()!, 50));
         Check(restart.Snapshot(fresh)!.Result == 50 && restart.CheckConservation());
 
-        var stopping = new HostProxyMailboxTicketsV1(13, 14, 1);
+        var stopping = new HostProxyMailboxTicketsV1(11, 13, 14, 1);
         var stopTicket = Admit(stopping, Route(300), 3);
         stopping.Close();
         Check(stopping.TrySendTicket(Route(301), 3).Status ==
@@ -107,6 +112,71 @@ static class Program
         Console.WriteLine("ATTO_NET_HOST_PER_MAIL_TICKETS_128_CONCURRENT=PASS");
     }
 
+    private static void TerminalRaceTenantFence()
+    {
+        bool zeroRejected = false;
+        try { _ = new HostProxyMailboxTicketsV1(0, 13, 14, 1); }
+        catch (ArgumentException) { zeroRejected = true; }
+        Check(zeroRejected);
+        for (int i = 0; i < 64; ++i)
+        {
+            var m = new HostProxyMailboxTicketsV1(11, 13, 14, 1);
+            var other = new HostProxyMailboxTicketsV1(88, 13, 14, 1);
+            var id = Route((ulong)(5000 + i));
+            var foreign = id with { Tenant = 88 };
+            var a = Admit(m, id, 42);
+            var b = Admit(other, foreign, 43);
+            var denied = m.TrySendTicket(foreign, 99);
+            Check(denied.Status == HostTicketAdmissionStateV1.Stale && denied.Ticket is null);
+            var turn = m.Begin()!;
+            var otherTurn = other.Begin()!;
+            Check(!m.Commit(otherTurn, 99) && !other.Commit(turn, 99));
+            Check(m.Snapshot(b) is null && other.Snapshot(a) is null);
+            using var start = new System.Threading.Barrier(4);
+            bool committed = false, panicked = false;
+            HostTicketAdmissionV1? attacked = null;
+            var commit = new System.Threading.Thread(() => { start.SignalAndWait(); committed = m.Commit(turn, 42); });
+            var panic = new System.Threading.Thread(() => { start.SignalAndWait(); panicked = m.Panic(turn); });
+            var attack = new System.Threading.Thread(() => { start.SignalAndWait(); attacked = m.TrySendTicket(foreign, 99); });
+            commit.Start(); panic.Start(); attack.Start();
+            start.SignalAndWait();
+            commit.Join(); panic.Join(); attack.Join();
+            Check(committed != panicked);
+            Check(attacked is not null && attacked.Status == HostTicketAdmissionStateV1.Stale && attacked.Ticket is null);
+            var snapshot = m.Snapshot(a)!;
+            Check(snapshot.State == (committed ? HostTicketStateV1.Processed : HostTicketStateV1.Failed));
+            Check(snapshot.HasResult == committed);
+            if (committed) Check(snapshot.Result == 42);
+            Check(!m.Commit(turn, 99) && !m.Panic(turn));
+            Check(other.Commit(otherTurn, 43));
+            m.Close();
+            Check(m.TrySendTicket(foreign, 99).Status == HostTicketAdmissionStateV1.Stale);
+            Check(m.Begin() is null && m.CheckConservation() && other.CheckConservation());
+        }
+        Console.WriteLine("ATTO_NET_HOST_TERMINAL_RACES_64=PASS");
+    }
+
+    private static void ReceiptTerminalRaces()
+    {
+        var id = Route(765);
+        for (int i = 0; i < 256; ++i)
+        {
+            var gate = new ProxyReceiptGateV1(id);
+            Check(gate.ApplyVerified(id, ReceiptEventV1.Admitted));
+            Check(gate.ApplyVerified(id, ReceiptEventV1.Started));
+            using var start = new System.Threading.Barrier(3);
+            bool processed = false, failed = false;
+            var a = new System.Threading.Thread(() => { start.SignalAndWait(); processed = gate.ApplyVerified(id, ReceiptEventV1.Processed); });
+            var b = new System.Threading.Thread(() => { start.SignalAndWait(); failed = gate.ApplyVerified(id, ReceiptEventV1.Failed); });
+            a.Start(); b.Start(); start.SignalAndWait(); a.Join(); b.Join();
+            var s = gate.Snapshot();
+            Check(processed != failed);
+            Check(s.Stage == (processed ? ReceiptStageV1.Processed : ReceiptStageV1.Started));
+            Check(s.Outcome == (failed ? ReceiptOutcomeV1.Failed : ReceiptOutcomeV1.Pending));
+            Check(gate.ApplyVerified(id, ReceiptEventV1.DurableResult) == processed);
+        }
+        Console.WriteLine("NET_RECEIPT_TERMINAL_RACES_PASS rounds=256");
+    }
     private static int Main()
     {
         var id = new ReceiptIdentityV1(1, 11, 12, 13, 14, 17, 15, 16, 1);
@@ -148,7 +218,9 @@ static class Program
         Check(!failed.ApplyVerified(id, ReceiptEventV1.Processed));
         var invalid = new ProxyReceiptGateV1(id with {Tenant = 0});
         Check(!invalid.ApplyVerified(id with {Tenant = 0}, ReceiptEventV1.Admitted));
+        ReceiptTerminalRaces();
         HostMailboxTickets();
+        TerminalRaceTenantFence();
         Console.WriteLine("HOST_MODEL_ONLY proxy receipt v1 assertions passed");
         return 0;
     }

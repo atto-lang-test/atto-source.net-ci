@@ -1,7 +1,7 @@
-# Exact 35 original Atto compiler blobs retained from #26/#191 plus 3 new cross-feature negative fixtures.
+# Exact current direct-CIL integration blobs; revised sequence documentation pin replaces its historical pin.
 # SHA-1 Git object ID TAB repo-relative path. No private-source export approval is implied.
 1dec4dddd18007f6e3691f1192853daac024a8cc	docs/DIRECT_CIL_FLOAT_DIVISION_ADMISSION_V1.md
-71db81e48564fce742ba2525a775bcdf3905af84	docs/DIRECT_CIL_GUEST_V0.md
+2e19cbef77ce60cd76628640f6ce631bb00243d0	docs/DIRECT_CIL_GUEST_V0.md
 bcb843ea3c8b68f4cd1fed846cea5a1fe08b2154	fixtures/cil/float-division.atto
 30849fa8e2884772d430cd792877bef3e00a6ef8	fixtures/cil/negative/float-result-as-int-arg.atto
 2dde225d8e0d7defe89826688fd0e27ccce11582	fixtures/cil/negative/float-result-in-int-return.atto
@@ -30,8 +30,8 @@ b73e30920c480b2cfd8ee58b72775c4e21bd092d	fixtures/match-return-forms-v1/negative
 d1d4d75ec344e3bdd77814f01085afb9872b5214	fixtures/match-return-forms-v1/negative/stdio-empty-arguments.atto
 a6a400c1b1d2268c9ba50df110f85ff05d29d9dc	fixtures/match-return-forms-v1/negative/stdio-missing-return.atto
 737acdbaa7ebdbbbbec0bb01396c30176c2a18e1	fixtures/match-return-forms-v1/negative/stdio-nonint.atto
-9217cf9ee701928aaca47733a7cfbc4552e91582	fixtures/match-return-forms-v1/negative/stdio-too-many-arguments.atto
-297eebeac5eb35e49da5a50cc504e2b0ac9e5b5d	fixtures/match-return-forms-v1/negative/stdio-unknown-member.atto
+8ac82963c30e8c3a58c461dac8dce7e2d8fe66a4	fixtures/match-return-forms-v1/negative/stdio-too-many-arguments.atto
+007d5d739c602f9864290563a85f2c0c299d656e	fixtures/match-return-forms-v1/negative/stdio-unknown-member.atto
 11192dd065aa1192687a185809077bc28515477b	fixtures/match-return-forms-v1/negative/unguarded-after-default.atto
 e49fd45f9bca8618ee1fbe6aaae914c80cd1e34f	fixtures/match-return-forms-v1/negative/unsupported-adt-is-pattern.atto
 0b2addfef29cd76d60d90bf081f4d326ea2d70df	fixtures/match-return-forms-v1/pass/match-guard-block-caret.atto

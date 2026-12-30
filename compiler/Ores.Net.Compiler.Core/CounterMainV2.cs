@@ -50,7 +50,9 @@ public static partial class OresParser
         if (worker is "self" or "stdio" or "await" or "handle_state")
             throw new FormatException("E_COUNTER_MAIN: reserved worker name");
         r.Expect("="); r.Expect("spawn"); r.Expect(actor.ActorName);
-        r.Expect("("); r.Expect(")"); r.Expect(";");
+        r.Expect("("); r.Expect(")");
+        r.RejectUnloweredSpawnOptions();
+        r.Expect(";");
         r.Expect("await"); r.Expect(worker); r.Expect(".");
         r.Expect("get_ready"); r.Expect("("); r.Expect(")"); r.Expect(";");
 
@@ -113,6 +115,12 @@ public static partial class OresParser
     {
         private readonly List<MainToken> _tokens = new();
         private int _index;
+        internal CounterMainReader(List<Token> tokens, int budget = 2049)
+        {
+            if (tokens.Count > budget) throw new FormatException("E_ACTOR_LIFECYCLE: token budget");
+            foreach (var token in tokens) _tokens.Add(new MainToken(token.Text, token.Offset));
+        }
+
         internal CounterMainReader(string source)
         {
             ArgumentNullException.ThrowIfNull(source);
@@ -187,6 +195,29 @@ public static partial class OresParser
         }
 
         private MainToken At => _tokens[_index];
+        // The six-file scalar counter profile has no typed startup/resource ABI.
+        // Do not reinterpret an option-bearing spawn as the ordinary zero-arg form.
+        internal void ExpectCriticalWrite()
+        {
+            int start = At.Offset;
+            Expect("critical");
+            Expect("-");
+            if (At.Offset != start + 9) throw new FormatException("E_CRITICAL_WRITE");
+            Expect("write");
+        }
+
+        internal bool TakeLifecycle(string token)
+        {
+            if (At.Text != token) return false;
+            _index++;
+            return true;
+        }
+
+        internal void RejectUnloweredSpawnOptions()
+        {
+            if (At.Text == "with")
+                throw new FormatException("E_SPAWN_OPTIONS_UNSUPPORTED: grouped actor spawn requires typed initialization, resource admission and runtime lowering");
+        }
         internal void Expect(string word)
         {
             if (At.Text != word)
