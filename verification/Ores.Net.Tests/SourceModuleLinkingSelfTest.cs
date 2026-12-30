@@ -57,9 +57,9 @@ internal static class SourceModuleLinkingSelfTest
         {
         string policyPath = Path.Combine(root, "core-policy-alias.atto");
         File.WriteAllText(policyPath, """
-            import module budget_growth_v2 as core_plan from "atto.core/budget_growth_v2";
+            import namespace budget_growth_v2 as core_plan from core.budget_growth_v2;
             import module budget_growth_v2 as old_plan from "atto.alloc/budget_growth_v2";
-            import module html_text_width_v1 as core_width from "atto.core/html_text_width_v1";
+            import namespace html_text_width_v1 as core_width from 'core.html_text_width_v1';
             import module html_text_width_v1 as old_width from "atto.std/html_text_width_v1";
             pub fnc main(): int {
               return core_plan.plan(8,8,1,32,24) + old_plan.plan(8,8,1,32,24)

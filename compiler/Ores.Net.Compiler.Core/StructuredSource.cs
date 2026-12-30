@@ -1723,7 +1723,8 @@ public static partial class OresStructuredParser
                 // Core wildcard lane, never a caller-supplied path.
                 if (Take("namespace"))
                 {
-                    string alias = Name();
+                    string selected = Name();
+                    string alias = Take("as") ? Name() : selected;
                     if (!Take("from"))
                         throw Error("import namespace requires manifest-verified multi-file package linker");
                     string selector = Current.Text;
@@ -1732,7 +1733,7 @@ public static partial class OresStructuredParser
                     if (selector.Length >= 2 && (selector[0] == '"' || selector[0] == '\'') &&
                         selector[^1] == selector[0])
                         selector = selector[1..^1];
-                    else if (selector == "core" && Take("."))
+                    else if ((selector is "core" or "alloc" or "std") && Take("."))
                     {
                         if (Current.Text.Length == 0) throw Error("import namespace requires manifest-verified multi-file package linker");
                         selector += "." + Current.Text;
@@ -1745,6 +1746,24 @@ public static partial class OresStructuredParser
                         "core.cell" => "atto.core/cell",
                         _ => null
                     };
+                    if (canonical is null)
+                    {
+                        string[] parts = selector.Split('.');
+                        if (parts.Length == 2 && (parts[0] is "core" or "alloc" or "std") && parts[1] == selected)
+                        {
+                            string path = "atto." + parts[0] + "/" + parts[1];
+                            // The same bundled registry authenticates both
+                            // the namespace view and the historical module view.
+                            if (OresSourceModuleCompiler.ResolveLayered(path) is not null)
+                            {
+                                UnsafeStdlibImportAdmission.RequireGuestSafe(path);
+                                Expect(";");
+                                if (imports.Count >= 64) throw Error("Import declaration budget exceeded");
+                                imports.Add(new SourceImport("module", alias, path, offset, selected));
+                                continue;
+                            }
+                        }
+                    }
                     if (canonical is null || Current.Text != ";")
                         throw Error("import namespace requires manifest-verified multi-file package linker");
                     UnsafeStdlibImportAdmission.RequireGuestSafe(canonical);
