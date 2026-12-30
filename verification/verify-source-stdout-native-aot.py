@@ -33,10 +33,17 @@ define actor Loud as
     return;
   }
 end
+define class ReplyCounter as pub let int count = 0; end
+fnc quiet_reply(mut ReplyCounter counter, take! HttpExchange mut exchange): Future<void> {
+  set counter.count <- counter.count + 1;
+  val String body = counter.count == 1 ? "quiet" : "unexpected";
+  return exchange.respond(200, "text/plain", body);
+}
 define actor Quiet as
   susp receive(ActorMail<String> mail): void {
     val request = http.claim(mail.value);
-    await request.respond(200, "text/plain", "quiet");
+    val counter = new ReplyCounter();
+    await quiet_reply(borrow! counter, take! request);
     self.end();
     return;
   }
@@ -52,8 +59,8 @@ pub susp fnc main(): void {
       await request.respond(200, "text/plain", "stop");
       break;
     fi
-    if request.target eq "/loud" do loud.dispatch(mut request);
-    else quiet.dispatch(mut request);
+    if request.target eq "/loud" do loud.dispatch(borrow! request);
+    else quiet.dispatch(borrow! request);
     fi
   }
   await server.shutdown(1000);

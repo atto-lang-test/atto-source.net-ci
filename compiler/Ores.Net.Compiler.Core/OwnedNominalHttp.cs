@@ -468,25 +468,29 @@ public static partial class OresStructuredParser
                     EnsureWritable(receiver);
                     string arguments = Arguments([new Parameter("status", Int, ParameterMode.Value),
                         new Parameter("content_type", Text, ParameterMode.Value)], receiver, mutableReceiver: true);
-                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.Start({arguments})");
+                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.Start({arguments})",
+                        BorrowedResponseFuture: receiver.Mode == Access.Borrow);
                 }
                 case "write":
                 {
                     EnsureWritable(receiver);
                     string arguments = Arguments([new Parameter("text", Text, ParameterMode.Value)], receiver, mutableReceiver: true);
-                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.Write({arguments})");
+                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.Write({arguments})",
+                        BorrowedResponseFuture: receiver.Mode == Access.Borrow);
                 }
                 case "write_bytes":
                 {
                     EnsureWritable(receiver);
                     string arguments = Arguments([new Parameter("bytes", new NominalType("Array", Int), ParameterMode.Borrow)],
                         receiver, mutableReceiver: true);
-                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.WriteBytes({arguments}.Entries)");
+                    return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.WriteBytes({arguments}.Entries)",
+                        BorrowedResponseFuture: receiver.Mode == Access.Borrow);
                 }
                 case "finish":
                     EnsureWritable(receiver);
                     Expect("("); Expect(")");
-                    return new Value(ResponseFuture, Access.Owned, receiver.Code + ".Finish()", ResponseFuture: true);
+                    return new Value(ResponseFuture, Access.Owned, receiver.Code + ".Finish()", ResponseFuture: true,
+                        BorrowedResponseFuture: receiver.Mode == Access.Borrow);
                 case "abort":
                     EnsureWritable(receiver);
                     Expect("("); Expect(")");
@@ -515,7 +519,7 @@ public static partial class OresStructuredParser
                         new Parameter("content_type", Text, ParameterMode.Value),
                         new Parameter("body", new NominalType("Array", Int), ParameterMode.Borrow)], receiver, mutableReceiver: true);
                     return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.RespondBytes({arguments}.Entries)",
-                        ResponseFuture: true);
+                        ResponseFuture: true, BorrowedResponseFuture: receiver.Mode == Access.Borrow);
                 }
                 case "respond":
                 {
@@ -525,7 +529,7 @@ public static partial class OresStructuredParser
                         new Parameter("content_type", Text, ParameterMode.Value),
                         new Parameter("body", Text, ParameterMode.Value)], receiver, mutableReceiver: true);
                     return new Value(ResponseFuture, Access.Owned, $"{receiver.Code}.Respond({arguments})",
-                        ResponseFuture: true);
+                        ResponseFuture: true, BorrowedResponseFuture: receiver.Mode == Access.Borrow);
                 }
                 default:
                     throw Error("HTTP", "unsupported HttpExchange operation " + member);

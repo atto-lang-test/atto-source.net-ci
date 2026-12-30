@@ -444,6 +444,7 @@ public static partial class OresStructuredParser
                     $"GuestActorTrapBridge.FromActor({observe})", Writable: true);
             }
             Value operand = Prefix();
+            RequireRetainableValue(operand);
             if (operand.Type.Void)
             {
                 string settled = suspending
