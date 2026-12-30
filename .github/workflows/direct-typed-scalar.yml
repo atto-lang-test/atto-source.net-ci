@@ -6,6 +6,8 @@ on:
       - 'tests/Atto.Cil.Guest.Host/**'
       - 'contracts/atto-parity-v1/vrtl_admission.atto'
       - 'scripts/test-direct-typed-scalar.sh'
+      - 'scripts/test-pure-conditionals.py'
+      - 'tests/fixtures/pure-conditionals-scalar-v1.json'
       - 'verification/formal/direct-typed-scalar-v1.smt2'
       - '.github/workflows/direct-typed-scalar.yml'
   workflow_dispatch:
@@ -39,6 +41,7 @@ jobs:
           actual="$(timeout 60s z3 -smt2 verification/formal/direct-typed-scalar-v1.smt2)"
           test "$(printf '%s\n' "$actual" | paste -sd ' ' -)" = 'unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat'
           echo 'DIRECT_TYPED_ABSTRACT_PASS unsat=9 sat=3'
+          python3 scripts/test-pure-conditionals.py
           bash scripts/test-direct-typed-scalar.sh
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git diff --exit-code HEAD --

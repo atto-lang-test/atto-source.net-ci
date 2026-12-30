@@ -26,7 +26,18 @@ pub fnc main(): int {
 }
 ATTO
 mkdir -p artifacts
-for id in vrtl lazy; do
+cat >"$work/arms.atto" <<'ATTO'
+fnc pick(int x): int {
+  const int value = if x < 0 then 9223372036854775807 + 1
+                    elif x eq 0 then const int a = 20; a * 2 + 2;
+                    else 0 fi;
+  return value;
+}
+pub fnc main(): int {
+  if false do return 0; elif true do return pick(0); else do return 1; fi
+}
+ATTO
+for id in vrtl lazy arms; do
   test ! -e artifacts/AttoGuest.dll && test ! -L artifacts/AttoGuest.dll
   dotnet "$compiler" --typed-scalar-v1 "$work/$id.atto" artifacts/AttoGuest.dll
   test -s artifacts/AttoGuest.dll
@@ -58,7 +69,7 @@ reject() {
   echo "TYPED_SCALAR_REJECT $id"
 }
 cp "$work/vrtl.atto" "$work/legacy.atto"
-reject legacy 'E_LEX: unsupported source character at 281'
+reject legacy 'E_LEX: unsupported source character at 516'
 printf '%s\n' 'pub fnc main(): int { if 1 then return 42; fi return 1; }' >"$work/condition.atto"
 printf '%s\n' 'pub fnc main(): int { if true then return false; fi return 42; }' >"$work/return.atto"
 printf '%s\n' 'pub fnc main(): int { if true && 1 then return 42; fi return 1; }' >"$work/operand.atto"
@@ -68,4 +79,4 @@ printf '%s\n' 'pub fnc main(): int { return missing; }' >"$work/undefined.atto"
 for id in condition return operand argument; do reject "$id" E_TYPE --typed-scalar-v1; done
 reject missing-fi E_PARSE --typed-scalar-v1
 reject undefined E_SYMBOL --typed-scalar-v1
-echo 'TYPED_SCALAR_PASS positive=4 negative=7'
+echo 'TYPED_SCALAR_PASS positive=6 negative=7'
