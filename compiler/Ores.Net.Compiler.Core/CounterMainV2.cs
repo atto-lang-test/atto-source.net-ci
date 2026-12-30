@@ -115,9 +115,9 @@ public static partial class OresParser
     {
         private readonly List<MainToken> _tokens = new();
         private int _index;
-        internal CounterMainReader(List<Token> tokens)
+        internal CounterMainReader(List<Token> tokens, int budget = 2049)
         {
-            if (tokens.Count > 2049) throw new FormatException("E_ACTOR_LIFECYCLE: token budget");
+            if (tokens.Count > budget) throw new FormatException("E_ACTOR_LIFECYCLE: token budget");
             foreach (var token in tokens) _tokens.Add(new MainToken(token.Text, token.Offset));
         }
 
@@ -197,6 +197,15 @@ public static partial class OresParser
         private MainToken At => _tokens[_index];
         // The six-file scalar counter profile has no typed startup/resource ABI.
         // Do not reinterpret an option-bearing spawn as the ordinary zero-arg form.
+        internal void ExpectCriticalWrite()
+        {
+            int start = At.Offset;
+            Expect("critical");
+            Expect("-");
+            if (At.Offset != start + 9) throw new FormatException("E_CRITICAL_WRITE");
+            Expect("write");
+        }
+
         internal bool TakeLifecycle(string token)
         {
             if (At.Text != token) return false;
