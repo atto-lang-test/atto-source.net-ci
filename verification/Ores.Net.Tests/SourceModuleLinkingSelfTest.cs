@@ -55,6 +55,32 @@ internal static class SourceModuleLinkingSelfTest
         string outside = root + "-outside.ores";
         try
         {
+        string policyPath = Path.Combine(root, "core-policy-alias.atto");
+        File.WriteAllText(policyPath, """
+            import module budget_growth_v2 as core_plan from "atto.core/budget_growth_v2";
+            import module budget_growth_v2 as old_plan from "atto.alloc/budget_growth_v2";
+            import module html_text_width_v1 as core_width from "atto.core/html_text_width_v1";
+            import module html_text_width_v1 as old_width from "atto.std/html_text_width_v1";
+            pub fnc main(): int {
+              return core_plan.plan(8,8,1,32,24) + old_plan.plan(8,8,1,32,24)
+                + core_width.octet_width(38) + old_width.octet_width(38);
+            }
+            """);
+        var policies = OresSourceModuleCompiler.Compile(policyPath, new[] { root });
+        Require(policies.Sources.Count == 3, "former policy selectors share canonical core source identities");
+        foreach (string unit in new[] { "budget_growth_v2", "html_text_width_v1" })
+        {
+            string digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+                File.ReadAllBytes(Path.Combine("stdlib", "core", unit + ".atto"))));
+            Require(policies.Sources.Single(source => source.Path == "@atto.core/" + unit + ".atto").Sha256 == digest,
+                "policy must resolve the exact pinned shared source: " + unit);
+        }
+        string policyDll = Path.Combine(root, "core-policy.dll");
+        CilEmitter.EmitLibrary(policies.Module, policyDll);
+        using (var image = AssemblyDefinition.ReadAssembly(policyDll))
+            Require(CfgCilTestInterpreter.Evaluate(image.MainModule.Types.Single(t => t.Name == "OresProgram")
+                .Methods.Single(m => m.Name == "Run")) == 42, "both policy aliases execute the shared source");
+
         // Compile and execute the actual .atto compiler-owned modules through CIL.
         // Native AOT runs the same embedded source and identity-pinned linker.
         string coreSicFixture = File.ReadAllText(Path.Combine("core", "tests", "slice_iter_cmp_smoke.atto"));

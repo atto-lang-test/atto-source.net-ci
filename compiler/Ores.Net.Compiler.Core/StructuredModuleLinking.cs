@@ -79,9 +79,9 @@ public static class OresSourceModuleCompiler
             ["core/byte_budget"] = ("core", "Atto.Lib.Core.ByteBudget", "862f0393fab9df148f376cc84ed27e10cf68082a8899e2ba67e600d561e3b31a"),
             ["alloc/capacity_plan"] = ("alloc", "Atto.Lib.Alloc.CapacityPlan", "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428"),
             ["std/stream_watermarks"] = ("std", "Atto.Lib.Std.StreamWatermarks", "e68572c4e9af518416894bcdae6cad20bed7f9d464793f84be795e8901f60eae"),
-            ["core/utf8_width_v1"] = ("core", "Atto.Lib.Core.Utf8WidthV1", "77e2b3fc4dc2ef41b261d63dddc92a8ebb8c309f8faca691d6dc78e26deabdbd"),
-            ["alloc/budget_growth_v2"] = ("alloc", "Atto.Lib.Alloc.BudgetGrowthV2", "bfcdc8e8a3facab39f4812f9806095c6b468ee21f5ef759e7abf6418c9ef86cc"),
-            ["std/html_text_width_v1"] = ("std", "Atto.Lib.Std.HtmlTextWidthV1", "86c8419a6d9c9f96fb2939acb8a7e5a92adf0cc1ed59b31d082384778cab34e0"),
+            ["core/utf8_width_v1"] = ("core", "Atto.Lib.Core.Utf8WidthV1", "eb6ec2e83eac3d07a798fb49e4e6c8dd09e2af104d1d9ea733d2ef17b67683bf"),
+            ["core/budget_growth_v2"] = ("core", "Atto.Lib.Core.BudgetGrowthV2", "5d5d6baf82a03f6f46864f3bd461ed24a00b854d0f349606b817af7f3f86eba7"),
+            ["core/html_text_width_v1"] = ("core", "Atto.Lib.Core.HtmlTextWidthV1", "5269bef3fc9214df54da131d68ca681ec1f531f0aeb4c4d0eb56d4d1ee5d0459"),
         };
     private static readonly HashSet<string> V1Catalog = new(StringComparer.Ordinal)
     {
@@ -109,6 +109,7 @@ public static class OresSourceModuleCompiler
         bool valid = unit.Length is > 0 and <= 64 && unit[0] is >= 'a' and <= 'z' &&
             unit.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_');
         string key = layer + "/" + unit;
+        if (key is "alloc/budget_growth_v2" or "std/html_text_width_v1") key = "core/" + unit;
         if (valid && V1Units.ContainsKey(key)) return "@atto." + key + ".atto";
         // Hosted std keeps its historical diagnostic phrase on every root.
         string legacy = layer == "std" ? " (unsupported compiler-owned AttoLang library namespace)" : "";
