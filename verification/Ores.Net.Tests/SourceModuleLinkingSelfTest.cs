@@ -339,22 +339,30 @@ internal static class SourceModuleLinkingSelfTest
             Write("main.atto",
                 "import fnc twice from \"./base\"; fnc main():int{return twice(21);}");
             Write("base.ores","pub fnc twice(int n):int{return n * 2;}");
-            // Main's resolver: .atto is canonical, .ores legacy; when both
-            // spellings exist the unsuffixed import is ambiguous and denied.
-            Reject(() => OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root}),
-                "unsuffixed import with both .atto and .ores candidates", "Ambiguous AttoLang source import");
+            // A canonical importer selects its .atto twin, even if .ores
+            // exists beside it. Legacy importers retain their fallback.
+            Write("base.ores", "pub fnc twice(int n):int{return 7;}");
+            var canonicalTwin = OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root});
+            Require(canonicalTwin.Sources.Any(x=>x.Path.EndsWith("base.atto")) &&
+                    !canonicalTwin.Sources.Any(x=>x.Path.EndsWith("base.ores")),
+                "canonical unsuffixed import must select only .atto");
+            string twinAssembly = Path.Combine(root,"AttoCanonicalTwin.dll");
+            CilEmitter.EmitLibrary(canonicalTwin.Module, twinAssembly);
+            using (var twinImage = AssemblyDefinition.ReadAssembly(twinAssembly))
+                Require(CfgCilTestInterpreter.Evaluate(twinImage.MainModule.Types.Single(t => t.Name == "OresProgram")
+                    .Methods.Single(m => m.Name == "Run")) == 42, "canonical twin guest result");
             File.Delete(Path.Combine(root,"base.atto"));
-            var suffix = OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root});
-            Require(suffix.Sources.Any(x=>x.Path.EndsWith("base.ores")) &&
-                    !suffix.Sources.Any(x=>x.Path.EndsWith("base.atto")),
-                "unsuffixed import resolves the only existing legacy .ores candidate");
+            Reject(() => OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root}),
+                "canonical extensionless import cannot fall back to legacy", "Source import is missing");
+            Write("base.ores", "pub fnc twice(int n):int{return n * 2;}");
+            Write("legacy-entry.ores", "import fnc twice from \"./base\"; fnc main():int{return twice(21);}");
+            var legacySuffix = OresSourceModuleCompiler.Compile(Path.Combine(root,"legacy-entry.ores"),new[]{root});
+            Require(legacySuffix.Sources.Any(x=>x.Path.EndsWith("base.ores")), "legacy importer preserves legacy fallback");
             string suffixAssembly = Path.Combine(root,"AttoUnsuffixedLegacy.dll");
-            CilEmitter.EmitLibrary(suffix.Module, suffixAssembly);
+            CilEmitter.EmitLibrary(legacySuffix.Module, suffixAssembly);
             using (var suffixImage = AssemblyDefinition.ReadAssembly(suffixAssembly))
-                Require(CfgCilTestInterpreter.Evaluate(
-                    suffixImage.MainModule.Types.Single(t => t.Name == "OresProgram")
-                        .Methods.Single(m => m.Name == "Run"))==42,
-                    "legacy extension fallback must be executable and preserve called semantics");
+                Require(CfgCilTestInterpreter.Evaluate(suffixImage.MainModule.Types.Single(t => t.Name == "OresProgram")
+                    .Methods.Single(m => m.Name == "Run")) == 42, "legacy fallback guest result");
             string externalAtto = root+"-outside.atto";
             try
             {

@@ -292,9 +292,9 @@ public static class OresSourceModuleCompiler
                 : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(importer)!, specifier));
             if (Path.GetExtension(path).Length == 0)
             {
-                // .atto is canonical, .ores is legacy-compatible. Do not let
-                // directory contents silently choose between two existing
-                // files of the same logical import name.
+                // An unsuffixed canonical import selects only .atto. The
+                // legacy importer retains its existing explicit ambiguity
+                // and migration fallback policy.
                 if (RootIndex(path) < 0)
                     throw new FormatException("Source import escapes explicit source roots");
                 string canonical = path + ".atto";
@@ -302,11 +302,16 @@ public static class OresSourceModuleCompiler
                 // A dangling symlink is still a source identity candidate;
                 // File.Exists alone can silently ignore one and choose the
                 // other suffix. Probe without following the candidate.
-                bool hasCanonical = ProjectRootSourceResolver.MarkerExistsNoFollow(canonical);
-                bool hasLegacy = ProjectRootSourceResolver.MarkerExistsNoFollow(legacy);
-                if (hasCanonical && hasLegacy)
-                    throw new FormatException("Ambiguous AttoLang source import: use an explicit .atto or .ores suffix");
-                path = hasCanonical ? canonical : legacy;
+                if (Path.GetExtension(importer) == ".atto")
+                    path = canonical;
+                else
+                {
+                    bool hasCanonical = ProjectRootSourceResolver.MarkerExistsNoFollow(canonical);
+                    bool hasLegacy = ProjectRootSourceResolver.MarkerExistsNoFollow(legacy);
+                    if (hasCanonical && hasLegacy)
+                        throw new FormatException("Ambiguous AttoLang source import: use an explicit .atto or .ores suffix");
+                    path = hasCanonical ? canonical : legacy;
+                }
             }
             packageGraph?.RequireSameOwner(importer, path);
             return AdmitPath(path);

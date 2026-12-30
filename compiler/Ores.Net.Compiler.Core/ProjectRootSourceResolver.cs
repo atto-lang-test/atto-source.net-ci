@@ -120,7 +120,7 @@ public static class ProjectRootSourceResolver
         CheckNotReparsePoint(root);
         ValidateSourcePath(root, owner);
         string candidate = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(owner)!, specifier));
-        candidate = ResolveSourceExtension(candidate);
+        candidate = ResolveSourceExtension(candidate, Path.GetExtension(owner) == ".atto");
         if (!File.Exists(candidate))
             throw new FormatException("relative source file not found or unsupported extension");
         if (string.Equals(owner, candidate, OperatingSystem.IsWindows()
@@ -136,13 +136,13 @@ public static class ProjectRootSourceResolver
 
     // Canonical .atto wins for an extensionless import. Explicit legacy .ores
     // keeps working; unknown extensions must not be allowed as source.
-    private static string ResolveSourceExtension(string candidate)
+    private static string ResolveSourceExtension(string candidate, bool canonicalImporter = false)
     {
         string extension = Path.GetExtension(candidate);
         if (extension.Length == 0)
         {
             string canonical = candidate + ".atto";
-            return MarkerExistsNoFollow(canonical) ? canonical : candidate + ".ores";
+            return canonicalImporter || MarkerExistsNoFollow(canonical) ? canonical : candidate + ".ores";
         }
         if (!IsSourceExtension(extension))
             throw new FormatException("source imports require .atto or .ores extension");

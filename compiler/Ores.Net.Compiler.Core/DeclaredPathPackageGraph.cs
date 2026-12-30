@@ -39,6 +39,8 @@ internal sealed class DeclaredPathPackageGraph
             string manifest = Path.Combine(directory, ".atto.pkg.toml");
             if (ProjectRootSourceResolver.MarkerExistsNoFollow(manifest))
             {
+                if (ProjectRootSourceResolver.MarkerExistsNoFollow(Path.Combine(directory, ".ores.pkg.toml")))
+                    throw new FormatException("ambiguous package manifests: canonical and legacy markers coexist");
                 byte[] bytes = ReadManifest(manifest);
                 string text = Utf8.GetString(bytes);
                 if (!text.Contains("[package]", StringComparison.Ordinal) &&
