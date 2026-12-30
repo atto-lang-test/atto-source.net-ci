@@ -16,6 +16,7 @@ internal static class ActorRuntimeSelfTest
         RejectedMessagesDoNotStartCarriers();
         ForgedSameIdCannotObserveTermination();
         OneActorNeverRunsTwoHandlersConcurrently();
+        CooperativeHandoffReleasesDispatchAndHonorsStop();
         DeliveredMessageStorageIsTurnBound();
         PersistentShardSurvivesAcrossActorTurns();
         RetainedContextCannotUseExpiredTurn();
@@ -45,6 +46,89 @@ internal static class ActorRuntimeSelfTest
         Console.WriteLine("ACTOR_IO_HOST_INTEGRATION_PASS");
         Console.WriteLine(
             "PASS .NET integrated actor runtime mailbox, arena, domains, stop and fault isolation");
+    }
+
+    private static void CooperativeHandoffReleasesDispatchAndHonorsStop()
+    {
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = 8,
+            MessagesPerDispatch = 16,
+            Dispatcher = new ActorDispatcherOptions
+            {
+                PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1,
+                QueueCapacityPerDomain = 32
+            }
+        });
+        var order = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        using var resumed = new ManualResetEventSlim();
+        int committed = 0, discarded = 0;
+        var sibling = runtime.Spawn(ActorKind.Shared, (_, _) => order.Enqueue(2));
+        var actor = runtime.Spawn(ActorKind.Shared, (context, message) =>
+        {
+            if (message.Span[0] == 1)
+            {
+                order.Enqueue(1);
+                runtime.Send(sibling, new byte[] {2});
+                ActorRef self = context.Self;
+                context.StageHostCooperativeHandoff(
+                    commit: () =>
+                    {
+                        Interlocked.Increment(ref committed);
+                        runtime.PostHostMessage(self, new byte[] {3});
+                    },
+                    discard: () => Interlocked.Increment(ref discarded));
+            }
+            else
+            {
+                Require(message.Span[0] == 3, "cooperate resumed exact continuation payload");
+                order.Enqueue(3);
+                resumed.Set();
+            }
+        });
+        runtime.Send(actor, new byte[] {1});
+        Require(resumed.Wait(TimeSpan.FromSeconds(5)), "cooperative continuation completed");
+        Require(order.ToArray().SequenceEqual(new[] {1, 2, 3}) &&
+            committed == 1 && discarded == 0,
+            "cooperative handoff returns dispatch lease to already runnable sibling");
+        runtime.Stop(actor);
+        runtime.Stop(sibling);
+
+        using var staged = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var stopped = runtime.Spawn(ActorKind.Shared, (context, _) =>
+        {
+            context.StageHostCooperativeHandoff(
+                commit: () => Interlocked.Increment(ref committed),
+                discard: () => Interlocked.Increment(ref discarded));
+            staged.Set();
+            Require(release.Wait(TimeSpan.FromSeconds(5)), "STOP test releases the current physical turn");
+        });
+        Task terminal = runtime.ObserveTermination(stopped);
+        runtime.Send(stopped, new byte[] {1});
+        try
+        {
+            Require(staged.Wait(TimeSpan.FromSeconds(5)), "cooperate staged before STOP");
+            runtime.Stop(stopped);
+            Require(!terminal.IsCompleted, "STOP does not fake physical retirement");
+        }
+        finally { release.Set(); }
+        Require(terminal.Wait(TimeSpan.FromSeconds(5)) && committed == 1 && discarded == 1,
+            "stopped cooperative continuation was discarded and retired once");
+
+        var faulted = runtime.Spawn(ActorKind.Shared, (context, _) =>
+        {
+            context.StageHostCooperativeHandoff(
+                commit: () => Interlocked.Increment(ref committed),
+                discard: () => Interlocked.Increment(ref discarded));
+            throw new InvalidOperationException("fault before physical turn validation");
+        });
+        Task faultTerminal = runtime.ObserveTermination(faulted);
+        runtime.Send(faulted, new byte[] {1});
+        Require(WaitUntil(() => faultTerminal.IsCompleted) && faultTerminal.IsFaulted &&
+            committed == 1 && discarded == 2,
+            "failed physical-turn validation discards cooperative continuation once");
+        Console.WriteLine("NET_ACTOR_COOPERATIVE_HANDOFF_PASS dispatch_fairness=1 stop=1 fault=1");
     }
 
     private static void NativeMailboxSlabUsesTenantQuota()

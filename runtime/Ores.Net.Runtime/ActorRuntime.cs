@@ -188,6 +188,16 @@ public sealed class ActorContext
         _discardHostReply = discard;
     }
 
+    // A cooperative continuation is committed by the same physical-turn
+    // fence as a reply, but it must return the dispatch lease before resuming.
+    internal void StageHostCooperativeHandoff(Action commit, Action discard)
+    {
+        StageHostReply(commit, discard);
+        RequiresDispatchYield = true;
+    }
+
+    internal bool RequiresDispatchYield { get; private set; }
+
     internal bool HasStagedHostReply => _commitHostReply is not null;
 
     internal void CommitHostReply()
@@ -1197,7 +1207,7 @@ public sealed class ActorRuntime : IDisposable
                 }
 
                 processed++;
-                if (cell.Stopping)
+                if (cell.Stopping || context?.RequiresDispatchYield == true)
                     break;
             }
         }

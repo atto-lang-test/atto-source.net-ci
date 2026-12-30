@@ -5,6 +5,7 @@ internal interface ISourceReceiveControl
     void ScheduleTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation);
     void BindTask(Task task, SourceHttpMail mail);
     void ScheduleAwait(ActorContext actor, Task task, Action<ActorContext> continuation);
+    void ScheduleCooperate(ActorContext actor, Action<ActorContext> continuation);
 }
 
 /// <summary>
@@ -59,6 +60,9 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         public void ScheduleAwait(ActorContext actor, Task task, Action<ActorContext> continuation) =>
             pool.ScheduleAwait(this, actor, task, continuation);
 
+        public void ScheduleCooperate(ActorContext actor, Action<ActorContext> continuation) =>
+            pool.ScheduleCooperate(this, actor, continuation);
+
         public void ScheduleTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation) =>
             pool.ScheduleTimer(this, actor, milliseconds, continuation);
     }
@@ -71,10 +75,9 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         internal TaskCompletionSource Retired { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private sealed class AwaitSuspension(Task task, Action<ActorContext> continuation)
+    private sealed class AwaitSuspension(Action<ActorContext> continuation)
     {
         internal Guid Token { get; } = Guid.NewGuid();
-        internal Task Task { get; } = task;
         internal Action<ActorContext> Continuation { get; } = continuation;
         internal TaskCompletionSource Retired { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -279,43 +282,83 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
                 new InvalidOperationException("Logical HTTP receive frame failed validation")));
     }
 
-    private void ScheduleAwait(Invocation invocation, ActorContext actor, Task task,
+    private AwaitSuspension RegisterAwait(Invocation invocation, ActorContext actor,
         Action<ActorContext> continuation)
     {
         actor.ValidateActiveTurn();
-        AwaitSuspension suspension;
         lock (_gate)
         {
             if (invocation.Revoked || invocation.Slot.Actor != actor.Self)
                 throw new InvalidOperationException("Await outside admitted source receive");
             invocation.Awaits.RemoveAll(prior => prior.Retired.Task.IsCompleted);
-            suspension = new AwaitSuspension(task, continuation);
+            var suspension = new AwaitSuspension(continuation);
             invocation.Awaits.Add(suspension);
+            return suspension;
         }
+    }
+
+    private void PublishAwait(Invocation invocation, AwaitSuspension suspension)
+    {
+        try
+        {
+            bool publish;
+            lock (_gate)
+            {
+                publish = !invocation.Revoked && !invocation.Lease.SourceCancellation.IsCancellationRequested;
+                if (publish) invocation.Slot.Tokens.Add(suspension.Token,
+                    new Delivery(invocation, Phase.Await, suspension));
+            }
+            if (publish) _runtime.PostHostMessage(invocation.Slot.Actor, suspension.Token.ToByteArray());
+        }
+        catch (Exception failure)
+        {
+            invocation.Lease.Fail(failure);
+            invocation.Finished.TrySetException(failure);
+        }
+        finally { suspension.Retired.TrySetResult(); }
+    }
+
+    private void ScheduleAwait(Invocation invocation, ActorContext actor, Task task,
+        Action<ActorContext> continuation)
+    {
+        AwaitSuspension suspension = RegisterAwait(invocation, actor, continuation);
         try
         {
             _ = _scheduler.Run(async () =>
             {
-                try
-                {
-                    try { await task.WaitAsync(invocation.Lease.SourceCancellation); }
-                    catch (Exception) { /* Resume delivers the actual typed terminal outcome. */ }
-                    bool publish;
-                    lock (_gate)
-                    {
-                        publish = !invocation.Revoked && !invocation.Lease.SourceCancellation.IsCancellationRequested;
-                        if (publish) invocation.Slot.Tokens.Add(suspension.Token,
-                            new Delivery(invocation, Phase.Await, suspension));
-                    }
-                    if (publish) _runtime.PostHostMessage(invocation.Slot.Actor, suspension.Token.ToByteArray());
-                }
-                catch (Exception failure)
-                {
-                    invocation.Lease.Fail(failure);
-                    invocation.Finished.TrySetException(failure);
-                }
-                finally { suspension.Retired.TrySetResult(); }
+                try { await task.WaitAsync(invocation.Lease.SourceCancellation); }
+                catch (Exception) { /* Resume delivers the actual typed terminal outcome. */ }
+                PublishAwait(invocation, suspension);
             });
+        }
+        catch
+        {
+            suspension.Retired.TrySetResult();
+            throw;
+        }
+    }
+
+    private void ScheduleCooperate(Invocation invocation, ActorContext actor,
+        Action<ActorContext> continuation)
+    {
+        AwaitSuspension suspension = RegisterAwait(invocation, actor, continuation);
+        try
+        {
+            // The current actor carrier publishes its own runnable token only
+            // after physical frame/arena exit has been validated. ActorRuntime
+            // then relinquishes the current dispatch before consuming new mail.
+            actor.StageHostCooperativeHandoff(
+                commit: () => PublishAwait(invocation, suspension),
+                discard: () =>
+                {
+                    try
+                    {
+                        var failure = new InvalidOperationException("Cooperative HTTP receive was retired");
+                        invocation.Lease.Fail(failure);
+                        invocation.Finished.TrySetException(failure);
+                    }
+                    finally { suspension.Retired.TrySetResult(); }
+                });
         }
         catch
         {

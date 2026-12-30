@@ -1107,7 +1107,11 @@ public sealed class SourceHttpMail
     public SourceActorAwait Await(Task task) => new(this, task);
     public SourceActorAwait<T> Await<T>(Task<T> task) => new(this, task);
 
-    internal void ScheduleAwait(Task task, Action resume)
+    internal void ScheduleAwait(Task task, Action resume) => ScheduleHandoff(task, resume);
+
+    internal void ScheduleCooperate(Action resume) => ScheduleHandoff(null, resume);
+
+    private void ScheduleHandoff(Task? task, Action resume)
     {
         if (_awaitRegistrationFailure is not null) return;
         try
@@ -1116,13 +1120,15 @@ public sealed class SourceHttpMail
             if (_stateGuard) throw new InvalidOperationException("Actor state guard cannot suspend");
             ActorHttpExchange exchange = _claimed ?? _exchange ??
                 throw new InvalidOperationException("HTTP await has no exchange");
-            exchange.ScheduleSourceAwait(_actor, task, next =>
+            void Resume(ActorContext next)
             {
                 if (next.Self != _actor.Self)
                     throw new InvalidOperationException("Await resumed a foreign actor");
                 _actor = next;
                 resume();
-            });
+            }
+            if (task is null) exchange.ScheduleSourceCooperate(_actor, Resume);
+            else exchange.ScheduleSourceAwait(_actor, task, Resume);
         }
         catch (Exception failure)
         {

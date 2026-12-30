@@ -516,6 +516,58 @@ await SourceHttpEnvironment.RunAsync(async () =>
 Require(registrationAttempts == 1 && canceledResumptions == 0,
     "cancellation during await registration must never resume a retired source frame");
 Console.WriteLine("ATTO_NET_SOURCE_CANCELED_AWAIT_REGISTRATION_PASS");
+// A ready cooperative handoff stages its authenticated token but cannot
+// resume until the physical receive has committed. Shutdown racing the
+// staged token must revoke it rather than publish an obsolete continuation.
+var stagedCooperation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using var releaseCooperation = new ManualResetEventSlim();
+int cooperationResumptions = 0;
+await SourceHttpEnvironment.RunAsync(async () =>
+{
+    var listener = SourceHttpEnvironment.Listen("127.0.0.1", 0, 8, 1024, 30000);
+    var handler = new SourceHttpHandler(new ActorHttpEndpoint(ActorKind.Private, (context, exchange) =>
+    {
+        var mail = new SourceHttpMail(context, exchange);
+        mail.BeginLogicalReceive(async () =>
+        {
+            var request = mail.Claim();
+            await mail.Cooperate();
+            Interlocked.Increment(ref cooperationResumptions);
+            await request.Respond(200, "text/plain", "stale-cooperate");
+        });
+        stagedCooperation.TrySetResult();
+        Require(releaseCooperation.Wait(TimeSpan.FromSeconds(5)), "cooperation cancellation barrier");
+    }) { SourceGeneralAsync = true });
+    using var sourceClient = new HttpClient
+    {
+        BaseAddress = new Uri($"http://127.0.0.1:{listener.Port}"), Timeout = TimeSpan.FromSeconds(10)
+    };
+    Task<HttpResponseMessage> pending = sourceClient.GetAsync("/cancel-cooperate");
+    try
+    {
+        SourceHttpExchange request = await listener.AcceptAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        handler.Dispatch(request);
+        await stagedCooperation.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Require(Volatile.Read(ref cooperationResumptions) == 0,
+            "cooperative segment cannot resume before owning physical turn exits");
+        Task stopping = listener.ShutdownAsync(1000);
+        releaseCooperation.Set();
+        await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            using HttpResponseMessage canceledResponse = await pending;
+            Require(!canceledResponse.IsSuccessStatusCode, "cancelled cooperation did not publish a response");
+        }
+        catch (HttpRequestException) { /* Shutdown may close a canceled transport. */ }
+        Require(listener.Active == 0 && listener.Completed == 1,
+            "cancelled cooperation retired one admission");
+    }
+    finally { releaseCooperation.Set(); }
+});
+Require(cooperationResumptions == 0,
+    "cancellation before cooperative handoff commit fenced the stale source continuation");
+Console.WriteLine("ATTO_NET_SOURCE_CANCELED_COOPERATIVE_HANDOFF_PASS");
+
 // Immediate typed channel admission shares the root carrier queue and keeps
 // the original object in rejected outcomes. A probe must never register a
 // write or bypass a committed reader reservation.

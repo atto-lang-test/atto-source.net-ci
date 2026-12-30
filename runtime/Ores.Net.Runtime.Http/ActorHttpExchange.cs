@@ -105,6 +105,8 @@ public sealed class ActorHttpExchange
         _lease.BindSourceTask(actor, _generation, task, mail);
     internal void ScheduleSourceAwait(ActorContext actor, Task task, Action<ActorContext> continuation) =>
         _lease.ScheduleSourceAwait(actor, _generation, task, continuation);
+    internal void ScheduleSourceCooperate(ActorContext actor, Action<ActorContext> continuation) =>
+        _lease.ScheduleSourceCooperate(actor, _generation, continuation);
     internal void ValidateSourceOwner(ActorContext actor) =>
         _lease.Read(actor, _generation, _ => true);
 }
@@ -277,6 +279,17 @@ internal sealed class HttpExchangeLease
             control = _sourceReceive ?? throw new InvalidOperationException("Source logical receive is unbound");
         }
         control.ScheduleAwait(actor, task, continuation);
+    }
+
+    internal void ScheduleSourceCooperate(ActorContext actor, ulong generation, Action<ActorContext> continuation)
+    {
+        ISourceReceiveControl control;
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            control = _sourceReceive ?? throw new InvalidOperationException("Source logical receive is unbound");
+        }
+        control.ScheduleCooperate(actor, continuation);
     }
 
     internal CancellationToken SourceCancellation => _cancellation;

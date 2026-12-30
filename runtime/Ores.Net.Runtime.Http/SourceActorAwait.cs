@@ -46,8 +46,8 @@ public readonly struct SourceActorCooperate(SourceHttpMail mail)
     {
         public bool IsCompleted => false;
         public void GetResult() { }
-        public void OnCompleted(Action continuation) => mail.ScheduleAwait(Task.CompletedTask, continuation);
-        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(Task.CompletedTask, continuation);
+        public void OnCompleted(Action continuation) => mail.ScheduleCooperate(continuation);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleCooperate(continuation);
     }
 }
 
