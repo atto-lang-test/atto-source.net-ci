@@ -79,16 +79,27 @@ public sealed class SourceHttpEnvironment
             return 2;
         }
         long result = 0;
-        bool terminated = await RunCoreAsync(async () =>
+        try
         {
-            try { result = await main(); }
-            catch (GuestThrowSignal failure)
+            bool terminated = await RunCoreAsync(async () =>
             {
-                await ErrorLineAsync(failure.Error.Message);
-                result = 2;
-            }
-        }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
-        return terminated ? 143L : result;
+                try { result = await main(); }
+                catch (GuestThrowSignal failure)
+                {
+                    await ErrorLineAsync(failure.Error.Message);
+                    result = 2;
+                }
+            }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
+            return terminated ? 143L : result;
+        }
+        catch (ActorRuntime.WorkerTerminalFaultException failure)
+        {
+            // The direct owning CONTROL executor has already acknowledged
+            // the physical failure receipt. Only its sanitized terminal
+            // category reaches the host after all source children retire.
+            await Console.Error.WriteLineAsync(failure.Message).ConfigureAwait(false);
+            return 2;
+        }
     }
 
     private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false,
@@ -242,11 +253,20 @@ public sealed class SourceHttpEnvironment
             catch (OperationCanceledException) when (Volatile.Read(ref environment._stopping) != 0) { }
             finally
             {
-                await environment.StopListenersAsync();
-                await environment.RetireSourceChildrenAsync();
-                if (client is not null) await client.DisposeAsync();
-                if (tcp is not null) await tcp.DisposeAsync();
-                CurrentEnvironment.Value = prior;
+                try { await environment.StopListenersAsync(); }
+                finally
+                {
+                    try { await environment.RetireSourceChildrenAsync(); }
+                    finally
+                    {
+                        try
+                        {
+                            if (client is not null) await client.DisposeAsync();
+                            if (tcp is not null) await tcp.DisposeAsync();
+                        }
+                        finally { CurrentEnvironment.Value = prior; }
+                    }
+                }
             }
         });
         Task monitor = scheduler.Run(async () =>

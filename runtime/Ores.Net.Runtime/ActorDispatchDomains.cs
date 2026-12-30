@@ -218,6 +218,8 @@ public sealed class ActorDispatchDomains : IDisposable
     /// <summary>The calling carrier's lane in its domain, or -1 off-carrier.</summary>
     public static int CurrentLane => ActorDispatchPool.CurrentLaneIndex;
 
+    internal bool IsCurrentHostCarrier => HostPool.IsCurrentWorker;
+
     public long Steals => (_control?.Steals ?? 0) + _private.Steals + _shared.Steals + _untrusted.Steals;
 
     /// <summary>Accepted turns not yet claimed, across all domains.</summary>

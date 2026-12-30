@@ -600,15 +600,42 @@ public sealed class ActorRuntime : IDisposable
 
     /// <summary>Root-minted, generation-fenced worker membership and resource authority.
     /// This is an internal CONTROL capability, never a guest value or messaging address.</summary>
+    internal readonly record struct WorkerTerminalReceipt(Guid Supervisor, ActorRef Child,
+        OresVmHost.SupervisorTerminalKind Outcome);
+
+    internal readonly record struct PendingWorkerTerminal(WorkerTerminalReceipt Receipt,
+        TaskCompletionSource Terminated, ActorSpawnQuotaGate.Permit Permit);
+
     internal sealed class ActorWorkersSupervisor
     {
         internal Guid Id { get; } = Guid.NewGuid();
         internal ActorRuntime Owner { get; }
         internal ActorSpawnQuotaGate Quota { get; }
+        internal HostContinuationScheduler Control { get; }
         internal bool Fenced;
-        internal Dictionary<ActorRef, Task> Children { get; } = new();
-        internal ActorWorkersSupervisor(ActorRuntime owner, ActorSpawnQuotaGate quota)
-        { Owner = owner; Quota = quota; }
+        internal bool ControlScheduled;
+        internal Dictionary<ActorRef, Task> Children { get; }
+        internal Queue<PendingWorkerTerminal> Terminals { get; }
+        internal TaskCompletionSource Drained { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ulong Delivered;
+        internal ulong Faulted;
+        internal WorkerTerminalReceipt? LastFailure;
+
+        internal ActorWorkersSupervisor(ActorRuntime owner, ActorSpawnQuotaGate quota,
+            HostContinuationScheduler control, int maximumChildren)
+        {
+            Owner = owner; Quota = quota; Control = control;
+            // Reserve a terminal slot per possible child before publication.
+            Children = new(maximumChildren);
+            Terminals = new(maximumChildren);
+        }
+    }
+
+    internal sealed class WorkerTerminalFaultException : InvalidOperationException
+    {
+        internal WorkerTerminalFaultException() :
+            base("E_ACTOR_WORKER_FAULT: supervised actor terminated after an unhandled fault") { }
     }
 
     private int SpawnStackBytes => _options.ActorStackBytes == 0
@@ -634,7 +661,11 @@ public sealed class ActorRuntime : IDisposable
             ulong count = (ulong)maximumChildren;
             var gate = new ActorSpawnQuotaGate(new(checked(unit.Heap * count), checked(unit.Stacks * count),
                 checked(unit.MailboxBytes * count), checked(unit.Messages * count)), maximumChildren, 1);
-            return _workersSupervisor = new ActorWorkersSupervisor(this, gate);
+            // The workers CONTROL executor has its own reserved admission on
+            // existing host carriers. At most one pump is submitted at a time.
+            HostContinuationScheduler control = CreateHostContinuationScheduler(1);
+            try { return _workersSupervisor = new ActorWorkersSupervisor(this, gate, control, maximumChildren); }
+            catch { control.Dispose(); throw; }
         }
     }
 
@@ -646,6 +677,7 @@ public sealed class ActorRuntime : IDisposable
             if (!ReferenceEquals(_workersSupervisor, supervisor) || !ReferenceEquals(supervisor.Owner, this))
                 throw new InvalidOperationException("E_SUPERVISOR_SELECTION: foreign workers authority");
             supervisor.Fenced = true;
+            SetWorkersDrainedLocked(supervisor);
         }
     }
 
@@ -657,7 +689,7 @@ public sealed class ActorRuntime : IDisposable
             if (!ReferenceEquals(_workersSupervisor, supervisor) || !ReferenceEquals(supervisor.Owner, this) ||
                 !supervisor.Fenced)
                 throw new InvalidOperationException("E_SUPERVISOR_SELECTION: worker membership must be fenced before joining");
-            return Task.WhenAll(supervisor.Children.Values);
+            return supervisor.Drained.Task;
         }
     }
 
@@ -1035,6 +1067,14 @@ public sealed class ActorRuntime : IDisposable
             {
                 if (_closed)
                     return;
+                if (_workersSupervisor is { } workers)
+                {
+                    if (workers.Children.Count != 0 || workers.ControlScheduled)
+                        throw new InvalidOperationException("Fence and join the workers CONTROL executor before runtime disposal");
+                    workers.Fenced = true;
+                    SetWorkersDrainedLocked(workers);
+                    workers.Control.Dispose();
+                }
                 _closed = true;
                 cells = _actors.Values.ToArray();
             }
@@ -1398,20 +1438,93 @@ public sealed class ActorRuntime : IDisposable
     {
         if (cell.Workers is { } workers)
         {
+            bool schedule = false;
+            var receipt = new WorkerTerminalReceipt(workers.Id, cell.Reference,
+                cell.Faulted ? OresVmHost.SupervisorTerminalKind.Faulted : OresVmHost.SupervisorTerminalKind.Stopped);
             lock (_gate)
             {
-                // The membership receipt, the charge, and the physical
-                // retirement become visible together under the admission lock.
-                cell.SpawnQuota!.ReleaseAfterQuiescence(cell.SpawnPermit);
-                PublishTermination(cell.Terminated, cell.Faulted);
-                workers.Children.Remove(cell.Reference);
+                if (!ReferenceEquals(_workersSupervisor, workers) ||
+                    !workers.Children.TryGetValue(cell.Reference, out Task? expected) ||
+                    !ReferenceEquals(expected, cell.Terminated.Task))
+                    throw new InvalidOperationException("E_SUPERVISOR_SELECTION: missing worker terminal reservation");
+                workers.Terminals.Enqueue(new(receipt, cell.Terminated, cell.SpawnPermit));
+                if (!workers.ControlScheduled)
+                {
+                    workers.ControlScheduled = true;
+                    schedule = true;
+                }
             }
+            if (schedule) ScheduleWorkersControl(workers);
         }
         else
         {
             cell.SpawnQuota?.ReleaseAfterQuiescence(cell.SpawnPermit);
             PublishTermination(cell.Terminated, cell.Faulted);
         }
+    }
+
+    private void ScheduleWorkersControl(ActorWorkersSupervisor workers)
+    {
+        // A physical actor finalizer may publish the receipt, but the owner
+        // executes its CONTROL turn without capturing the actor's authority.
+        if (ExecutionContext.IsFlowSuppressed())
+            _ = workers.Control.Run(() => DrainWorkersControl(workers));
+        else
+        {
+            using (ExecutionContext.SuppressFlow())
+                _ = workers.Control.Run(() => DrainWorkersControl(workers));
+        }
+    }
+
+    private Task DrainWorkersControl(ActorWorkersSupervisor workers)
+    {
+        RequireHostPubSubAuthority("deliver workers terminal CONTROL");
+        if (!ReferenceEquals(TaskScheduler.Current, workers.Control) || !_domains.IsCurrentHostCarrier)
+            throw new InvalidOperationException("Worker terminal delivery requires its CONTROL executor");
+        lock (_gate)
+        {
+            // Respect the bounded CONTROL preference used by the existing
+            // supervisor runtime rather than monopolizing a shared carrier.
+            for (int at = 0; at < OresVmHost.SupervisorControlBurstLimit &&
+                workers.Terminals.TryDequeue(out PendingWorkerTerminal terminal); ++at)
+            {
+                var receipt = terminal.Receipt;
+                if (!ReferenceEquals(_workersSupervisor, workers) || receipt.Supervisor != workers.Id ||
+                    !workers.Children.TryGetValue(receipt.Child, out Task? expected) ||
+                    !ReferenceEquals(expected, terminal.Terminated.Task))
+                    throw new InvalidOperationException("E_SUPERVISOR_SELECTION: invalid worker terminal receipt");
+
+                ++workers.Delivered;
+                bool faulted = receipt.Outcome == OresVmHost.SupervisorTerminalKind.Faulted;
+                if (faulted)
+                {
+                    ++workers.Faulted;
+                    workers.LastFailure = receipt;
+                }
+
+                // Only the direct owner consumes the reserved terminal slot.
+                // Physical reclamation preceded publication; publish DONE to
+                // the child observer only after the owning CONTROL receipt.
+                workers.Quota.ReleaseAfterQuiescence(terminal.Permit);
+                workers.Children.Remove(receipt.Child);
+                if (faulted) terminal.Terminated.SetException(new WorkerTerminalFaultException());
+                else terminal.Terminated.SetResult();
+            }
+            if (workers.Terminals.Count == 0)
+            {
+                workers.ControlScheduled = false;
+                SetWorkersDrainedLocked(workers);
+                return Task.CompletedTask;
+            }
+        }
+        ScheduleWorkersControl(workers);
+        return Task.CompletedTask;
+    }
+
+    private static void SetWorkersDrainedLocked(ActorWorkersSupervisor workers)
+    {
+        if (workers.Fenced && workers.Children.Count == 0 && !workers.ControlScheduled)
+            workers.Drained.TrySetResult();
     }
 
     private static void PublishTermination(TaskCompletionSource terminated, bool faulted)
