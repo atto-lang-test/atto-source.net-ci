@@ -197,9 +197,9 @@ public static partial class OresParser
         private MainToken At => _tokens[_index];
         // The six-file scalar counter profile has no typed startup/resource ABI.
         // Do not reinterpret an option-bearing spawn as the ordinary zero-arg form.
-        internal bool TakeLifecycleUnder()
+        internal bool TakeLifecycle(string token)
         {
-            if (At.Text != "under") return false;
+            if (At.Text != token) return false;
             _index++;
             return true;
         }

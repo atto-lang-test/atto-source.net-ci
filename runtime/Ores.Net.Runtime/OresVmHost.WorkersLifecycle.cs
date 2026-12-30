@@ -6,18 +6,25 @@ public sealed partial class OresVmHost
 {
     // Trusted launcher for the closed, one-receive lifecycle profile. "workers"
     // is a fixed host binding. Guest arithmetic gets no host or ticket authority.
+    public static Task RunUnderWorkersAsync(string actorName, bool serial, long input,
+        Func<long, long> receive, Action<long> write, Action<string> observe) =>
+        RunUnderWorkersAsync(actorName, serial, input, receive, write, observe, false);
+
     public static async Task RunUnderWorkersAsync(string actorName, bool serial, long input,
-        Func<long, long> receive, Action<long> write, Action<string> observe)
+        Func<long, long> receive, Action<long> write, Action<string> observe, bool forwardToSibling)
     {
         ArgumentNullException.ThrowIfNull(receive);
         ArgumentNullException.ThrowIfNull(write);
         ArgumentNullException.ThrowIfNull(observe);
         ValidateActorStateName(actorName);
         const int stack = 1024;
-        var quota = new ActorSpawnQuotaGate(new(2 * AttoActorStateHeap.HeapBytes,
-            33 * stack, 8 * ActorMailbox.MaxMessageBytes, 2048), 2, 32);
+        int count = forwardToSibling ? 2 : 1;
+        ulong slots = (ulong)count + 1; // host supervisor plus all siblings
+        var quota = new ActorSpawnQuotaGate(new(slots * AttoActorStateHeap.HeapBytes,
+            (1UL + (ulong)count * 32) * stack, slots * 4 * ActorMailbox.MaxMessageBytes,
+            slots * 1024), (int)slots, 32);
         var host = new OresVmHost(quota, stack, maxTenants: 1);
-        var tenant = host.CreateIsolate("workers", maxActors: 2, maxActorWorkers: 1);
+        var tenant = host.CreateIsolate("workers", maxActors: (int)slots, maxActorWorkers: 1);
         host.Start(tenant);
         try
         {
@@ -26,51 +33,75 @@ public sealed partial class OresVmHost
             var workers = host.RegisterActor(tenant, 1, serial: true);
             try
             {
-                var child = host.RegisterSupervisedActor(tenant, workers, 2, serial);
-                bool stopped = false;
+                var scheduler = host.CreateTrustedScheduler();
+                ActorStateField[] fields = [new(ActorStateScalarKind.Int64)];
+                string layout = BuildActorStateLayoutIdentity(actorName, fields);
+                var children = new ActorTicket[count];
+                var addresses = new ActorRef[count];
+                var acknowledged = new bool[count];
+                int admitted = 0, stopped = 0;
                 try
                 {
-                    var scheduler = host.CreateTrustedScheduler();
-                    ActorStateField[] fields = [new(ActorStateScalarKind.Int64)];
-                    string layout = BuildActorStateLayoutIdentity(actorName, fields);
-                    host.ConfigureNamedActorState(tenant, child, actorName, layout, fields);
-                    var address = scheduler.Address(tenant, child);
-                    observe(serial ? "serial ready" : "ordinary ready");
-                    byte[] message = new byte[8];
-                    BinaryPrimitives.WriteInt64LittleEndian(message, input);
-                    host.SendActor(tenant, child, address, message);
-                    observe("sent");
-
-                    using var end = new CancellationTokenSource();
-                    long? reply = null;
-                    try
+                    // Both registrations must be ready before sending the first input.
+                    for (int i = 0; i < count; i++)
                     {
-                        await scheduler.RunPumpAsync(tenant, child, layout, (_, payload) =>
-                        {
-                            if (payload.Length != 8 || reply.HasValue)
-                                throw new InvalidOperationException("invalid lifecycle input");
-                            reply = receive(BinaryPrimitives.ReadInt64LittleEndian(payload.Span));
-                            end.Cancel(); // self.end after publishing one owned scalar
-                            return null;
-                        }, _ => throw new InvalidOperationException("unexpected receipt"),
-                        (_, _) => throw new InvalidOperationException("unexpected child terminal"),
-                        end.Token).ConfigureAwait(false);
+                        var child = host.RegisterSupervisedActor(tenant, workers, (ulong)i + 2, serial);
+                        children[admitted++] = child;
+                        host.ConfigureNamedActorState(tenant, child, actorName, layout, fields);
+                        addresses[i] = scheduler.Address(tenant, child);
+                        observe(serial ? "ready Serial" : "ready Concurrent");
                     }
-                    catch (OperationCanceledException e) when
-                        (end.IsCancellationRequested && e.CancellationToken == end.Token) { }
-                    if (!reply.HasValue) throw new InvalidOperationException("missing actor output");
-                    stopped = true;
-                    write(reply.Value);
+                    long value = input;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var child = children[i];
+                        // Forward only the scalar through a fresh mailbox copy. The first
+                        // actor's heap and admission permit are gone before the next send.
+                        byte[] message = new byte[8];
+                        BinaryPrimitives.WriteInt64LittleEndian(message, value);
+                        host.SendActor(tenant, child, addresses[i], message);
+                        observe("sent");
+                        using var end = new CancellationTokenSource();
+                        long? reply = null;
+                        try
+                        {
+                            await scheduler.RunPumpAsync(tenant, child, layout, (_, payload) =>
+                            {
+                                if (payload.Length != 8 || reply.HasValue)
+                                    throw new InvalidOperationException("invalid lifecycle input");
+                                reply = receive(BinaryPrimitives.ReadInt64LittleEndian(payload.Span));
+                                end.Cancel();
+                                return null;
+                            }, _ => throw new InvalidOperationException("unexpected receipt"),
+                            (_, _) => throw new InvalidOperationException("unexpected child terminal"),
+                            end.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException e) when
+                            (end.IsCancellationRequested && e.CancellationToken == end.Token) { }
+                        value = reply ?? throw new InvalidOperationException("missing actor output");
+                        host.RetireActor(tenant, child);
+                        stopped++;
+                    }
+                    write(value);
                     observe("output");
                 }
                 finally
                 {
-                    if (stopped) host.RetireActor(tenant, child);
-                    else host.RetireFaultedActor(tenant, child);
-                    if (!host.TryTakeSupervisorTerminal(tenant, workers, out var terminal) ||
-                        terminal.ChildId != child.Id || terminal.ChildEpoch != child.Epoch ||
-                        terminal.Outcome != (stopped ? SupervisorTerminalKind.Stopped : SupervisorTerminalKind.Faulted))
-                        throw new InvalidOperationException("missing or stale supervisor terminal");
+                    for (int i = stopped; i < admitted; i++)
+                        host.RetireFaultedActor(tenant, children[i]);
+                    // CONTROL order is unspecified. Redeem by child and epoch before
+                    // reporting the source's ordered get_done observations.
+                    for (int n = 0; n < admitted; n++)
+                    {
+                        if (!host.TryTakeSupervisorTerminal(tenant, workers, out var notice))
+                            throw new InvalidOperationException("missing supervisor terminal");
+                        int i = Array.FindIndex(children, 0, admitted, child =>
+                            child.Id == notice.ChildId && child.Epoch == notice.ChildEpoch);
+                        if (i < 0 || acknowledged[i] ||
+                            notice.Outcome != (i < stopped ? SupervisorTerminalKind.Stopped : SupervisorTerminalKind.Faulted))
+                            throw new InvalidOperationException("duplicate or stale supervisor terminal");
+                        acknowledged[i] = true;
+                    }
                 }
             }
             finally { host.RetireActor(tenant, workers); }
@@ -83,6 +114,6 @@ public sealed partial class OresVmHost
             if (quota.Usage != default || host.ActorHeapReservedBytes != 0)
                 throw new InvalidOperationException("actor resource imbalance");
         }
-        observe("done");
+        for (int i = 0; i < count; i++) observe("done");
     }
 }
