@@ -86,3 +86,25 @@ Required before parity certification:
 
 Until (1)-(4) execute, this implementation remains **NOT_CERTIFIED**
 for source guest, native-stack or end-to-end AOT actor parity.
+
+## OresVmHost two-external-await scalar profile
+
+The VM-host scheduler now supports a separate bounded compiler-emitted profile
+for a scalar actor method with two distinct external `Future<int>` inputs.
+The generated code uses the existing `ActorPumpStep` admission/WAKE path. Its
+program counter, saved input and first awaited result occupy three 64-bit
+words in the actor's native stack region, allocated through `ActorNativeArena`.
+One slot is reserved per live logical receive and authenticated through the
+current dispatch scope. All native backing is charged to the host and process
+budgets. An explicitly configured per-receive stack allowance must cover the
+24-byte frame. Physical turn retirement scrubs the slot on completion,
+cancellation or fault. Actor retirement frees and refunds the stack after
+all logical turns and external pins have settled.
+
+The typed profile accepts precisely the two sequential awaits and checked
+scalar state update emitted by `ActorAwaitSourceEmitter`. The external futures
+are supplied by the trusted host. This profile still uses managed control
+objects and Task references. General nested callee PCs, reference roots,
+source-level socket admission and allocation-instrumented zero-GC are future
+work. The preceding `ActorRuntime.ActorCell` frame-storage description pertains
+to the distinct synchronous ActorRuntime path.

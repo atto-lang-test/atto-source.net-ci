@@ -262,6 +262,57 @@ public sealed partial class OresVmHost
             }
         }
 
+        // Compiler-owned scalar continuation slots on the exact logical turn.
+        // No frame handle, span or guest pointer escapes the physical scope.
+        private void CheckScalarContinuationAccess()
+        {
+            CheckLive();
+            var state = _host.Check(_isolate);
+            CheckTurn(state, _actor, _turn);
+            CheckRunningTurn(_actor, _turn);
+            CheckScheduledCarrierThread(_turn);
+            if (!_turn.ManagedContinuation)
+                throw new InvalidOperationException("scalar frame requires scheduled continuation");
+            if (_turn.CancellationRequested)
+                throw new ScheduledActorTurnCancelledException();
+        }
+
+        internal void InitializeScalarContinuation(long saved)
+        {
+            lock (_host._gate)
+            {
+                CheckScalarContinuationAccess();
+                if (_turn.ScalarFrameSlot >= 0)
+                    throw new InvalidOperationException("scalar continuation already initialized");
+                if (_host._stackBytesPerReceive != 0 &&
+                    _host._stackBytesPerReceive < ScalarContinuationStack.FrameBytes)
+                    throw new InvalidOperationException("scalar continuation exceeds receive stack allowance");
+                var storage = _actor.ScalarFrames ??= new ScalarContinuationStack(
+                    _actor.MaxLiveReceives, _host._actorHeapBudget);
+                _turn.ScalarFrameSlot = storage.Acquire(saved);
+            }
+        }
+
+        internal long ReadScalarContinuation(int word)
+        {
+            lock (_host._gate)
+            {
+                CheckScalarContinuationAccess();
+                return (_actor.ScalarFrames ?? throw new InvalidOperationException("scalar continuation absent"))
+                    .Read(_turn.ScalarFrameSlot, word);
+            }
+        }
+
+        internal void WriteScalarContinuation(int word, long value)
+        {
+            lock (_host._gate)
+            {
+                CheckScalarContinuationAccess();
+                (_actor.ScalarFrames ?? throw new InvalidOperationException("scalar continuation absent"))
+                    .Write(_turn.ScalarFrameSlot, word, value);
+            }
+        }
+
         public long AddInt64(int index, long delta)
         {
             lock (_host._gate) {

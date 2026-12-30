@@ -44,6 +44,7 @@ internal static class ActorAwaitSourceTests
         CheckProducerLifecycle();
         RunTwoAwaits(fault: false);
         RunTwoAwaits(fault: true);
+        TwoExternalAwaitSourceTests.Run();
         CheckTrapAwaitAbi();
         RunTrappedAwait(fault: false);
         RunTrappedAwait(fault: true);

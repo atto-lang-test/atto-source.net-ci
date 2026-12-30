@@ -163,6 +163,7 @@
     <ProjectReference Include="../../runtime/Ores.Net.Runtime/Ores.Net.Runtime.csproj" />
     <Content Include="GeneratedCounterActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedAwaitActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="GeneratedTwoExternalAwaitCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedTaskActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedMultiTaskCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedCaptureTaskCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
@@ -171,6 +172,7 @@
     <Content Include="GeneratedTrapFaultCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedTrapFutureCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <None Update="AwaitCounter.atto" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="TwoExternalAwaitCounter.atto" CopyToOutputDirectory="PreserveNewest" />
     <None Update="TaskCounter.atto" CopyToOutputDirectory="PreserveNewest" />
     <None Update="MultiTaskCounter.atto" CopyToOutputDirectory="PreserveNewest" />
     <None Update="CaptureTaskCounter.atto" CopyToOutputDirectory="PreserveNewest" />

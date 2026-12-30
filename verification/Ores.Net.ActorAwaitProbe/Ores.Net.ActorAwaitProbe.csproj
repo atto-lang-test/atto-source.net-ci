@@ -7,6 +7,10 @@
     <ProjectReference Include="../../compiler/Ores.Net.Compiler.Core/Ores.Net.Compiler.Core.csproj" />
     <ProjectReference Include="../../runtime/Ores.Net.Runtime/Ores.Net.Runtime.csproj" />
     <Compile Include="../Ores.Net.Tests/ActorAwaitSourceTests.cs" Link="ActorAwaitSourceTests.cs" />
+    <Compile Include="../Ores.Net.Tests/TwoExternalAwaitSourceTests.cs" Link="TwoExternalAwaitSourceTests.cs" />
+    <Compile Include="../Ores.Net.Tests/GeneratedTwoExternalAwaitCounter.g.cs" Link="GeneratedTwoExternalAwaitCounter.g.cs" />
+    <None Include="../Ores.Net.Tests/GeneratedTwoExternalAwaitCounter.g.cs" Link="GeneratedTwoExternalAwaitCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Ores.Net.Tests/TwoExternalAwaitCounter.atto" Link="TwoExternalAwaitCounter.atto" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../Ores.Net.Tests/ActorTurnSelectFenceSelfTest.cs" Link="ActorTurnSelectFenceSelfTest.cs" />
     <Compile Include="../Ores.Net.Tests/ActorPumpCombinationSelfTest.cs" Link="ActorPumpCombinationSelfTest.cs" />
     <Compile Include="../Ores.Net.Tests/GeneratedAwaitActor.g.cs" Link="GeneratedAwaitActor.g.cs" />
