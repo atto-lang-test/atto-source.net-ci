@@ -516,4 +516,61 @@ await SourceHttpEnvironment.RunAsync(async () =>
 Require(registrationAttempts == 1 && canceledResumptions == 0,
     "cancellation during await registration must never resume a retired source frame");
 Console.WriteLine("ATTO_NET_SOURCE_CANCELED_AWAIT_REGISTRATION_PASS");
+// Immediate typed channel admission shares the root carrier queue and keeps
+// the original object in rejected outcomes. A probe must never register a
+// write or bypass a committed reader reservation.
+await SourceHttpEnvironment.RunAsync(async () =>
+{
+    var channel = SourceHttpEnvironment.CreateChannel<object>(1);
+    var token = SourceHttpEnvironment.CurrentSourceCancellation();
+    object first = new(), queued = new(), recovered = new();
+    Require(channel.TryWriteImmediate(first).Kind == SourceChannelWriteKind.Accepted && channel.Depth == 1,
+        "immediate channel accepted one owner");
+    Task pendingWriter = channel.WriteAsync(queued, token);
+    Require(!pendingWriter.IsCompleted, "ordinary writer parked at capacity");
+    SourceTryWriteResult<object> full = channel.TryWriteImmediate(recovered);
+    Require(full.Kind == SourceChannelWriteKind.Full &&
+        ReferenceEquals(full.TakePayload(SourceChannelWriteKind.Full), recovered) &&
+        Denied(() => full.TakePayload(SourceChannelWriteKind.Full)), "Full returns original owner once");
+    Require(ReferenceEquals(await channel.ReadAsync(token), first), "FIFO before parked writer");
+    await pendingWriter;
+    Require(ReferenceEquals(await channel.ReadAsync(token), queued) && channel.Depth == 0 &&
+        !channel.TryReadImmediate().HasValue, "rejected probe did not register a delayed writer");
+    Task<object> reserved = channel.ReadAsync(token);
+    Require(!reserved.IsCompleted && !channel.TryReadImmediate().HasValue, "probe does not steal read reservation");
+    Require(channel.TryWriteImmediate(recovered).Kind == SourceChannelWriteKind.Accepted &&
+        ReferenceEquals(await reserved, recovered), "reserved reader receives recovered original");
+    channel.Close();
+    channel.Close();
+    SourceTryWriteResult<object> closed = channel.TryWriteImmediate(first);
+    Require(closed.Kind == SourceChannelWriteKind.Closed &&
+        ReferenceEquals(closed.TakePayload(SourceChannelWriteKind.Closed), first), "closed channel returns original owner");
+
+    for (int attempt = 0; attempt < 64; ++attempt)
+    {
+        var race = SourceHttpEnvironment.CreateChannel<object>(1);
+        object identity = new();
+        Task<SourceTryWriteResult<object>> writer = Task.Factory.StartNew(() => race.TryWriteImmediate(identity),
+            CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Current);
+        Task closer = Task.Factory.StartNew(race.Close, CancellationToken.None,
+            TaskCreationOptions.DenyChildAttach, TaskScheduler.Current);
+        await Task.WhenAll(writer, closer);
+        SourceTryWriteResult<object> result = await writer;
+        if (result.Kind == SourceChannelWriteKind.Accepted)
+        {
+            var read = race.TryReadImmediate();
+            Require(read.HasValue && ReferenceEquals(read.Value, identity), "write-before-close owner drained once");
+        }
+        else Require(result.Kind == SourceChannelWriteKind.Closed &&
+            ReferenceEquals(result.TakePayload(SourceChannelWriteKind.Closed), identity), "close-before-write recovered owner");
+        try
+        {
+            race.TryReadImmediate();
+            throw new Exception("closed drained channel must signal failure");
+        }
+        catch (GuestThrowSignal failure)
+        { Require(failure.Error.Name == "ChannelClosedError", "typed closed-drained read failure"); }
+    }
+}, processIo: true);
+Console.WriteLine("ATTO_NET_TYPED_CHANNEL_IMMEDIATE_RECOVERY_PASS");
 Console.WriteLine("PASS .NET HTTP real sockets: fresh shared/private actors, transfer/claim revocation, arena body, one writer, HEAD, limits, concurrency, faults, deadlines, finalization and zero native leaks");

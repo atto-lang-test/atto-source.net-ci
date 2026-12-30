@@ -251,7 +251,7 @@ public static partial class OresStructuredParser
                 if (!localActors.ContainsKey(actor)) throw Error("ACTOR", "unknown typed actor reference " + actor);
                 return LocalActorReference(actor);
             }
-            if (Current.Text is "Array" or "Option" or "Result" or "Future" or "TaskFuture" or "ActorMail" or "UnaryRequest" or "Channel")
+            if (Current.Text is "Array" or "Option" or "Result" or "Future" or "TaskFuture" or "ActorMail" or "UnaryRequest" or "Channel" or "TryWriteResult")
             {
                 string generic = Current.Text;
                 index++;
@@ -327,6 +327,7 @@ public static partial class OresStructuredParser
             { Name: "Future", Argument: { } payload } => payload.Void
                 ? "System.Threading.Tasks.Task" : $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>",
             { Name: "TaskFuture", Argument: { } payload } => $"SourceTaskHandle<{TypeCode(payload)}>",
+            { Name: "TryWriteResult", Argument: { } payload } => $"SourceTryWriteResult<{TypeCode(payload)}>",
             { Name: "Channel", Argument: { } payload } => $"SourceChannel<{TypeCode(payload)}>",
             { Name: "HttpExchange" } => "SourceHttpExchange",
             { Name: "HttpHandler" } => "SourceHttpHandler",
@@ -343,7 +344,7 @@ public static partial class OresStructuredParser
         private void ValidateType(NominalType type, bool allowVoid = false)
         {
             if (IsStreamType(type)) { if (type.Argument is { } payload) ValidateType(payload); usesProcessIo = true; return; }
-            if (type.Channel) { ValidateType(type.Argument!); usesProcessIo = true; return; }
+            if (type.Channel || type.Name == "TryWriteResult") { ValidateType(type.Argument!); usesProcessIo = true; return; }
             if (type.Copy || type == ErrorValue || allowVoid && type.Void) return;
             if (type == IoErrorValue)
             {
@@ -880,7 +881,7 @@ public static partial class OresStructuredParser
             usesOutboundHttp |= sourceScopes.Any(scope => scope.Imports.Values.Any(imported => imported.TargetIdentity == HttpClientModule));
             usesProcessIo |= usesOutboundHttp;
             usesTasks |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "task"));
-            usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "readch") ||
+            usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "readch" or "writech" or "Channel") ||
                 Enumerable.Range(0, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "stdio" &&
                     scope.Tokens[at + 1].Text == "." && scope.Tokens[at + 2].Text is "in" or "out" or "err" or "meta") ||
                 scope.Imports.Values.Any(imported => IsProcessModule(imported.TargetIdentity) || IsStreamModule(imported.TargetIdentity)));
@@ -898,6 +899,7 @@ public static partial class OresStructuredParser
             }
             Line(0, "namespace Oreslang.Generated;");
             EmitCoreTypes();
+            if (usesProcessIo) EmitChannelCoreTypes();
             if (usesOutboundHttp) EmitHttpClientCoreTypes();
             Line(0, "internal sealed class SharedIdentity<T> where T : class");
             Line(0, "{");
@@ -935,6 +937,14 @@ public static partial class OresStructuredParser
                         Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync(() => {invocation}); return 0L; }}");
                     else
                         Line(1, $"public static async Task<long> RunAsync() {{ long result = 0; await SourceHttpEnvironment.RunAsync(async () => {{ result = await {invocation}; }}); return result; }}");
+                }
+                else if (usesProcessIo)
+                {
+                    // An immediate hosted operation may appear in a non-
+                    // suspending root. It still needs root-owned capabilities.
+                    string processEntry = entry.Result.Void
+                        ? $"() => {{ {entryCall}; return Task.FromResult(0L); }}" : $"() => Task.FromResult({entryCall})";
+                    Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")});");
                 }
                 else if (entry.Result == Void)
                     Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
@@ -1457,10 +1467,12 @@ public static partial class OresStructuredParser
                     try { returns = IfStatement(indentation); }
                     finally { stageInitConditionalDepth--; }
                 }
-                else if (InLocalActor && Take("do"))
+                else if (Take("do"))
                 {
                     Expect("match");
-                    returns = ReadLocalMailMatch(indentation);
+                    bool nominalMail = InLocalActor && Current.Text == "<" && index + 5 < tokens.Count &&
+                        tokens[index + 4].Text == "." && tokens[index + 5].Text == "value";
+                    returns = nominalMail ? ReadLocalMailMatch(indentation) : ReadChannelWriteMatch(indentation);
                 }
                 else if (Current.Text is "val" or "let" or "const")
                     Local(indentation);
@@ -1677,7 +1689,7 @@ public static partial class OresStructuredParser
             NominalType? annotation = null;
             string name;
             if (Current.Text is "int" or "bool" or "String" or "string" or "Shared" or "Array" or "Option" or "Result" or
-                "Future" or "TaskFuture" or "ActorRef" or "RequestError" or "Channel" or "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "IoError" or "Error" or "SelectPlan" or "SelectResult" ||
+                "Future" or "TaskFuture" or "ActorRef" or "RequestError" or "Channel" or "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "IoError" or "Error" or "SelectPlan" or "SelectResult" or "TryWriteResult" ||
                 classes.ContainsKey(currentScope.Canonical(Current.Text)) ||
                 currentScope.Imports.ContainsKey(Current.Text) && index + 1 < tokens.Count && tokens[index + 1].Text == ".")
             {
@@ -1881,7 +1893,9 @@ public static partial class OresStructuredParser
             if (Take("trap!")) return ReadTrapExpression();
             if (Take("try"))
             {
+                if (Take("writech")) return ReadImmediateChannelWrite();
                 Expect("readch");
+                if (Current.Text != "stdio") return ReadImmediateChannelRead();
                 if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
                     throw Error("EFFECT", "immediate stdin read requires an admitted process continuation without active loans");
                 Expect("stdio"); Expect("."); Expect("in");
@@ -2020,6 +2034,8 @@ public static partial class OresStructuredParser
             if (Take("task")) return ReadSourceTask();
             if (Take("Channel"))
             {
+                if (inStateGuard || method!.ActorKey is not null)
+                    throw Error("EFFECT", "source channel creation requires root capability");
                 Expect("<"); NominalType payload = ReadType(); ValidateType(payload); Expect(">");
                 Expect("."); Expect("bounded");
                 string capacity = Arguments([new Parameter("capacity", Int, ParameterMode.Value)]);
@@ -2312,6 +2328,11 @@ public static partial class OresStructuredParser
                 if (IsStreamType(receiver.Type))
                 {
                     receiver = StreamMember(receiver, member);
+                    continue;
+                }
+                if (receiver.Type.Channel)
+                {
+                    receiver = ChannelMember(receiver, member);
                     continue;
                 }
                 if (IsHttpClientType(receiver.Type))
