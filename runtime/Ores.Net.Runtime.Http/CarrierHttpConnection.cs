@@ -254,9 +254,29 @@ internal sealed class CarrierHttpConnection : IDisposable
         foreach (var (name, value) in headers)
             head.Append(name).Append(": ").Append(value).Append("\r\n");
         head.Append("\r\n");
-        await WriteAllAsync(Encoding.ASCII.GetBytes(head.ToString()), cancellation);
-        if (Method != "HEAD" && status is not (204 or 205 or 304))
-            await WriteAllAsync(body, cancellation);
+        string header = head.ToString();
+        bool sendBody = Method != "HEAD" && status is not (204 or 205 or 304);
+        // Small responses fit in one bounded transport segment. Keeping its
+        // buffer alive until the readiness publisher retires removes the
+        // extra header/body watch and continuation without changing framing.
+        int headerBytes = Encoding.ASCII.GetByteCount(header);
+        const int maxCombinedResponseBytes = 4096;
+        if (sendBody && !body.IsEmpty && body.Length <= maxCombinedResponseBytes - headerBytes)
+        {
+            byte[] combined = new byte[headerBytes + body.Length];
+            try
+            {
+                Encoding.ASCII.GetBytes(header.AsSpan(), combined);
+                body.Span.CopyTo(combined.AsSpan(headerBytes));
+                await WriteAllAsync(combined, cancellation);
+            }
+            finally { CryptographicOperations.ZeroMemory(combined); }
+        }
+        else
+        {
+            await WriteAllAsync(Encoding.ASCII.GetBytes(header), cancellation);
+            if (sendBody) await WriteAllAsync(body, cancellation);
+        }
         _finished = true;
     }
 
