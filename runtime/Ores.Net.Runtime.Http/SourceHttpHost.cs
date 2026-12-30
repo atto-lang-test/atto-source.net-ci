@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
@@ -618,6 +619,7 @@ public sealed class SourceHttpMail
     private bool _awaited;
     private bool _stateGuard;
     private bool _paused;
+    private ExceptionDispatchInfo? _awaitRegistrationFailure;
     internal bool EndRequested { get; private set; }
     internal ActorContext CurrentContext => _actor;
 
@@ -644,6 +646,7 @@ public sealed class SourceHttpMail
         ActorHttpExchange exchange = _exchange ?? _claimed ??
             throw new InvalidOperationException("HTTP logical receive has no exchange");
         Task task = receive();
+        ValidateAwaitRegistration();
         exchange.BindSourceTask(_actor, task, this);
     }
 
@@ -668,18 +671,32 @@ public sealed class SourceHttpMail
 
     internal void ScheduleAwait(Task task, Action resume)
     {
-        _actor.ValidateActiveTurn();
-        if (_stateGuard) throw new InvalidOperationException("Actor state guard cannot suspend");
-        ActorHttpExchange exchange = _claimed ?? _exchange ??
-            throw new InvalidOperationException("HTTP await has no exchange");
-        exchange.ScheduleSourceAwait(_actor, task, next =>
+        if (_awaitRegistrationFailure is not null) return;
+        try
         {
-            if (next.Self != _actor.Self)
-                throw new InvalidOperationException("Await resumed a foreign actor");
-            _actor = next;
-            resume();
-        });
+            _actor.ValidateActiveTurn();
+            if (_stateGuard) throw new InvalidOperationException("Actor state guard cannot suspend");
+            ActorHttpExchange exchange = _claimed ?? _exchange ??
+                throw new InvalidOperationException("HTTP await has no exchange");
+            exchange.ScheduleSourceAwait(_actor, task, next =>
+            {
+                if (next.Self != _actor.Self)
+                    throw new InvalidOperationException("Await resumed a foreign actor");
+                _actor = next;
+                resume();
+            });
+        }
+        catch (Exception failure)
+        {
+            // CLR async builders send exceptions from OnCompleted to the
+            // global unhandled exception path. Keep registration faults on
+            // this authenticated physical turn until the scheduler observes
+            // them. A failed registration never creates a runnable frame.
+            _awaitRegistrationFailure = ExceptionDispatchInfo.Capture(failure);
+        }
     }
+
+    internal void ValidateAwaitRegistration() => _awaitRegistrationFailure?.Throw();
 
     public void End()
     {

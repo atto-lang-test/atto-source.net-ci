@@ -211,7 +211,8 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
             // A cancellation may retire a timer after readiness posted its
             // token but before delivery. Unknown/retired host tokens carry no
             // authority and can never enter a different invocation.
-            if (!slot.Tokens.Remove(new Guid(bytes.Span), out delivery) || delivery.Invocation.Revoked)
+            if (!slot.Tokens.Remove(new Guid(bytes.Span), out delivery) || delivery.Invocation.Revoked ||
+                delivery.Invocation.Lease.SourceCancellation.IsCancellationRequested)
                 return;
         }
         Invocation invocation = delivery.Invocation;
@@ -260,6 +261,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
 
     private void CheckLogicalCompletion(Invocation invocation, ActorContext context)
     {
+        invocation.Mail?.ValidateAwaitRegistration();
         Task? task = invocation.SourceTask;
         if (task is null || !task.IsCompleted || invocation.LogicalCompleted) return;
         // Async guest frame completion is observed only on its owning physical
@@ -297,7 +299,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
                     bool publish;
                     lock (_gate)
                     {
-                        publish = !invocation.Revoked;
+                        publish = !invocation.Revoked && !invocation.Lease.SourceCancellation.IsCancellationRequested;
                         if (publish) invocation.Slot.Tokens.Add(suspension.Token,
                             new Delivery(invocation, Phase.Await, suspension));
                     }
@@ -347,7 +349,8 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
             bool publish;
             lock (_gate)
             {
-                publish = outcome == SocketReadiness.Ready && !invocation.Revoked;
+                publish = outcome == SocketReadiness.Ready && !invocation.Revoked &&
+                    !invocation.Lease.SourceCancellation.IsCancellationRequested;
                 if (publish)
                     invocation.Slot.Tokens.Add(timer.Token, new Delivery(invocation, Phase.Timer));
             }

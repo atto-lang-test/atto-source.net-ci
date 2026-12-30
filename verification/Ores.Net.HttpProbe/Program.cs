@@ -309,4 +309,56 @@ using (var shutdownClient = new HttpClient { BaseAddress = shutdown.Address })
 }
 await Until(() => actors.LiveActors == 0 && actors.NativeReservedBytes == 0);
 Require(denials == 5, "all ownership/write denials exercised");
+
+// Force the cancellation window between evaluating an incomplete await and
+// registering its CLR continuation. The test synchronizes a private actor
+// with the shared root's actual shutdown call; no production carrier waits
+// on these test barriers.
+var enteredReceive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var neverComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+using var registerAwait = new ManualResetEventSlim();
+int registrationAttempts = 0, canceledResumptions = 0;
+await SourceHttpEnvironment.RunAsync(async () =>
+{
+    var listener = SourceHttpEnvironment.Listen("127.0.0.1", 0, 8, 1024, 30000);
+    var handler = new SourceHttpHandler(new ActorHttpEndpoint(ActorKind.Private, (context, exchange) =>
+    {
+        var mail = new SourceHttpMail(context, exchange);
+        mail.BeginLogicalReceive(async () =>
+        {
+            var request = mail.Claim();
+            enteredReceive.TrySetResult();
+            Require(registerAwait.Wait(TimeSpan.FromSeconds(5)), "registration race barrier");
+            Interlocked.Increment(ref registrationAttempts);
+            await mail.Await(neverComplete.Task);
+            Interlocked.Increment(ref canceledResumptions);
+            await request.Respond(200, "text/plain", "must-not-publish");
+        });
+    }) { SourceGeneralAsync = true });
+    using var sourceClient = new HttpClient
+    {
+        BaseAddress = new Uri($"http://127.0.0.1:{listener.Port}"), Timeout = TimeSpan.FromSeconds(10)
+    };
+    Task<HttpResponseMessage> pending = sourceClient.GetAsync("/cancel-registration");
+    try
+    {
+        SourceHttpExchange request = await listener.AcceptAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        handler.Dispatch(request);
+        await enteredReceive.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task stopping = listener.ShutdownAsync(1000);
+        registerAwait.Set();
+        await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            using HttpResponseMessage canceledResponse = await pending;
+            Require(!canceledResponse.IsSuccessStatusCode, "canceled await did not publish a response");
+        }
+        catch (HttpRequestException) { /* Shutdown may close a canceled transport. */ }
+        Require(listener.Active == 0 && listener.Completed == 1, "canceled registration retired one admission");
+    }
+    finally { registerAwait.Set(); }
+});
+Require(registrationAttempts == 1 && canceledResumptions == 0,
+    "cancellation during await registration must never resume a retired source frame");
+Console.WriteLine("ATTO_NET_SOURCE_CANCELED_AWAIT_REGISTRATION_PASS");
 Console.WriteLine("PASS .NET HTTP real sockets: fresh shared/private actors, transfer/claim revocation, arena body, one writer, HEAD, limits, concurrency, faults, deadlines, finalization and zero native leaks");
