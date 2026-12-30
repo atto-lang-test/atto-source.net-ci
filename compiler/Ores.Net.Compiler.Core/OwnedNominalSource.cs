@@ -899,6 +899,15 @@ public static partial class OresStructuredParser
         private void Line(int indentation, string text) =>
             output.Append(' ', indentation * 4).AppendLine(text);
 
+        private bool HasCooperationCheckpoint(Method declaration)
+        {
+            List<Token> bodyTokens = sourceByIdentity[declaration.Unit].Tokens;
+            for (int at = declaration.BodyStart; at + 1 <= declaration.BodyEnd; at++)
+                if (bodyTokens[at].Text == "rt" && bodyTokens[at + 1].Text == "cooperate")
+                    return true;
+            return false;
+        }
+
         internal string Emit(bool allowLibrary = false)
         {
             ReadDeclarations(allowLibrary);
@@ -908,6 +917,9 @@ public static partial class OresStructuredParser
             usesOutboundHttp |= sourceScopes.Any(scope => scope.Imports.Values.Any(imported => imported.TargetIdentity == HttpClientModule));
             usesProcessIo |= usesOutboundHttp;
             usesTasks |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "task"));
+            usesProcessIo |= functions.Values.Concat(classes.Values.SelectMany(owner =>
+                owner.Methods.Values.SelectMany(overloads => overloads))).Any(declaration =>
+                declaration.Suspend && !declaration.SignatureOnly && HasCooperationCheckpoint(declaration));
             usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "readch" or "writech" or "Channel" or "sleep_async") ||
                 Enumerable.Range(0, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "stdio" &&
                     scope.Tokens[at + 1].Text == "." && scope.Tokens[at + 2].Text is "in" or "out" or "err" or "meta") ||
@@ -1543,10 +1555,16 @@ public static partial class OresStructuredParser
                 {
                     Expect("cooperate");
                     Take(";");
-                    if (method.ActorKey is null || !method.Suspend || !httpActors[method.ActorKey].GeneralAsync ||
-                        localLoans.Count != 0 || callLoans.Count != 0 || inStateGuard)
-                        throw Error("EFFECT", "cooperation requires an admitted suspendable actor frame without live loans");
-                    Line(indentation, $"await {CurrentActorMail().Code}.Cooperate();");
+                    if (!method.Suspend || localLoans.Count != 0 || callLoans.Count != 0 || inStateGuard)
+                        throw Error("EFFECT", "cooperation requires an admitted suspension frame without live loans");
+                    if (method.ActorKey is null)
+                        Line(indentation, "await SourceHttpEnvironment.CooperateAsync();");
+                    else
+                    {
+                        if (!httpActors.TryGetValue(method.ActorKey, out HttpActor? actor) || !actor.GeneralAsync)
+                            throw Error("EFFECT", "actor cooperation requires an admitted suspendable HTTP receive frame");
+                        Line(indentation, $"await {CurrentActorMail().Code}.Cooperate();");
+                    }
                 }
                 else if (Take("while"))
                 {
