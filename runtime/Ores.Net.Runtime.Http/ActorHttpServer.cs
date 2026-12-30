@@ -11,6 +11,10 @@ public sealed record ActorHttpEndpoint(ActorKind Kind, Action<ActorContext, Acto
     public Action<ActorContext, ActorRuntime>? AfterResponse { get; init; }
     /// <summary>Source self.end retires a reused handler after its successful response.</summary>
     public bool SourceEndsAfterResponse { get; init; }
+    /// <summary>Optional compiled incarnation constructor. It executes on
+    /// the owning actor's first physical turn and binds private state.</summary>
+    public Func<ActorHttpEndpoint>? CreateSourceIncarnation { get; init; }
+    public bool SourceSerial { get; init; }
 
     /// <summary>A typed unary receive exposes request reads but no explicit
     /// reply or claim operation. The return is staged for successful turn exit.</summary>
@@ -268,6 +272,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
             byte[]? responseTicket = endpoint.AfterResponse is null
                 ? null : RandomNumberGenerator.GetBytes(16);
             bool dispatched = false, resumed = false;
+            ActorHttpEndpoint? incarnation = null;
             actor = _actors.Spawn(endpoint.Kind, (context, mail) =>
             {
                 if (dispatched)
@@ -276,13 +281,17 @@ public sealed class ActorHttpServer : IAsyncDisposable
                         !mail.Span.SequenceEqual(responseTicket))
                         throw new InvalidOperationException("Invalid HTTP response continuation");
                     resumed = true;
-                    endpoint.AfterResponse(context, _actors);
+                    (incarnation ?? endpoint).AfterResponse!(context, _actors);
                     return;
                 }
                 if (!mail.IsEmpty)
                     throw new InvalidOperationException("Invalid initial HTTP actor delivery");
                 dispatched = true;
-                try { endpoint.Handle(context, ActorHttpExchange.Claim(context, ticket!)); }
+                try
+                {
+                    incarnation = endpoint.CreateSourceIncarnation?.Invoke() ?? endpoint;
+                    incarnation.Handle(context, ActorHttpExchange.Claim(context, ticket!));
+                }
                 catch (Exception failure) { lease.Fail(failure); throw; }
             });
             sourceHandler?.RecordCreation();

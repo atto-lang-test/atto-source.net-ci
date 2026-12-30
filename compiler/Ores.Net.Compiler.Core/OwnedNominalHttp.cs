@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text;
 
 namespace Ores.Net.Compiler;
 
@@ -14,24 +15,34 @@ public static partial class OresStructuredParser
         private static readonly NominalType HttpRequest = new("HttpRequest");
         private static readonly NominalType HttpResponse = new("HttpResponse");
         private static readonly NominalType UnaryHttpMail = new("ActorMail", new NominalType("HttpRequest"));
+        private static readonly NominalType ActorSelf = new("ActorSelf");
         private static readonly NominalType ResponseFuture = new("Future", new NominalType("void"));
 
-        private sealed class HttpActor(string key, Method receive, bool isolated, bool unary)
+        private sealed class HttpActor(string key, Method receive, bool isolated, bool unary, bool serial,
+            Class? state, Method? onStart)
         {
             internal string Key { get; } = key;
             internal Method Receive { get; } = receive;
             internal bool Isolated { get; } = isolated;
             internal bool Unary { get; } = unary;
+            internal bool Serial { get; } = serial;
+            internal Class? State { get; } = state;
+            internal Method? OnStart { get; } = onStart;
             internal bool EndAfterResponse { get; set; }
         }
 
         private readonly Dictionary<string, HttpActor> httpActors = new(StringComparer.Ordinal);
         private bool usesHttp;
         private bool actorTerminalAwait;
+        private bool actorClaimUsed;
+        private bool actorTimerAwait;
+        private bool inStateGuard;
+        private int stateGuardScope;
+        private NominalType? guardResult;
 
         private static bool IsHttpNativeType(NominalType type) =>
             type == HttpExchange || type == HttpHandler || type == HttpServer || type == HttpMail ||
-            type == UnaryHttpMail || type == HttpRequest;
+            type == UnaryHttpMail || type == HttpRequest || type == ActorSelf;
 
         private void ReadInterface(bool isPublic)
         {
@@ -54,8 +65,9 @@ public static partial class OresStructuredParser
         {
             bool unary = Take("unary");
             if (unary) Expect("http");
-            bool isolated = !unary && Take("isolated");
-            if (!isolated && !unary) Take("shared");
+            bool serial = !unary && Take("serial");
+            bool isolated = !unary && !serial && Take("isolated");
+            if (!isolated && !unary && !serial) Take("shared");
             Expect("actor");
             string name = Name();
             string key = currentScope.ModuleName is null ? name : currentScope.ModuleName + "." + name;
@@ -64,6 +76,21 @@ public static partial class OresStructuredParser
                 Expect("receives"); Expect("HttpRequest"); Expect("sends"); Expect("HttpResponse");
             }
             Expect("as");
+            Class? state = null;
+            Method? onStart = null;
+            if (Take("state"))
+            {
+                if (unary) throw Error("STATE", "unary state requires separate typed receive frames");
+                state = ReadActorState(name);
+            }
+            if (Current.Text == "on_start")
+            {
+                if (state is null) throw Error("STATE", "on_start requires sealed actor state in this profile");
+                onStart = ReadMethod(null, isPublic: false, actorKey: key, actorHook: true);
+                if (!onStart.Result.Void || onStart.Parameters.Count != 0)
+                    throw Error("ACTOR", "on_start must return void and accept no parameters");
+                onStart = onStart with { Name = "actor_" + name + "_on_start" };
+            }
             if (!Take("susp") && !Take("suspends")) Expect("async");
             Method receive = ReadMethod(null, isPublic: false, suspend: true, actorKey: key);
             if (receive.Name != "receive" || receive.Parameters.Count != 1 ||
@@ -72,9 +99,33 @@ public static partial class OresStructuredParser
                 throw Error("ACTOR", "HTTP actor receive does not match its nominal request/response contract");
             Expect("end");
             receive = receive with { Name = "actor_" + name + "_receive" };
-            if (!httpActors.TryAdd(key, new HttpActor(key, receive, isolated, unary)))
+            if (!httpActors.TryAdd(key, new HttpActor(key, receive, isolated, unary, serial, state, onStart)))
                 throw Error("DUPLICATE", "HTTP actor " + key);
             usesHttp = true;
+        }
+
+        private Class ReadActorState(string actor)
+        {
+            string name = currentScope.Canonical("state_" + actor);
+            var state = new Class(name, currentScope.Unit.Identity, false, actorState: true);
+            Expect("{");
+            while (!Take("}"))
+            {
+                bool mutable = Take("let");
+                if (!mutable) Expect("val");
+                NominalType type = ReadType();
+                if (!type.Scalar)
+                    throw Error("STATE", "sealed HTTP actor state initially supports scalar or String values");
+                string field = Name();
+                Expect("=");
+                string defaultValue = FieldDefault(type);
+                Expect(";");
+                if (state.Fields.Any(existing => existing.Name == field))
+                    throw Error("DUPLICATE", "actor state field " + field);
+                state.Fields.Add(new Field(field, type, true, mutable, false, defaultValue));
+            }
+            if (!classes.TryAdd(name, state)) throw Error("DUPLICATE", "actor state " + actor);
+            return state;
         }
 
         private void EmitActorBindings()
@@ -91,13 +142,44 @@ public static partial class OresStructuredParser
                     Line(3, $"{CallableCode(actor.Receive)}(new SourceUnaryHttpMail(context, request))),");
                     continue;
                 }
-                Line(2, $"{key} => new ActorHttpEndpoint(ActorKind.{kind}, static (context, exchange) =>");
-                Line(2, "{");
-                Line(3, "var mail = new SourceHttpMail(context, exchange);");
-                Line(3, $"{CallableCode(actor.Receive)}(mail);");
-                Line(3, "mail.ValidateTerminalAwait();");
-                Line(2, "}) { AfterResponse = static (context, runtime) => runtime.Stop(context.Self), " +
-                    $"SourceEndsAfterResponse = {actor.EndAfterResponse.ToString().ToLowerInvariant()} }},");
+                string settings = $"SourceEndsAfterResponse = {actor.EndAfterResponse.ToString().ToLowerInvariant()}, " +
+                    $"SourceSerial = {actor.Serial.ToString().ToLowerInvariant()}";
+                if (actor.State is { } state)
+                {
+                    Line(2, $"{key} => new ActorHttpEndpoint(ActorKind.{kind}, static (_, _) => throw new InvalidOperationException())");
+                    Line(2, "{");
+                    Line(3, "AfterResponse = static (context, runtime) => runtime.Stop(context.Self),");
+                    Line(3, settings + ",");
+                    Line(3, "CreateSourceIncarnation = static () =>");
+                    Line(3, "{");
+                    Line(4, $"var actorState = new {TypeIdentifier(state.Name)}();");
+                    if (actor.OnStart is not null) Line(4, "bool started = false;");
+                    Line(4, $"return new ActorHttpEndpoint(ActorKind.{kind}, (context, exchange) =>");
+                    Line(4, "{");
+                    Line(5, "var mail = new SourceHttpMail(context, exchange);");
+                    if (actor.OnStart is { } hook)
+                    {
+                        Line(5, "if (!started)");
+                        Line(5, "{");
+                        Line(6, "started = true;");
+                        Line(6, $"{CallableCode(hook)}(actorState, mail);");
+                        Line(5, "}");
+                    }
+                    Line(5, $"{CallableCode(actor.Receive)}(actorState, mail);");
+                    Line(5, "mail.ValidateTerminalAwait();");
+                    Line(4, "}) { AfterResponse = static (context, runtime) => runtime.Stop(context.Self), " + settings + " };");
+                    Line(3, "}");
+                    Line(2, "},");
+                }
+                else
+                {
+                    Line(2, $"{key} => new ActorHttpEndpoint(ActorKind.{kind}, static (context, exchange) =>");
+                    Line(2, "{");
+                    Line(3, "var mail = new SourceHttpMail(context, exchange);");
+                    Line(3, $"{CallableCode(actor.Receive)}(mail);");
+                    Line(3, "mail.ValidateTerminalAwait();");
+                    Line(2, "}) { AfterResponse = static (context, runtime) => runtime.Stop(context.Self), " + settings + " },");
+                }
             }
             Line(2, "_ => throw new ArgumentException(\"Unknown compiled HTTP actor\", nameof(name))");
             Line(1, "};");
@@ -105,6 +187,7 @@ public static partial class OresStructuredParser
 
         private Value HttpIntrinsic()
         {
+            if (inStateGuard) throw Error("STATE", "HTTP operation cannot enter a state guard");
             usesHttp = true;
             Expect(".");
             string intrinsic = Name();
@@ -138,8 +221,10 @@ public static partial class OresStructuredParser
                 }
                 case "claim":
                 {
-                    if (method!.ActorKey is null || httpActors[method.ActorKey].Unary)
+                    if (method!.ActorKey is null || httpActors[method.ActorKey].Unary || method.ActorHook)
                         throw Error("ACTOR", "http.claim requires an ordinary authenticated HTTP actor receive");
+                    if (actorClaimUsed) throw Error("ACTOR", "HTTP mailbox claim already consumed");
+                    actorClaimUsed = true;
                     string arguments = Arguments([new Parameter("ticket", HttpTicket, ParameterMode.Borrow)]);
                     return new Value(HttpExchange, Access.Owned, $"{arguments}.Claim()", Writable: true);
                 }
@@ -161,6 +246,12 @@ public static partial class OresStructuredParser
 
         private Value HttpMember(Value receiver, string member)
         {
+            if (receiver.Type == ActorSelf)
+            {
+                if (member != "handle_state") throw Error("ACTOR", "unknown source actor receiver operation");
+                return StateGuard();
+            }
+            if (inStateGuard) throw Error("STATE", "state guard cannot access transport capability");
             EnsureReadable(receiver);
             if (receiver.Type == UnaryHttpMail)
             {
@@ -318,8 +409,134 @@ public static partial class OresStructuredParser
             return new Value(Void, Access.Value, $"{receiver.Code}.{methodName}({arguments})");
         }
 
+        private Binding CurrentActorMail() =>
+            Lookup(method!.ActorHook ? "_actor_mail" : method.Parameters[0].Name);
+
+        private void RecordGuardResult(NominalType result)
+        {
+            if (guardResult is not null && guardResult != result)
+                throw Error("STATE", "state guard return paths have different types");
+            guardResult = result;
+        }
+
+        private Value StateGuard()
+        {
+            if (inStateGuard || method!.ActorKey is null || httpActors[method.ActorKey].State is not { } state)
+                throw Error("STATE", "handle_state requires a single sealed actor guard");
+            Expect("(");
+            bool writable;
+            if (Take("critical-write")) writable = true;
+            else if (Take("critical-read")) writable = false;
+            else
+            {
+                Expect("critical"); Expect("-");
+                writable = Take("write");
+                if (!writable) Expect("read");
+            }
+            if (writable && !method.StateWrite || !writable && !method.StateRead)
+                throw Error("STATE", "actor state guard requires its declared read/write effect");
+            Expect("|");
+            string name = Name();
+            Expect("|"); Expect("->");
+            StringBuilder priorOutput = output;
+            output = new StringBuilder();
+            inStateGuard = true;
+            guardResult = null;
+            stateGuardScope = scopes.Count;
+            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            var stateType = new NominalType(state.Name);
+            Binding parameter = Bind(name, stateType, false, false, writable);
+            string body;
+            NominalType result;
+            try
+            {
+                if (Take("{"))
+                {
+                    bool returns = Statements(0, "}");
+                    Expect("}");
+                    result = guardResult ?? Void;
+                    if (!result.Void && !returns)
+                        throw Error("STATE", "nonvoid guard must return on every path");
+                }
+                else
+                {
+                    Value value = Expression();
+                    if (!value.Type.Scalar)
+                        throw Error("STATE", "state guard expression cannot retain a reference");
+                    result = value.Type;
+                    Line(0, $"return {value.Code};");
+                }
+                Expect(")");
+                body = output.ToString();
+            }
+            finally
+            {
+                LeaveScope();
+                output = priorOutput;
+                inStateGuard = false;
+                guardResult = null;
+            }
+            string lambda = $"({TypeCode(stateType)} {parameter.Code}) => {{\n{body}}}";
+            string code = $"{CurrentActorMail().Code}.HandleState(actorState, {writable.ToString().ToLowerInvariant()}, {lambda})";
+            return new Value(result, Access.Value, code);
+        }
+
+        // Lower the checked physical suspension into a generated closure
+        // retaining only this invocation's owning locals. The runtime binds
+        // its continuation token to the same actor frame and reacquires a
+        // physical turn before executing the body. No guest closure is ever
+        // executed in a reactor publisher or on the CLR thread pool.
+        private void TimerContinuation(int indentation, string[] terminators)
+        {
+            if (inStateGuard || actorTimerAwait || actorTerminalAwait ||
+                scopes.Count != 1 || httpActors[method!.ActorKey!].Unary)
+                throw Error("ACTOR", "timer suspension requires a straight-line owning HTTP receive frame");
+            if (localLoans.Count != 0 || callLoans.Count != 0)
+                throw Error("BORROW", "actor receive cannot suspend with active loans");
+            Expect("await");
+            Expect("sleep");
+            Expect("(");
+            Token amount = Current;
+            string digits = amount.Text;
+            string? unit = null;
+            if (digits.EndsWith("ms", StringComparison.Ordinal))
+            { digits = digits[..^2]; unit = "ms"; }
+            else if (digits.EndsWith("s", StringComparison.Ordinal))
+            { digits = digits[..^1]; unit = "s"; }
+            index++;
+            if (unit is null)
+            {
+                if (Current.Offset != amount.Offset + amount.Text.Length)
+                    throw Error("TIME", "duration unit must be attached to its literal");
+                unit = Current.Text;
+                index++;
+            }
+            if (!long.TryParse(digits.Replace("_", "", StringComparison.Ordinal),
+                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long delay) ||
+                unit is not ("ms" or "s"))
+                throw Error("TIME", "sleep requires a nonnegative millisecond or second duration");
+            if (unit == "s")
+            {
+                if (delay > 600) throw Error("TIME", "HTTP sleep exceeds timer budget");
+                delay *= 1000;
+            }
+            if (delay > 600_000) throw Error("TIME", "HTTP sleep exceeds timer budget");
+            Expect(")"); Expect(";");
+            actorTimerAwait = true;
+            string mail = CurrentActorMail().Code;
+            string milliseconds = delay.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Line(indentation, $"{mail}.Pause({milliseconds}L, () =>");
+            Line(indentation, "{");
+            bool returns = Statements(indentation + 1, terminators);
+            if (!returns || !actorTerminalAwait)
+                throw Error("ACTOR", "timed HTTP receive continuation must await the response and return");
+            Line(indentation, "});");
+            Line(indentation, "return;");
+        }
+
         private Value AwaitValue(Value future)
         {
+            if (inStateGuard) throw Error("STATE", "state guard may not suspend");
             if (!method!.Suspend || !future.Type.Future)
                 throw Error("EFFECT", "await requires a suspending callable and typed Future");
             NominalType result = future.Type.Argument!;

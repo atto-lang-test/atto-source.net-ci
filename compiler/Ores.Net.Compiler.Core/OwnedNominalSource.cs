@@ -113,13 +113,15 @@ public static partial class OresStructuredParser
         private sealed record Method(string Name, string Unit, string? Owner, bool Public, bool MutableReceiver, bool Routine,
             NominalType Result, IReadOnlyList<Parameter> Parameters, int BodyStart, int BodyEnd,
             bool Constructor = false, bool Static = false, bool ExpressionBody = false,
-            bool Suspend = false, string? ActorKey = null, bool SignatureOnly = false);
-        private sealed class Class(string name, string unit, bool isPublic, bool interfaceType = false)
+            bool Suspend = false, string? ActorKey = null, bool SignatureOnly = false,
+            bool ActorHook = false, bool StateRead = false, bool StateWrite = false);
+        private sealed class Class(string name, string unit, bool isPublic, bool interfaceType = false, bool actorState = false)
         {
             internal string Name { get; } = name;
             internal string Unit { get; } = unit;
             internal bool Public { get; } = isPublic;
             internal bool Interface { get; } = interfaceType;
+            internal bool ActorState { get; } = actorState;
             internal List<Field> Fields { get; } = [];
             internal List<Method> Constructors { get; } = [];
             internal Dictionary<string, List<Method>> Methods { get; } = new(StringComparer.Ordinal);
@@ -155,7 +157,7 @@ public static partial class OresStructuredParser
         private readonly HashSet<string> initializedFields = new(StringComparer.Ordinal);
         private bool initializingField;
         private int nextBinding;
-        private readonly StringBuilder output = new();
+        private StringBuilder output = new();
         private Method? method;
         private int index;
         private int depth;
@@ -294,6 +296,8 @@ public static partial class OresStructuredParser
             NominalType nominal = type.Shared ? type.Argument! : type;
             if (nominal.Argument is not null || !classes.TryGetValue(nominal.Name, out Class? declaration))
                 throw Error("TYPE", "unknown nominal type " + nominal.Name);
+            if (declaration.ActorState)
+                throw Error("STATE", "sealed actor state is accessible only under handle_state");
             if (declaration.Unit != currentScope.Unit.Identity && !declaration.Public)
                 throw Error("VISIBILITY", "private imported nominal type " + nominal.Name);
         }
@@ -405,7 +409,7 @@ public static partial class OresStructuredParser
 
         private Method ReadMethod(string? owner, bool isPublic, bool routine = false,
             bool constructor = false, bool staticMethod = false, bool suspend = false,
-            string? actorKey = null, bool signatureOnly = false)
+            string? actorKey = null, bool signatureOnly = false, bool actorHook = false)
         {
             string name;
             if (constructor) { Expect("constructor"); name = "constructor"; }
@@ -455,11 +459,23 @@ public static partial class OresStructuredParser
                 if (!Take(":")) Expect("->");
                 result = ReadType();
             }
+            bool stateRead = false, stateWrite = false;
+            if (Take("using"))
+            {
+                if (actorKey is null) throw Error("STATE", "state authority requires a declared actor hook");
+                do
+                {
+                    Expect("state"); Expect(".");
+                    if (Take("read")) stateRead = true;
+                    else if (Take("write")) stateWrite = true;
+                    else throw Error("STATE", "unknown actor state effect");
+                } while (Take(","));
+            }
             if (signatureOnly)
             {
                 Expect(";");
                 return new Method(name, currentScope.Unit.Identity, owner, isPublic, mutableReceiver, routine,
-                    result, parameters, index, index, Suspend: suspend, SignatureOnly: true);
+                    result, parameters, index, index, Suspend: suspend, SignatureOnly: true, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
             }
             if (!constructor && Take("->"))
             {
@@ -474,7 +490,7 @@ public static partial class OresStructuredParser
                 Expect(";");
                 return new Method(name, currentScope.Unit.Identity, owner, isPublic, mutableReceiver, routine,
                     result, parameters, expressionStart, expressionEnd, Static: staticMethod, ExpressionBody: true,
-                    Suspend: suspend, ActorKey: actorKey);
+                    Suspend: suspend, ActorKey: actorKey, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
             }
             Expect("{");
             int start = index;
@@ -491,7 +507,7 @@ public static partial class OresStructuredParser
             }
             return new Method(name, currentScope.Unit.Identity, owner, isPublic, mutableReceiver, routine,
                 result, parameters, start, index - 1, Constructor: constructor, Static: staticMethod,
-                Suspend: suspend, ActorKey: actorKey);
+                Suspend: suspend, ActorKey: actorKey, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
         }
 
         private void ReadDeclarations()
@@ -590,6 +606,7 @@ public static partial class OresStructuredParser
             {
                 SwitchScope(sourceByIdentity[actor.Receive.Unit]);
                 ValidateSignature(actor.Receive);
+                if (actor.OnStart is { } hook) ValidateSignature(hook);
             }
             SwitchScope(entryScope);
             if (!functions.TryGetValue(entryScope.Canonical("main"), out Method? main) ||
@@ -669,7 +686,10 @@ public static partial class OresStructuredParser
             foreach (Method function in functions.Values)
                 EmitMethod(function);
             foreach (HttpActor actor in httpActors.Values)
+            {
+                if (actor.OnStart is { } hook) EmitMethod(hook);
                 EmitMethod(actor.Receive);
+            }
             if (usesHttp) EmitActorBindings();
             Line(0, "}");
             return output.ToString();
@@ -760,6 +780,8 @@ public static partial class OresStructuredParser
                     internal static void Print(bool value) => Console.WriteLine(value ? "true" : "false");
                     internal static void Print(long value) => Console.WriteLine(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     internal static void Print(string value) => Console.WriteLine(value);
+                    internal static string Format(long value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    internal static string Format(bool value) => value ? "true" : "false";
                 }
                 """);
         }
@@ -813,6 +835,8 @@ public static partial class OresStructuredParser
         {
             method = declaration;
             actorTerminalAwait = false;
+            actorTimerAwait = false;
+            actorClaimUsed = false;
             SwitchScope(sourceByIdentity[declaration.Unit], declaration.BodyStart);
             scopes.Clear();
             nextBinding = 0;
@@ -829,6 +853,7 @@ public static partial class OresStructuredParser
             foreach (Parameter parameter in declaration.Parameters)
                 Bind(parameter.Name, parameter.Type, parameter.Mode == ParameterMode.Take, false,
                     parameter.Mode is ParameterMode.Take or ParameterMode.MutBorrow && !parameter.Type.Shared);
+            Binding? hookMail = declaration.ActorHook ? Bind("_actor_mail", HttpMail, false, false) : null;
             string staticPart = declaration.Owner is null || declaration.Static ? "static " : "";
             bool asyncMethod = declaration.Suspend && declaration.ActorKey is null;
             string resultCode = asyncMethod
@@ -837,6 +862,11 @@ public static partial class OresStructuredParser
             string visibility = declaration.Owner is null || declaration.Public ? "internal" : "private";
             string arguments = string.Join(", ", declaration.Parameters.Select(parameter =>
                 $"{TypeCode(parameter.Type)} {Lookup(parameter.Name).Code}"));
+            if (declaration.ActorKey is { } actorKey && httpActors[actorKey].State is { } state)
+                arguments = TypeIdentifier(state.Name) + " actorState" +
+                    (arguments.Length == 0 ? "" : ", " + arguments);
+            if (hookMail is not null)
+                arguments += (arguments.Length == 0 ? "" : ", ") + $"SourceHttpMail {hookMail.Code}";
             string declarationText = declaration.Constructor
                 ? $"{visibility} {TypeIdentifier(declaration.Owner!)}({arguments})"
                 : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}({arguments})";
@@ -853,7 +883,8 @@ public static partial class OresStructuredParser
             }
             else returns = Statements(2, "}");
             if (declaration.Constructor) RequireCompleteConstructor();
-            if (declaration.ActorKey is not null && !httpActors[declaration.ActorKey].Unary && !actorTerminalAwait)
+            if (declaration.ActorKey is not null && !declaration.ActorHook &&
+                !httpActors[declaration.ActorKey].Unary && !actorTerminalAwait)
                 throw Error("ACTOR", "HTTP actor source receive must await its response");
             if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
                 throw Error("RETURN", "callable requires its declared terminal return");
@@ -921,6 +952,8 @@ public static partial class OresStructuredParser
                 if (scopes[i].TryGetValue(name, out Binding? binding))
                 {
                     if (!binding.Live) throw Error("MOVED", "owner " + name + " has already moved");
+                    if (inStateGuard && i < stateGuardScope && binding.Type.Owned)
+                        throw Error("STATE", "state guard cannot capture an external owning or borrowed referent");
                     return binding;
                 }
             throw Error("NAME", "unknown binding " + name);
@@ -950,7 +983,8 @@ public static partial class OresStructuredParser
                 if (++emittedStatements > 32768) throw Error("LIMIT", "statement budget");
                 if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
                     throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
-                if (method.ActorKey is not null && Current.Text == "self")
+                if (method.ActorKey is not null && Current.Text == "self" &&
+                    index + 2 < tokens.Count && tokens[index + 1].Text == "." && tokens[index + 2].Text == "end")
                 {
                     Expect("self"); Expect("."); Expect("end"); Expect("("); Expect(")"); Expect(";");
                     if (!actorTerminalAwait) throw Error("ACTOR", "HTTP end requires completed response continuation");
@@ -958,6 +992,25 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("return"))
                 {
+                    if (inStateGuard)
+                    {
+                        if (Take(";"))
+                        {
+                            RecordGuardResult(Void);
+                            Line(indentation, "return;");
+                        }
+                        else
+                        {
+                            Value value = Expression();
+                            if (!value.Type.Scalar)
+                                throw Error("STATE", "actor state guard result cannot retain a loan or reference");
+                            RecordGuardResult(value.Type);
+                            Expect(";");
+                            Line(indentation, $"return {value.Code};");
+                        }
+                        returns = true;
+                        continue;
+                    }
                     if (method!.Constructor) RequireCompleteConstructor();
                     if (method.Result.Void)
                     {
@@ -1011,6 +1064,12 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("try"))
                     returns = TryStatement(indentation);
+                else if (method.ActorKey is not null && Current.Text == "await" &&
+                    index + 1 < tokens.Count && tokens[index + 1].Text == "sleep")
+                {
+                    TimerContinuation(indentation, terminators);
+                    returns = true;
+                }
                 else if (method!.Constructor && Current.Text == "self")
                 {
                     initializingField = true;
@@ -1314,7 +1373,14 @@ public static partial class OresStructuredParser
                     Path: operand.Path);
             }
             if (Current.Text is "copy!" or "copy!!")
-                throw Error("COPY", "copy requires a verified Copy trait; Shared uses share!");
+            {
+                index++;
+                Value operand = Prefix();
+                if (!operand.Type.Scalar)
+                    throw Error("COPY", "copy requires a verified Copy trait; Shared uses share!");
+                EnsureReadable(operand);
+                return new Value(operand.Type, Access.Value, operand.Code);
+            }
             return Postfix(Primary());
         }
 
@@ -1385,7 +1451,9 @@ public static partial class OresStructuredParser
             }
             if (Take("self"))
             {
-                if (method!.Owner is null || method.Static)
+                if (method!.ActorKey is not null)
+                    return new Value(ActorSelf, Access.Borrow, CurrentActorMail().Code);
+                if (method.Owner is null || method.Static)
                     throw Error("RECEIVER", "self requires an instance method");
                 return new Value(new NominalType(method.Owner), Access.Borrow, "this", selfBinding,
                     method.MutableReceiver);
@@ -1393,6 +1461,22 @@ public static partial class OresStructuredParser
             string identifier = Name();
             if (identifier == "http" && !currentScope.Imports.ContainsKey(identifier))
                 return HttpIntrinsic();
+            if (identifier == "process" && !currentScope.Imports.ContainsKey(identifier))
+            {
+                if (method!.ActorKey is null || inStateGuard) throw Error("EFFECT", "process identity requires an actor turn");
+                Expect("."); Expect("unique_id"); Expect("("); Expect(")");
+                return new Value(Text, Access.Value, CurrentActorMail().Code + ".UniqueId()");
+            }
+            if (identifier == "to_string" && !currentScope.Imports.ContainsKey(identifier) &&
+                !functions.ContainsKey(currentScope.Canonical(identifier)))
+            {
+                Expect("(");
+                Value scalar = Expression();
+                if (!scalar.Type.Scalar) throw Error("TYPE", "to_string requires a scalar value");
+                Expect(")");
+                return new Value(Text, Access.Value,
+                    scalar.Type == Text ? scalar.Code : $"GuestText.Format({scalar.Code})");
+            }
             if (identifier == "stdio" && !currentScope.Imports.ContainsKey(identifier))
             {
                 if (!method!.Routine && !(method.Suspend && method.ActorKey is null))

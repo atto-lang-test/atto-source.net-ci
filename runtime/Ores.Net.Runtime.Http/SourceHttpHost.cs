@@ -215,7 +215,7 @@ internal sealed class SourceHttpMetadata(CarrierHttpConnection http)
 public sealed class SourceHttpExchange
 {
     private readonly SourceHttpMetadata _metadata;
-    private readonly ActorContext? _actor;
+    private readonly SourceHttpMail? _mail;
     private readonly ActorHttpExchange? _actorExchange;
     private readonly TaskCompletionSource<SourceHttpSelection>? _selection;
     private readonly TaskCompletionSource? _response;
@@ -231,12 +231,15 @@ public sealed class SourceHttpExchange
         _response = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    internal SourceHttpExchange(ActorContext actor, ActorHttpExchange exchange)
+    internal SourceHttpExchange(SourceHttpMail mail, ActorHttpExchange exchange)
     {
-        _actor = actor;
+        _mail = mail;
         _actorExchange = exchange;
-        _metadata = exchange.SourceMetadata(actor);
+        _metadata = exchange.SourceMetadata(mail.CurrentContext);
     }
+
+    private ActorContext Actor => _mail?.CurrentContext ??
+        throw new InvalidOperationException("HTTP exchange requires the current actor turn");
 
     public bool CanRespond => Volatile.Read(ref _consumed) == 0 && !_cancellation.IsCancellationRequested;
     public string Method => Read(() => _metadata.Method);
@@ -268,7 +271,7 @@ public sealed class SourceHttpExchange
     public void SetHeader(string name, string value)
     {
         RequireLive();
-        if (_actorExchange is not null) _actorExchange.SetResponseHeader(_actor!, name, value);
+        if (_actorExchange is not null) _actorExchange.SetResponseHeader(Actor, name, value);
         else _metadata.SetHeader(name, value);
     }
 
@@ -276,7 +279,7 @@ public sealed class SourceHttpExchange
     {
         RequireLive();
         if (_actorExchange is null) throw new InvalidOperationException("Body text requires the receiving actor");
-        return _actorExchange.ReadBodyText(_actor!);
+        return _actorExchange.ReadBodyText(Actor);
     }
 
     public Task Respond(long status, string contentType, string body)
@@ -284,7 +287,7 @@ public sealed class SourceHttpExchange
         RequireLive();
         if (_actorExchange is not null)
         {
-            _actorExchange.Respond(_actor!, checked((int)status), contentType, body);
+            _actorExchange.Respond(Actor, checked((int)status), contentType, body);
             Interlocked.Exchange(ref _consumed, 1);
             return _actorExchange.SourceResponseCompletion;
         }
@@ -326,7 +329,7 @@ public sealed class SourceHttpExchange
     private void RequireLive()
     {
         if (!CanRespond) throw new InvalidOperationException("HTTP exchange already consumed or cancelled");
-        if (_actorExchange is not null) _actorExchange.ValidateSourceOwner(_actor!);
+        if (_actorExchange is not null) _actorExchange.ValidateSourceOwner(Actor);
     }
 
     private void RequireSupervisor()
@@ -396,10 +399,14 @@ public sealed class SourceHttpHandler
 /// claim authority escapes the runtime-bound receiving physical turn.</summary>
 public sealed class SourceHttpMail
 {
-    private readonly ActorContext _actor;
+    private ActorContext _actor;
     private ActorHttpExchange? _exchange;
     private ActorHttpExchange? _claimed;
     private bool _awaited;
+    private bool _stateGuard;
+    private bool _paused;
+    internal ActorContext CurrentContext => _actor;
+
 
     public SourceHttpMail(ActorContext actor, ActorHttpExchange exchange)
     {
@@ -415,8 +422,29 @@ public sealed class SourceHttpMail
             throw new InvalidOperationException("HTTP mailbox ticket already claimed");
         exchange.ValidateSourceOwner(_actor);
         _claimed = exchange;
-        return new SourceHttpExchange(_actor, exchange);
+        return new SourceHttpExchange(this, exchange);
     }
+    public void Pause(long milliseconds, Action continuation)
+    {
+        _actor.ValidateActiveTurn();
+        if (_paused || _awaited || _stateGuard || _claimed is null)
+            throw new InvalidOperationException("Invalid HTTP logical suspension");
+        _paused = true;
+        try
+        {
+            _claimed.ScheduleSourceTimer(_actor, milliseconds, next =>
+            {
+                if (next.Self != _actor.Self || !_paused)
+                    throw new InvalidOperationException("Timer resumed a foreign HTTP actor");
+                _actor = next;
+                _paused = false;
+                continuation();
+                ValidateTerminalAwait();
+            });
+        }
+        catch { _paused = false; throw; }
+    }
+
     public void AwaitResponse(Task response)
     {
         if (_awaited || _claimed is null || !ReferenceEquals(response, _claimed.SourceResponseCompletion))
@@ -424,9 +452,33 @@ public sealed class SourceHttpMail
         _awaited = true;
     }
 
+    public TResult HandleState<TState, TResult>(TState state, bool writable, Func<TState, TResult> callback)
+    {
+        _actor.ValidateActiveTurn();
+        if (_stateGuard) throw new InvalidOperationException("Nested actor state guard");
+        _stateGuard = true;
+        try { return callback(state); }
+        finally { _stateGuard = false; }
+    }
+
+    public void HandleState<TState>(TState state, bool writable, Action<TState> callback)
+    {
+        HandleState(state, writable, value =>
+        {
+            callback(value);
+            return true;
+        });
+    }
+
+    public string UniqueId()
+    {
+        _actor.ValidateActiveTurn();
+        return Guid.NewGuid().ToString("D");
+    }
+
     public void ValidateTerminalAwait()
     {
-        if (!_awaited) throw new InvalidOperationException("HTTP receive ended without awaiting its response");
+        if (!_awaited && !_paused) throw new InvalidOperationException("HTTP receive ended without awaiting its response");
     }
 }
 

@@ -449,6 +449,27 @@ internal static class ActorDispatchDomainsSelfTest
         }) is not null, "new read admitted following cancellation");
         Require(timedOut.Wait(TimeSpan.FromSeconds(5)), "deadline delivered");
 
+        using var timerReady = new ManualResetEventSlim();
+        using var timerCancelled = new ManualResetEventSlim();
+        var timer = reactor.TryTimer(TimeSpan.FromMilliseconds(20), outcome =>
+        {
+            Require(outcome == SocketReadiness.Ready, "monotonic timer ready");
+            Require(Environment.CurrentManagedThreadId == pollThread, "timer publishes on the existing carrier");
+            timerReady.Set();
+        });
+        var cancelledTimer = reactor.TryTimer(TimeSpan.FromSeconds(5), outcome =>
+        {
+            Require(outcome == SocketReadiness.Cancelled, "cancelled timer disposition");
+            Require(Environment.CurrentManagedThreadId == pollThread, "timer cancel publishes on the carrier");
+            timerCancelled.Set();
+        });
+        Require(timer is not null && cancelledTimer is not null &&
+            reactor.Cancel(cancelledTimer), "timer and cancellation admitted");
+        Require(!reactor.Cancel(cancelledTimer!), "timer cancellation is one shot");
+        Require(timerReady.Wait(TimeSpan.FromSeconds(5)) && timerCancelled.Wait(TimeSpan.FromSeconds(5)),
+            "timer outcomes delivered on the shared reactor");
+        Require(!reactor.Cancel(timer!), "completed timer cannot be cancelled");
+
         using var closed = new ManualResetEventSlim();
         Require(reactor.TryWatch(input, SelectMode.SelectRead, Timeout.InfiniteTimeSpan, outcome =>
         {

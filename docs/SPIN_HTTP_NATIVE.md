@@ -130,11 +130,28 @@ The generated root supervisor runs on the carrier scheduler. Each bounded
 HTTP request enters a source-owned accept queue; the compiled Spin router and
 application call `HttpHandler.dispatch` to choose the actual compiled actor.
 Route and header metadata follows the generation-fenced exchange. Fresh shared
-and isolated actors and bounded stateless pooled handlers execute through the
-same actor runtime. The unary example returns its typed response after
+and isolated actors and bounded pooled handlers execute through the same actor
+runtime. The source actor pool creates independent sealed state per incarnation
+and executes on_start in that incarnation's physical turn. The compiler checks
+state authority for critical-read/write scopes, prevents loan escape and emits
+typed state callbacks.
+
+A serial handler retains one logical receive permit through suspension. The
+ordinary reentrant handler can admit another independently owned invocation
+while the first is suspended. A monotonic timer registers with the existing
+shared socket reactor and publishes only an invocation-specific continuation
+token. The actor runtime reacquires the same incarnation's physical turn
+before resuming guest code. Response retirement releases invocation-owned body
+storage and settles the logical permit. STOP fences all outstanding tokens and
+drains timer publications. The unary example returns its typed response after
 validated receive completion and supports its source shutdown path. The
 driver records exact source, manifest, compiler and binary identities in
 `build-receipt.json`.
+
+Use `python verification/verify-spin-source-native-aot.py osx-arm64 --spin-root
+/path/to/atto-spin --out /tmp/spin-actor-profiles` to publish the four native
+example graphs and run the existing mixed and actor-profile HTTP scripts. The
+output contains each build receipt and captured suite output.
 
 ## Remaining source-level work (goal remains open)
 

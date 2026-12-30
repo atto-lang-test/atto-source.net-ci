@@ -29,6 +29,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
     private readonly Socket _wakeWriter;
     private readonly int _capacity;
     private readonly Dictionary<(Socket Socket, SelectMode Direction), Watch> _active = new();
+    private readonly HashSet<Watch> _timers = [];
     private readonly Queue<(Watch Watch, SocketReadiness Outcome)> _ready = new();
     private int _delivering;
     private int _polling;
@@ -38,12 +39,12 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
 
     public sealed class Watch
     {
-        internal readonly Socket Socket;
+        internal readonly Socket? Socket;
         internal readonly SelectMode Direction;
         internal readonly long Deadline;
         internal readonly Action<SocketReadiness> Publish;
 
-        internal Watch(Socket socket, SelectMode direction, long deadline,
+        internal Watch(Socket? socket, SelectMode direction, long deadline,
             Action<SocketReadiness> publish)
         {
             Socket = socket;
@@ -78,7 +79,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
 
     public int PendingCount
     {
-        get { lock (_gate) return _active.Count + _ready.Count + _delivering; }
+        get { lock (_gate) return _active.Count + _timers.Count + _ready.Count + _delivering; }
     }
 
     public Exception? Failure { get { lock (_gate) return _failure; } }
@@ -100,10 +101,33 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         lock (_gate)
         {
             if (_closed || _failure is not null ||
-                    _active.Count + _ready.Count + _delivering >= _capacity ||
+                    _active.Count + _timers.Count + _ready.Count + _delivering >= _capacity ||
                     _active.ContainsKey((socket, direction))) return null;
             watch = new Watch(socket, direction, expiry, publish);
             _active.Add((socket, direction), watch);
+        }
+        Wake();
+        return watch;
+    }
+
+    /// <summary>Admit a one-shot monotonic timer on the same poll lease
+    /// as socket readiness. The publisher may enqueue an authenticated
+    /// continuation token, but never execute guest code inline.</summary>
+    public Watch? TryTimer(TimeSpan delay, Action<SocketReadiness> publish)
+    {
+        ArgumentNullException.ThrowIfNull(publish);
+        if (delay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(delay));
+        long expiry = checked(Stopwatch.GetTimestamp() +
+            checked((long)(delay.TotalSeconds * Stopwatch.Frequency)));
+        Watch watch;
+        lock (_gate)
+        {
+            if (_closed || _failure is not null ||
+                    _active.Count + _timers.Count + _ready.Count + _delivering >= _capacity)
+                return null;
+            watch = new Watch(null, SelectMode.SelectRead, expiry, publish);
+            _timers.Add(watch);
         }
         Wake();
         return watch;
@@ -239,10 +263,17 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
 
     private bool CompleteLocked(Watch watch, SocketReadiness outcome)
     {
-        var key = (watch.Socket, watch.Direction);
-        if (!_active.TryGetValue(key, out Watch? current) || !ReferenceEquals(current, watch))
-            return false;
-        _active.Remove(key);
+        if (watch.Socket is null)
+        {
+            if (!_timers.Remove(watch)) return false;
+        }
+        else
+        {
+            var key = (watch.Socket, watch.Direction);
+            if (!_active.TryGetValue(key, out Watch? current) || !ReferenceEquals(current, watch))
+                return false;
+            _active.Remove(key);
+        }
         _ready.Enqueue((watch, outcome));
         return true;
     }
@@ -252,6 +283,9 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         foreach (Watch watch in _active.Values)
             _ready.Enqueue((watch, outcome));
         _active.Clear();
+        foreach (Watch timer in _timers)
+            _ready.Enqueue((timer, outcome));
+        _timers.Clear();
     }
 
     public void Wake()
@@ -286,7 +320,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         {
             if (_disposed) return;
             if (_failure is not null) CompleteAllLocked(SocketReadiness.Failed);
-            snapshot = _active.Values.ToArray();
+            snapshot = _active.Values.Concat(_timers).ToArray();
             wait = mayWait && !_closed && _ready.Count == 0 ? MaxPollMicroseconds : 0;
             long now = Stopwatch.GetTimestamp();
             foreach (Watch watch in snapshot)
@@ -301,8 +335,11 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         var errors = new HashSet<Socket>();
         foreach (Watch watch in snapshot)
         {
-            (watch.Direction == SelectMode.SelectRead ? reads : writes).Add(watch.Socket);
-            errors.Add(watch.Socket);
+            if (watch.Socket is { } socket)
+            {
+                (watch.Direction == SelectMode.SelectRead ? reads : writes).Add(socket);
+                errors.Add(socket);
+            }
         }
         var errorList = errors.ToList();
         try
@@ -319,9 +356,13 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
                 // Select was parked; only the exact captured Watch can win.
                 foreach (Watch watch in snapshot)
                 {
-                    if (failed.Contains(watch.Socket)) CompleteLocked(watch, SocketReadiness.Failed);
+                    if (watch.Socket is not { } socket)
+                    {
+                        if (watch.Deadline <= now) CompleteLocked(watch, SocketReadiness.Ready);
+                    }
+                    else if (failed.Contains(socket)) CompleteLocked(watch, SocketReadiness.Failed);
                     else if (watch.Deadline <= now) CompleteLocked(watch, SocketReadiness.TimedOut);
-                    else if ((watch.Direction == SelectMode.SelectRead ? readable : writable).Contains(watch.Socket))
+                    else if ((watch.Direction == SelectMode.SelectRead ? readable : writable).Contains(socket))
                         CompleteLocked(watch, SocketReadiness.Ready);
                 }
             }
@@ -378,7 +419,7 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         lock (_gate)
         {
             if (_disposed) return;
-            if (_active.Count + _ready.Count + _delivering != 0)
+            if (_active.Count + _timers.Count + _ready.Count + _delivering != 0)
                 throw new InvalidOperationException("close and drain socket watches before disposal");
             _disposed = true;
             _closed = true;

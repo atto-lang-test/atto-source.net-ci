@@ -82,6 +82,8 @@ public sealed class ActorHttpExchange
         _lease.ReadSourceMetadata(actor, _generation);
     internal Task SourceResponseCompletion => _lease.Completion;
     internal void RetireSourceBody(ActorContext actor) => _lease.RetireSourceBody(actor, _generation);
+    internal void ScheduleSourceTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation) =>
+        _lease.ScheduleSourceTimer(actor, _generation, milliseconds, continuation);
     internal void ValidateSourceOwner(ActorContext actor) =>
         _lease.Read(actor, _generation, _ => true);
 }
@@ -99,9 +101,12 @@ internal sealed class HttpExchangeLease
     private CarrierHttpConnection? _http;
     private readonly ActorRuntime _runtime;
     private readonly HostContinuationScheduler _scheduler;
-    private readonly CancellationToken _cancellation;
+    private CancellationToken _cancellation;
+    private CancellationTokenSource? _sourceRevocation;
+    private bool _sourceRevoked;
     private readonly int _maxResponseBytes;
     private readonly SourceHttpMetadata? _sourceMetadata;
+    private ISourceReceiveControl? _sourceReceive;
     private readonly Dictionary<string, string> _responseHeaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private ActorRef _owner;
@@ -160,7 +165,7 @@ internal sealed class HttpExchangeLease
         actor.ValidateActiveTurn();
         lock (_gate)
         {
-            if (_closed || !ReferenceEquals(ticket.Lease, this) || ticket.Consumed ||
+            if (_closed || _sourceRevoked || !ReferenceEquals(ticket.Lease, this) || ticket.Consumed ||
                 _claimed || ticket.Generation != _generation || ticket.Owner != actor.Self || _owner != actor.Self)
                 throw new InvalidOperationException("Stale, foreign or consumed HTTP transfer");
             // Publish claim only after actor-owned allocation succeeds.
@@ -180,7 +185,7 @@ internal sealed class HttpExchangeLease
     private void RequireOwner(ActorContext actor, ulong generation)
     {
         actor.ValidateActiveTurn();
-        if (_closed || !_claimed || _generation != generation || _owner != actor.Self)
+        if (_closed || _sourceRevoked || !_claimed || _generation != generation || _owner != actor.Self)
             throw new InvalidOperationException("Stale or foreign HTTP exchange owner");
         _cancellation.ThrowIfCancellationRequested();
     }
@@ -188,6 +193,45 @@ internal sealed class HttpExchangeLease
     internal T Read<T>(ActorContext actor, ulong generation, Func<CarrierHttpConnection, T> read)
     {
         lock (_gate) { RequireOwner(actor, generation); return read(_http!); }
+    }
+
+    internal void BindSourceReceive(ISourceReceiveControl receive)
+    {
+        lock (_gate)
+        {
+            if (_sourceReceive is not null || _owner.Id == 0 || _claimed)
+                throw new InvalidOperationException("HTTP invocation already bound");
+            _sourceReceive = receive;
+            _sourceRevocation = CancellationTokenSource.CreateLinkedTokenSource(_cancellation);
+            _cancellation = _sourceRevocation.Token;
+        }
+    }
+
+    internal void RevokeSourceReceive()
+    {
+        CancellationTokenSource? source;
+        lock (_gate)
+        {
+            if (_sourceRevoked) return;
+            _sourceRevoked = true;
+            source = _sourceRevocation;
+        }
+        try { source?.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    internal void ScheduleSourceTimer(ActorContext actor, ulong generation, long milliseconds,
+        Action<ActorContext> continuation)
+    {
+        ISourceReceiveControl control;
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            if (_pending) throw new InvalidOperationException("Response already pending");
+            control = _sourceReceive ??
+                throw new InvalidOperationException("Timed source receive requires pooled invocation admission");
+        }
+        control.ScheduleTimer(actor, milliseconds, continuation);
     }
 
     internal SourceHttpMetadata ReadSourceMetadata(ActorContext actor, ulong generation)
@@ -396,6 +440,13 @@ internal sealed class HttpExchangeLease
             physical = _physicalOperation ?? Task.CompletedTask;
         }
         await physical;
-        lock (_gate) _http = null;
+        CancellationTokenSource? source;
+        lock (_gate)
+        {
+            _http = null;
+            source = _sourceRevocation;
+            _sourceRevocation = null;
+        }
+        source?.Dispose();
     }
 }
