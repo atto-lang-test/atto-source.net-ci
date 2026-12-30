@@ -25,6 +25,7 @@ public static partial class OresStructuredParser
                 binding.MovedProjections.Count != 0 || taskOwnedCaptures is null)
                 throw Error("OWNERSHIP", "task capture requires a fixed copied value or explicit affine TCP move");
             binding.Live = false;
+            RecordExceptionalMove(binding);
             var captured = new Binding(binding.Name, binding.Type, owns: true, mutable: false,
                 writable: true, ordinal: nextBinding++);
             scopes[taskCaptureScope].Add(binding.Name, captured);
@@ -370,7 +371,7 @@ public static partial class OresStructuredParser
             var priorOwnedCaptures = taskOwnedCaptures;
             var ownedCaptures = new List<(Binding Original, Binding Child)>();
             int priorLoopFloor = loopBreakFloor;
-            loopBreakFloor = loopBreaks.Count;
+            loopBreakFloor = loops.Count;
             output = new StringBuilder();
             taskCaptureScope = scopes.Count;
             parentTaskCaptureScope = priorCapture;

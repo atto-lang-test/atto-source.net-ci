@@ -176,7 +176,8 @@ public static partial class OresStructuredParser
         private IEnumerable<Loan> ActiveLocalLoans => localLoans.Where(loan => loan.Active);
         private bool HasActiveLocalLoans => ActiveLocalLoans.Any();
         private int nonRetiringFlowDepth;
-        private readonly List<bool> loopBreaks = [];
+        private readonly List<LoopFlow> loops = [];
+        private readonly List<Dictionary<Binding, BindingLiveness>> exceptionalFlows = [];
         private int loopBreakFloor;
         private NominalType? expectedExpression;
         private Binding? selfBinding;
@@ -1266,7 +1267,8 @@ public static partial class OresStructuredParser
             nextBinding = 0;
             localLoans.Clear();
             callLoans.Clear();
-            loopBreaks.Clear();
+            loops.Clear();
+            exceptionalFlows.Clear();
             loopBreakFloor = 0;
             nonRetiringFlowDepth = 0;
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
@@ -1427,11 +1429,24 @@ public static partial class OresStructuredParser
             throw Error("NAME", "unknown binding " + name);
         }
 
-        private readonly record struct BindingLiveness(bool Live, bool SelectedValueLive, string[] MovedProjections);
+        private readonly record struct BindingLiveness(bool Live, bool SelectedValueLive, string[] MovedProjections)
+        {
+            internal static BindingLiveness Capture(Binding binding) =>
+                new(binding.Live, binding.SelectedValueLive, binding.MovedProjections.ToArray());
+
+            internal BindingLiveness Join(BindingLiveness other) => new(
+                Live && other.Live, SelectedValueLive && other.SelectedValueLive,
+                (MovedProjections ?? []).Union(other.MovedProjections ?? [], StringComparer.Ordinal).ToArray());
+        }
+
+        private sealed class LoopFlow(Dictionary<Binding, BindingLiveness> entry)
+        {
+            internal Dictionary<Binding, BindingLiveness> Entry { get; } = entry;
+            internal Dictionary<Binding, BindingLiveness>? Breaks { get; set; }
+        }
 
         private Dictionary<Binding, BindingLiveness> LiveBindings() =>
-            scopes.SelectMany(scope => scope.Values).ToDictionary(binding => binding,
-                binding => new BindingLiveness(binding.Live, binding.SelectedValueLive, binding.MovedProjections.ToArray()));
+            scopes.SelectMany(scope => scope.Values).ToDictionary(binding => binding, BindingLiveness.Capture);
 
         private static void Restore(Dictionary<Binding, BindingLiveness> state)
         {
@@ -1443,22 +1458,52 @@ public static partial class OresStructuredParser
             }
         }
 
-        private static void Join(Dictionary<Binding, BindingLiveness> previous, Dictionary<Binding, BindingLiveness> branch)
-        {
-            foreach (var (binding, live) in previous)
-            {
-                var other = branch.GetValueOrDefault(binding);
-                binding.Live = live.Live && other.Live;
-                binding.SelectedValueLive = live.SelectedValueLive && other.SelectedValueLive;
-                binding.MovedProjections.Clear();
-                binding.MovedProjections.UnionWith(live.MovedProjections ?? []);
-                binding.MovedProjections.UnionWith(other.MovedProjections ?? []);
-            }
-        }
+        private static void Join(Dictionary<Binding, BindingLiveness> previous, Dictionary<Binding, BindingLiveness> branch) =>
+            Restore(previous.ToDictionary(pair => pair.Key, pair => pair.Value.Join(branch.GetValueOrDefault(pair.Key))));
 
         private static bool RepeatingMove(Binding binding, BindingLiveness before) =>
             before.Live && !binding.Live || before.SelectedValueLive && !binding.SelectedValueLive ||
             binding.MovedProjections.Any(path => !(before.MovedProjections ?? []).Contains(path));
+
+        private void RequireLoopOwnersPreserved(Dictionary<Binding, BindingLiveness> entry)
+        {
+            foreach (var (binding, live) in entry)
+                if (RepeatingMove(binding, live))
+                    throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+        }
+
+        private void RecordLoopBreak(LoopFlow loop)
+        {
+            // A terminating branch is removed from the conditional's normal
+            // successor. Preserve its actual ownership state for the loop exit.
+            var previous = loop.Breaks;
+            loop.Breaks = loop.Entry.Keys.ToDictionary(binding => binding, binding =>
+                previous is null ? BindingLiveness.Capture(binding) :
+                    previous[binding].Join(BindingLiveness.Capture(binding)));
+        }
+
+        private void FinishLoop(LoopFlow loop, bool bodyTerminates, bool maySkip)
+        {
+            if (!bodyTerminates) RequireLoopOwnersPreserved(loop.Entry);
+            if (maySkip)
+            {
+                // A while/for can execute zero times; join its entry with every
+                // explicit break before admitting a subsequent owner read.
+                if (loop.Breaks is { } breaks) Join(loop.Entry, breaks);
+                else Restore(loop.Entry);
+            }
+            else if (loop.Breaks is { } breaks) Restore(breaks);
+        }
+
+        // An exception may leave immediately after a move, even where a branch
+        // subsequently returns or restores the owner. Keep its conservative
+        // state in every enclosing catch's entry snapshot.
+        private void RecordExceptionalMove(Binding binding)
+        {
+            foreach (var exceptional in exceptionalFlows)
+                if (exceptional.TryGetValue(binding, out var previous))
+                    exceptional[binding] = previous.Join(BindingLiveness.Capture(binding));
+        }
 
         private bool Statements(int indentation, params string[] terminators)
         {
@@ -1588,15 +1633,15 @@ public static partial class OresStructuredParser
                     Line(indentation, $"while ({condition.Code})");
                     Line(indentation, "{");
                     scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-                    loopBreaks.Add(false);
-                    Statements(indentation + 1, "done");
-                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
+                    var loop = new LoopFlow(before);
+                    RequireLoopOwnersPreserved(before);
+                    loops.Add(loop);
+                    bool bodyTerminates = Statements(indentation + 1, "done");
+                    loops.RemoveAt(loops.Count - 1);
                     Expect("done");
                     LeaveScope();
                     Line(indentation, "}");
-                    foreach (var (binding, live) in before)
-                        if (RepeatingMove(binding, live))
-                            throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+                    FinishLoop(loop, bodyTerminates, maySkip: true);
                     nonRetiringFlowDepth--;
                 }
                 else if (Take("loop"))
@@ -1610,32 +1655,32 @@ public static partial class OresStructuredParser
                     Line(indentation, "while (true)");
                     Line(indentation, "{");
                     scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-                    loopBreaks.Add(false);
-                    Statements(indentation + 1, "}");
-                    bool hasBreak = loopBreaks[^1];
-                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
+                    var loop = new LoopFlow(before);
+                    loops.Add(loop);
+                    bool bodyTerminates = Statements(indentation + 1, "}");
+                    bool hasBreak = loop.Breaks is not null;
+                    loops.RemoveAt(loops.Count - 1);
                     Expect("}");
                     // Preserve checked trailing code in the historical loop profile,
                     // while a final non-breaking loop has no callable fallthrough.
                     returns = !hasBreak && terminators.Contains(Current.Text, StringComparer.Ordinal);
                     LeaveScope();
                     Line(indentation, "}");
-                    foreach (var (binding, live) in before)
-                        if (RepeatingMove(binding, live))
-                            throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+                    FinishLoop(loop, bodyTerminates, maySkip: false);
                     nonRetiringFlowDepth--;
                 }
                 else if (Take("break"))
                 {
-                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "break requires a local loop");
-                    loopBreaks[^1] = true;
+                    if (loops.Count <= loopBreakFloor) throw Error("FLOW", "break requires a local loop");
+                    RecordLoopBreak(loops[^1]);
                     Expect(";");
                     Line(indentation, "break;");
                     returns = true;
                 }
                 else if (Take("continue"))
                 {
-                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "continue requires a local loop");
+                    if (loops.Count <= loopBreakFloor) throw Error("FLOW", "continue requires a local loop");
+                    RequireLoopOwnersPreserved(loops[^1].Entry);
                     Expect(";");
                     Line(indentation, "continue;");
                     returns = true;
@@ -1828,7 +1873,7 @@ public static partial class OresStructuredParser
             }
             if (!Take("<-")) Expect("=");
             Value value = Expression(expected: place.Type);
-            if (InLocalActorInit && inStateGuard && localActorInitConditionalDepth == 0 && loopBreaks.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
+            if (InLocalActorInit && inStateGuard && localActorInitConditionalDepth == 0 && loops.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
                 place.Path.StartsWith(".", StringComparison.Ordinal) && !place.Path[1..].Contains('.'))
                 localActorInitialized.Add(place.Path[1..]);
             value = CheckArgument(value, place.Type,
@@ -1886,16 +1931,16 @@ public static partial class OresStructuredParser
             }
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-            loopBreaks.Add(false);
-            Statements(indentation + 1, "}");
-            loopBreaks.RemoveAt(loopBreaks.Count - 1);
+            var loop = new LoopFlow(beforeLoop);
+            RequireLoopOwnersPreserved(beforeLoop);
+            loops.Add(loop);
+            bool bodyTerminates = Statements(indentation + 1, "}");
+            loops.RemoveAt(loops.Count - 1);
             Expect("}");
             LeaveScope();
             Line(indentation, "}");
             if (iterationLoan is not null) localLoans.Remove(iterationLoan);
-            foreach (var (binding, live) in beforeLoop)
-                if (RepeatingMove(binding, live))
-                    throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+            FinishLoop(loop, bodyTerminates, maySkip: true);
             LeaveScope();
         }
 
@@ -2056,6 +2101,7 @@ public static partial class OresStructuredParser
                         binding.SelectedValueLive = false;
                     }
                     else binding.MovedProjections.Add(operand.Path);
+                    RecordExceptionalMove(binding);
                     return new Value(operand.Type, Access.Owned, move, Writable: true);
                 }
                 if (binding is null || !binding.Owns || operand.Mode != Access.Place)
@@ -2064,6 +2110,7 @@ public static partial class OresStructuredParser
                 if (HasConflictingLoan(operand, mutable: true))
                     throw Error("BORROW", "cannot move an owner borrowed by an active loan");
                 binding.Live = false;
+                RecordExceptionalMove(binding);
                 return new Value(operand.Type, Access.Owned, $"OwnedMove.Take(ref {operand.Code})",
                     Writable: !operand.Type.Shared);
             }
@@ -2785,6 +2832,7 @@ public static partial class OresStructuredParser
                 HasConflictingLoan(value, mutable: true))
                 throw Error("OWNERSHIP", "consuming operation requires an unborrowed owning receiver");
             binding.Live = false;
+            RecordExceptionalMove(binding);
             return new Value(value.Type, Access.Owned, $"OwnedMove.Take(ref {value.Code})",
                 Writable: !value.Type.Shared);
         }

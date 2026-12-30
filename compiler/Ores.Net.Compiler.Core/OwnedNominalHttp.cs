@@ -584,7 +584,7 @@ public static partial class OresStructuredParser
             Expect("|"); Expect("->");
             StringBuilder priorOutput = output;
             int priorLoopFloor = loopBreakFloor;
-            loopBreakFloor = loopBreaks.Count;
+            loopBreakFloor = loops.Count;
             output = new StringBuilder();
             inStateGuard = true;
             guardResult = null;
@@ -763,7 +763,10 @@ public static partial class OresStructuredParser
             Line(indentation, "try");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-            bool successReturns = Statements(indentation + 1, "}");
+            exceptionalFlows.Add(before);
+            bool successReturns;
+            try { successReturns = Statements(indentation + 1, "}"); }
+            finally { exceptionalFlows.RemoveAt(exceptionalFlows.Count - 1); }
             Expect("}");
             LeaveScope();
             Dictionary<Binding, BindingLiveness> afterSuccess = LiveBindings();
@@ -774,7 +777,7 @@ public static partial class OresStructuredParser
             Expect(")"); Expect("{");
             // A failing expression may already have consumed an owner.
             // Only owners live on both possible paths remain usable.
-            Join(before, afterSuccess);
+            Restore(before);
             Line(indentation, "catch (Exception)");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
@@ -783,6 +786,7 @@ public static partial class OresStructuredParser
             LeaveScope();
             Line(indentation, "}");
             if (catchReturns) Restore(afterSuccess);
+            else if (!successReturns) Join(afterSuccess, LiveBindings());
             return successReturns && catchReturns;
         }
     }
