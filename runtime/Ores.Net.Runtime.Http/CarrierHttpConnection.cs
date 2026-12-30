@@ -26,6 +26,7 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
     private int _headerBytes;
     internal string Method { get; private set; } = "";
     internal string Path { get; private set; } = "/";
+    internal string Target { get; private set; } = "/";
     internal bool HasStarted => Volatile.Read(ref _started) != 0;
     internal Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -39,7 +40,8 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
             parts[1].Any(c => c <= ' ' || c >= 127 || c == '#'))
             throw new HttpFramingException(400);
         Method = parts[0];
-        Path = parts[1].Split('?', 2)[0];
+        Target = parts[1];
+        Path = Target.Split('?', 2)[0];
         _headerBytes = request.Length + 2;
         for (int count = 0;; count++)
         {

@@ -115,6 +115,27 @@ against their unmodified source graph. Explicit constructors, the broader generi
 library surface, cross-actor frozen transfer and native non-GC heap regions
 require further lowering.
 
+## Compile and run the actual Spin HTTP application
+
+The native source driver publishes the authenticated module graph, statically
+compiled nominal classes and compiled HTTP actors into one Native AOT executable:
+
+```sh
+python verification/build-native-source.py osx-arm64 /path/to/atto-spin/examples/mixed.atto \
+  --root /path/to/atto-spin --out /tmp/atto-spin-native
+/tmp/atto-spin-native/AttoGuest
+```
+
+The generated root supervisor runs on the carrier scheduler. Each bounded
+HTTP request enters a source-owned accept queue; the compiled Spin router and
+application call `HttpHandler.dispatch` to choose the actual compiled actor.
+Route and header metadata follows the generation-fenced exchange. Fresh shared
+and isolated actors and bounded stateless pooled handlers execute through the
+same actor runtime. The unary example returns its typed response after
+validated receive completion and supports its source shutdown path. The
+driver records exact source, manifest, compiler and binary identities in
+`build-receipt.json`.
+
 ## Remaining source-level work (goal remains open)
 
 1. Resolve/import and type-check the real Spin/router module graphs with pinned

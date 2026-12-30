@@ -1,0 +1,457 @@
+using System.Net;
+using System.Text;
+using System.Threading.Channels;
+
+namespace Ores.Net.Runtime.Http;
+
+/// <summary>Compiler-bound root HTTP capability. The root's awaits and
+/// main continuation execute on the same shared carrier scheduler as the
+/// HTTP transport. No request routing or application response is supplied
+/// by this host adapter.</summary>
+public sealed class SourceHttpEnvironment
+{
+    private static readonly AsyncLocal<SourceHttpEnvironment?> CurrentEnvironment = new();
+    private readonly ActorRuntime _runtime;
+    private readonly List<SourceHttpListener> _listeners = [];
+
+    private SourceHttpEnvironment(ActorRuntime runtime) => _runtime = runtime;
+
+    public static async Task RunAsync(Func<Task> main)
+    {
+        ArgumentNullException.ThrowIfNull(main);
+        using var reactor = new SocketReadinessReactor(4096);
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = 4096,
+            ActorPersistentBytes = 2 * 1024 * 1024,
+            ActorScratchBytes = 4096,
+            DemandBackedActorHeaps = true,
+            Dispatcher = new ActorDispatcherOptions
+            {
+                SharedReactor = reactor,
+                QueueCapacityPerDomain = 8192
+            }
+        });
+        using var scheduler = runtime.CreateHostContinuationScheduler(32);
+        var environment = new SourceHttpEnvironment(runtime);
+        await scheduler.Run(async () =>
+        {
+            SourceHttpEnvironment? prior = CurrentEnvironment.Value;
+            CurrentEnvironment.Value = environment;
+            try { await main(); }
+            finally
+            {
+                foreach (SourceHttpListener listener in environment._listeners)
+                    await listener.DisposeAsync();
+                CurrentEnvironment.Value = prior;
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public static SourceHttpListener Listen(string address, long port,
+        long backlog, long maximumBody, long requestTimeoutMilliseconds)
+    {
+        var environment = CurrentEnvironment.Value ??
+            throw new InvalidOperationException("http.listen requires the root supervisor");
+        var options = new ActorHttpServerOptions
+        {
+            Address = IPAddress.Parse(address), Port = checked((int)port),
+            MaxRequests = checked((int)backlog), MaxBodyBytes = checked((int)maximumBody),
+            RequestTimeout = TimeSpan.FromMilliseconds(requestTimeoutMilliseconds)
+        };
+        var listener = SourceHttpListener.Start(environment._runtime, options);
+        environment._listeners.Add(listener);
+        return listener;
+    }
+}
+
+/// <summary>The root receives owned exchanges from the actual listening
+/// socket. Admission remains reserved until actor response/retirement.</summary>
+public sealed class SourceHttpListener : IAsyncDisposable
+{
+    private readonly Channel<SourceHttpExchange> _accepted;
+    private ActorHttpServer? _server;
+    private int _closed;
+
+    private SourceHttpListener(int capacity)
+    {
+        _accepted = Channel.CreateBounded<SourceHttpExchange>(new BoundedChannelOptions(capacity)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleReader = true,
+            SingleWriter = false
+        });
+    }
+
+    internal static SourceHttpListener Start(ActorRuntime runtime, ActorHttpServerOptions options)
+    {
+        var listener = new SourceHttpListener(options.MaxRequests);
+        listener._server = ActorHttpServer.StartSource(runtime, listener.Publish, options);
+        return listener;
+    }
+
+    private void Publish(SourceHttpExchange exchange)
+    {
+        if (!_accepted.Writer.TryWrite(exchange))
+            exchange.Reject(503);
+    }
+
+    public long Port => _server!.Address.Port;
+    public async Task<SourceHttpExchange> AcceptAsync()
+    {
+        while (true)
+        {
+            SourceHttpExchange exchange = await _accepted.Reader.ReadAsync();
+            if (exchange.CanRespond) return exchange;
+        }
+    }
+
+    public async Task ShutdownAsync(long milliseconds)
+    {
+        if (milliseconds < 0) throw new ArgumentOutOfRangeException(nameof(milliseconds));
+        await DisposeAsync();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        _accepted.Writer.TryComplete();
+        while (_accepted.Reader.TryRead(out SourceHttpExchange? exchange))
+            exchange.Reject(503);
+        if (_server is not null) await _server.DisposeAsync();
+    }
+}
+
+internal sealed record SourceHttpSelection(SourceHttpHandler? Handler, ActorHttpResponse? Direct);
+
+internal sealed class SourceHttpMetadata(CarrierHttpConnection http)
+{
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    internal string Method { get; } = http.Method;
+    internal string Target { get; } = http.Target;
+    internal string[] Segments { get; } = DecodePath(http.Path);
+    internal IReadOnlyDictionary<string, string> RequestHeaders { get; } =
+        new Dictionary<string, string>(http.Headers, StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, string> ResponseHeaders { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, List<string>> Parameters { get; } = new(StringComparer.Ordinal);
+    internal string OperationId { get; set; } = "";
+    internal long PipelineId { get; set; } = -1;
+    internal long ContractId { get; set; } = -1;
+
+    internal string RequestHeader(string name) => RequestHeaders.GetValueOrDefault(name, "");
+
+    internal void SetHeader(string name, string value) =>
+        HttpExchangeLease.ValidateResponseHeader(ResponseHeaders, name, value);
+
+    internal void AddParameter(string name, string value)
+    {
+        if (!Parameters.TryGetValue(name, out var values))
+        {
+            if (Parameters.Count == 128) throw new InvalidOperationException("HTTP parameter budget exceeded");
+            values = [];
+            Parameters.Add(name, values);
+        }
+        if (values.Count == 128) throw new InvalidOperationException("HTTP parameter value budget exceeded");
+        values.Add(value);
+    }
+
+    internal string Query(string name)
+    {
+        int start = Target.IndexOf('?');
+        if (start < 0) return "";
+        foreach (string item in Target[(start + 1)..].Split('&'))
+        {
+            int equals = item.IndexOf('=');
+            string key = equals < 0 ? item : item[..equals];
+            if (Decode(key, query: true) == name)
+                return equals < 0 ? "" : Decode(item[(equals + 1)..], query: true);
+        }
+        return "";
+    }
+
+    private static string[] DecodePath(string path)
+    {
+        if (path == "/") return [];
+        if (!path.StartsWith('/')) throw new HttpFramingException(400);
+        return path[1..].Split('/').Select(segment =>
+        {
+            string decoded = Decode(segment, query: false);
+            if (decoded is "." or "..") throw new HttpFramingException(400);
+            return decoded;
+        }).ToArray();
+    }
+
+    private static string Decode(string text, bool query)
+    {
+        byte[] bytes = new byte[text.Length];
+        int count = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '%')
+            {
+                if (i + 2 >= text.Length || !byte.TryParse(text.AsSpan(i + 1, 2),
+                    System.Globalization.NumberStyles.AllowHexSpecifier,
+                    System.Globalization.CultureInfo.InvariantCulture, out byte decoded))
+                    throw new HttpFramingException(400);
+                bytes[count++] = decoded;
+                i += 2;
+            }
+            else bytes[count++] = query && c == '+' ? (byte)' ' : checked((byte)c);
+        }
+        try
+        {
+            string decoded = StrictUtf8.GetString(bytes, 0, count);
+            if (decoded.Any(char.IsControl)) throw new HttpFramingException(400);
+            return decoded;
+        }
+        catch (DecoderFallbackException) { throw new HttpFramingException(400); }
+    }
+}
+
+/// <summary>Source ownership facade. Supervisor dispatch consumes the
+/// pending request's selection authority; the actor side has independent
+/// generation and turn fences from the runtime exchange lease.</summary>
+public sealed class SourceHttpExchange
+{
+    private readonly SourceHttpMetadata _metadata;
+    private readonly ActorContext? _actor;
+    private readonly ActorHttpExchange? _actorExchange;
+    private readonly TaskCompletionSource<SourceHttpSelection>? _selection;
+    private readonly TaskCompletionSource? _response;
+    private readonly CancellationToken _cancellation;
+    private int _consumed;
+    private bool _directSelected;
+
+    internal SourceHttpExchange(SourceHttpMetadata metadata, CancellationToken cancellation)
+    {
+        _metadata = metadata;
+        _cancellation = cancellation;
+        _selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    internal SourceHttpExchange(ActorContext actor, ActorHttpExchange exchange)
+    {
+        _actor = actor;
+        _actorExchange = exchange;
+        _metadata = exchange.SourceMetadata(actor);
+    }
+
+    public bool CanRespond => Volatile.Read(ref _consumed) == 0 && !_cancellation.IsCancellationRequested;
+    public string Method => Read(() => _metadata.Method);
+    public string Target => Read(() => _metadata.Target);
+    public string OperationId => Read(() => _metadata.OperationId);
+    public long PipelineId => Read(() => _metadata.PipelineId);
+    public long ContractId => Read(() => _metadata.ContractId);
+    public long PathSize => Read(() => _metadata.Segments.Length);
+    public string PathAt(long index) => Read(() => _metadata.Segments[checked((int)index)]);
+    public string Header(string name) => Read(() => _metadata.RequestHeader(name));
+    public string Query(string name) => Read(() => _metadata.Query(name));
+    public long ParamSize(string name) => Read(() => _metadata.Parameters.TryGetValue(name, out var values) ? values.Count : 0);
+    public string Param(string name) => Read(() => _metadata.Parameters.TryGetValue(name, out var values) && values.Count != 0 ? values[0] : "");
+
+    public void SetRoute(string operationId, long pipeline, long contract)
+    {
+        RequireSupervisor();
+        _metadata.OperationId = operationId;
+        _metadata.PipelineId = pipeline;
+        _metadata.ContractId = contract;
+    }
+
+    public void AddParam(string name, string value)
+    {
+        RequireSupervisor();
+        _metadata.AddParameter(name, value);
+    }
+
+    public void SetHeader(string name, string value)
+    {
+        RequireLive();
+        if (_actorExchange is not null) _actorExchange.SetResponseHeader(_actor!, name, value);
+        else _metadata.SetHeader(name, value);
+    }
+
+    public string BodyText()
+    {
+        RequireLive();
+        if (_actorExchange is null) throw new InvalidOperationException("Body text requires the receiving actor");
+        return _actorExchange.ReadBodyText(_actor!);
+    }
+
+    public Task Respond(long status, string contentType, string body)
+    {
+        RequireLive();
+        if (_actorExchange is not null)
+        {
+            _actorExchange.Respond(_actor!, checked((int)status), contentType, body);
+            Interlocked.Exchange(ref _consumed, 1);
+            return _actorExchange.SourceResponseCompletion;
+        }
+        var response = new ActorHttpResponse(checked((int)status), contentType, body);
+        Consume();
+        _directSelected = true;
+        _selection!.TrySetResult(new SourceHttpSelection(null, response));
+        return _response!.Task;
+    }
+
+    internal void Dispatch(SourceHttpHandler handler)
+    {
+        RequireSupervisor();
+        Consume();
+        _selection!.TrySetResult(new SourceHttpSelection(handler, null));
+    }
+
+    internal void Reject(int status)
+    {
+        if (Interlocked.Exchange(ref _consumed, 1) == 0)
+            _selection!.TrySetResult(new SourceHttpSelection(null,
+                new ActorHttpResponse(status, "text/plain", "")));
+    }
+
+    internal Task<SourceHttpSelection> Selection => _selection!.Task;
+    internal void CompleteDirect(Exception? failure)
+    {
+        if (!_directSelected) return;
+        if (failure is null) _response!.TrySetResult();
+        else _response!.TrySetException(failure);
+    }
+
+    private T Read<T>(Func<T> read)
+    {
+        RequireLive();
+        return read();
+    }
+
+    private void RequireLive()
+    {
+        if (!CanRespond) throw new InvalidOperationException("HTTP exchange already consumed or cancelled");
+        if (_actorExchange is not null) _actorExchange.ValidateSourceOwner(_actor!);
+    }
+
+    private void RequireSupervisor()
+    {
+        RequireLive();
+        if (_selection is null) throw new InvalidOperationException("HTTP routing requires supervisor ownership");
+    }
+
+    private void Consume()
+    {
+        if (_cancellation.IsCancellationRequested || Interlocked.Exchange(ref _consumed, 1) != 0)
+            throw new InvalidOperationException("HTTP exchange already consumed or cancelled");
+    }
+}
+
+/// <summary>Opaque compiler-bound handler identity. Each selected request
+/// creates its own actor claim; the descriptor's policy determines reuse.</summary>
+public sealed class SourceHttpHandler
+{
+    internal ActorHttpEndpoint Endpoint { get; }
+    internal int PoolSize { get; private set; }
+    private long _created, _reused;
+    private readonly object _poolGate = new();
+    private SourceHttpActorPool? _pool;
+    private ActorHttpServer? _poolOwner;
+
+    public SourceHttpHandler(ActorHttpEndpoint endpoint) => Endpoint = endpoint;
+    public bool Isolated => Endpoint.Kind == ActorKind.Private;
+    public long Created => Interlocked.Read(ref _created);
+    public long Reused => Interlocked.Read(ref _reused);
+    internal void RecordCreation() => Interlocked.Increment(ref _created);
+    internal void RecordReuse() => Interlocked.Increment(ref _reused);
+
+    public SourceHttpHandler Pooled(long size)
+    {
+        if (size < 1 || size > 4096) throw new ArgumentOutOfRangeException(nameof(size));
+        PoolSize = checked((int)size);
+        return this;
+    }
+
+    public void Dispatch(SourceHttpExchange exchange) => exchange.Dispatch(this);
+
+    internal SourceHttpActorPool GetPool(ActorRuntime runtime, ActorHttpServer owner)
+    {
+        lock (_poolGate)
+        {
+            if (_poolOwner is not null && !ReferenceEquals(owner, _poolOwner))
+                throw new InvalidOperationException("HTTP handler pool cannot be assigned to two listeners");
+            _poolOwner = owner;
+            return _pool ??= new SourceHttpActorPool(runtime, this, PoolSize);
+        }
+    }
+
+    internal async ValueTask DisposePoolAsync(ActorHttpServer owner)
+    {
+        SourceHttpActorPool? pool;
+        lock (_poolGate)
+        {
+            if (!ReferenceEquals(_poolOwner, owner)) return;
+            pool = _pool;
+        }
+        if (pool is not null) await pool.DisposeAsync();
+    }
+}
+
+/// <summary>The source mailbox token is opaque and single-use. No socket or
+/// claim authority escapes the runtime-bound receiving physical turn.</summary>
+public sealed class SourceHttpMail
+{
+    private readonly ActorContext _actor;
+    private ActorHttpExchange? _exchange;
+    private ActorHttpExchange? _claimed;
+    private bool _awaited;
+
+    public SourceHttpMail(ActorContext actor, ActorHttpExchange exchange)
+    {
+        _actor = actor;
+        _exchange = exchange;
+    }
+
+    public SourceHttpMail Value => this;
+
+    public SourceHttpExchange Claim()
+    {
+        ActorHttpExchange exchange = Interlocked.Exchange(ref _exchange, null) ??
+            throw new InvalidOperationException("HTTP mailbox ticket already claimed");
+        exchange.ValidateSourceOwner(_actor);
+        _claimed = exchange;
+        return new SourceHttpExchange(_actor, exchange);
+    }
+    public void AwaitResponse(Task response)
+    {
+        if (_awaited || _claimed is null || !ReferenceEquals(response, _claimed.SourceResponseCompletion))
+            throw new InvalidOperationException("Actor response future does not match its claimed HTTP envelope");
+        _awaited = true;
+    }
+
+    public void ValidateTerminalAwait()
+    {
+        if (!_awaited) throw new InvalidOperationException("HTTP receive ended without awaiting its response");
+    }
+}
+
+/// <summary>Nominal unary ingress: a read-only request and typed return,
+/// without the explicit claim/respond capability used by ordinary actors.</summary>
+public sealed class SourceUnaryHttpMail(ActorContext actor, ActorHttpRequest request)
+{
+    public SourceUnaryHttpRequest Value { get; } = new(actor, request);
+}
+
+public sealed class SourceUnaryHttpRequest
+{
+    private readonly ActorContext _actor;
+    private readonly ActorHttpRequest _request;
+
+    internal SourceUnaryHttpRequest(ActorContext actor, ActorHttpRequest request)
+    {
+        _actor = actor;
+        _request = request;
+    }
+
+    public string BodyText() => _request.ReadBodyText(_actor);
+    public string Method => _request.Method(_actor);
+    public string Target => _request.Path(_actor);
+    public string Header(string name) => _request.Header(_actor, name);
+    public static ActorHttpResponse Response(long status, string contentType, string body) =>
+        new(checked((int)status), contentType, body);
+}

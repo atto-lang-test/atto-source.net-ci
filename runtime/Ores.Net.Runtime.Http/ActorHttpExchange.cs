@@ -36,6 +36,7 @@ public sealed record ActorHttpResponse(int Status, string ContentType, string Bo
 /// </summary>
 public sealed class ActorHttpExchange
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly HttpExchangeLease _lease;
     private readonly ulong _generation;
     internal ActorHttpExchange(HttpExchangeLease lease, ulong generation)
@@ -59,8 +60,9 @@ public sealed class ActorHttpExchange
         try
         {
             CopyBody(actor, bytes);
-            return Encoding.UTF8.GetString(bytes);
+            return StrictUtf8.GetString(bytes);
         }
+        catch (DecoderFallbackException) { throw new HttpFramingException(400); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
     public HttpExchangeTicket Move(ActorContext actor, ActorRef destination) =>
@@ -75,6 +77,13 @@ public sealed class ActorHttpExchange
 
     internal void StageUnaryResponse(ActorContext actor, ActorHttpResponse response) =>
         _lease.StageUnaryResponse(actor, _generation, response);
+
+    internal SourceHttpMetadata SourceMetadata(ActorContext actor) =>
+        _lease.ReadSourceMetadata(actor, _generation);
+    internal Task SourceResponseCompletion => _lease.Completion;
+    internal void RetireSourceBody(ActorContext actor) => _lease.RetireSourceBody(actor, _generation);
+    internal void ValidateSourceOwner(ActorContext actor) =>
+        _lease.Read(actor, _generation, _ => true);
 }
 
 internal sealed class HttpExchangeLease
@@ -92,6 +101,7 @@ internal sealed class HttpExchangeLease
     private readonly HostContinuationScheduler _scheduler;
     private readonly CancellationToken _cancellation;
     private readonly int _maxResponseBytes;
+    private readonly SourceHttpMetadata? _sourceMetadata;
     private readonly Dictionary<string, string> _responseHeaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private ActorRef _owner;
@@ -102,11 +112,16 @@ internal sealed class HttpExchangeLease
     private Task? _physicalOperation;
     private byte[] _transitBody;
     private ActorArenaHandle? _body;
-    private int _responseHeaderBytes;
 
     internal HttpExchangeLease(ActorRuntime runtime, HostContinuationScheduler scheduler, CarrierHttpConnection http, byte[] body, int maxResponseBytes,
-        CancellationToken cancellation)
-    { _runtime = runtime; _scheduler = scheduler; _http = http; _transitBody = body; _maxResponseBytes = maxResponseBytes; _cancellation = cancellation; }
+        CancellationToken cancellation, SourceHttpMetadata? sourceMetadata = null)
+    {
+        _runtime = runtime; _scheduler = scheduler; _http = http; _transitBody = body;
+        _maxResponseBytes = maxResponseBytes; _cancellation = cancellation; _sourceMetadata = sourceMetadata;
+        if (sourceMetadata is not null)
+            foreach (var (name, value) in sourceMetadata.ResponseHeaders)
+                ValidateResponseHeader(_responseHeaders, name, value);
+    }
     internal Task Completion => _completion.Task;
     internal string RequestId { get; } = Guid.NewGuid().ToString("D");
     internal Task OwnerTermination { get; private set; } = Task.CompletedTask;
@@ -173,6 +188,29 @@ internal sealed class HttpExchangeLease
     internal T Read<T>(ActorContext actor, ulong generation, Func<CarrierHttpConnection, T> read)
     {
         lock (_gate) { RequireOwner(actor, generation); return read(_http!); }
+    }
+
+    internal SourceHttpMetadata ReadSourceMetadata(ActorContext actor, ulong generation)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            return _sourceMetadata ?? throw new InvalidOperationException("Source HTTP metadata unavailable");
+        }
+    }
+
+    internal void RetireSourceBody(ActorContext actor, ulong generation)
+    {
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            if (!_pending) throw new InvalidOperationException("Cannot release HTTP body before response admission");
+            if (_body is not null)
+            {
+                actor.ReleasePersistent(_body);
+                _body = null;
+            }
+        }
     }
 
     internal int BodyLength(ActorContext actor, ulong generation)
@@ -297,23 +335,28 @@ internal sealed class HttpExchangeLease
         {
             RequireOwner(actor, generation);
             if (_pending) throw new InvalidOperationException("HTTP response already started");
-            ArgumentNullException.ThrowIfNull(name);
-            ArgumentNullException.ThrowIfNull(value);
-            if (name.Length is < 1 or > 128 || name.Any(c => !IsHeaderNameCharacter(c)) ||
-                TransportHeaders.Contains(name))
-                throw new ArgumentException("Invalid or transport-owned HTTP response header");
-
-            bool replaces = _responseHeaders.TryGetValue(name, out string? previous);
-            int oldSize = replaces ? name.Length + previous!.Length + 4 : 0;
-            int remaining = MaxResponseHeaderBytes - _responseHeaderBytes + oldSize;
-            if ((!replaces && _responseHeaders.Count == MaxResponseHeaders) ||
-                value.Length > remaining - name.Length - 4)
-                throw new ArgumentOutOfRangeException(nameof(value), "HTTP response header budget exceeded");
-            if (value.Any(c => c is < ' ' or > '~'))
-                throw new ArgumentException("Invalid HTTP response header value", nameof(value));
-            _responseHeaders[name] = value;
-            _responseHeaderBytes += name.Length + value.Length + 4 - oldSize;
+            ValidateResponseHeader(_responseHeaders, name, value);
         }
+    }
+
+    internal static void ValidateResponseHeader(Dictionary<string, string> headers, string name, string value)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(value);
+        if (name.Length is < 1 or > 128 || name.Any(c => !IsHeaderNameCharacter(c)) ||
+            TransportHeaders.Contains(name))
+            throw new ArgumentException("Invalid or transport-owned HTTP response header");
+
+        bool replaces = headers.TryGetValue(name, out string? previous);
+        int oldSize = replaces ? name.Length + previous!.Length + 4 : 0;
+        int responseHeaderBytes = headers.Sum(pair => pair.Key.Length + pair.Value.Length + 4);
+        int remaining = MaxResponseHeaderBytes - responseHeaderBytes + oldSize;
+        if ((!replaces && headers.Count == MaxResponseHeaders) ||
+            value.Length > remaining - name.Length - 4)
+            throw new ArgumentOutOfRangeException(nameof(value), "HTTP response header budget exceeded");
+        if (value.Any(c => c is < ' ' or > '~'))
+            throw new ArgumentException("Invalid HTTP response header value", nameof(value));
+        headers[name] = value;
     }
 
     private static bool IsHeaderNameCharacter(char c) =>

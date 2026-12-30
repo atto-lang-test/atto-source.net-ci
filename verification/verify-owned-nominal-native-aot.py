@@ -225,13 +225,18 @@ def main():
 
         if args.router_root:
             router = args.router_root.resolve()
-            fixtures = sorted(source for source in (router / "tests").glob("*.atto")
-                              if source.with_suffix(".expected").is_file())
+            fixtures = [(source, source.with_suffix(".expected"))
+                        for source in sorted((router / "tests").glob("guest_*.atto"))
+                        if source.with_suffix(".expected").is_file()]
+            main = router / "tests/router_semantics.atto"
+            expected_main = router / "tests/expected.txt"
+            if main.is_file() and expected_main.is_file():
+                fixtures.insert(0, (main, expected_main))
             if not fixtures:
                 raise SystemExit("No router expected-output guests found")
             passed = 0
             failed = []
-            for fixture in fixtures:
+            for fixture, expected in fixtures:
                 command = [args.dotnet, "run", "--project", str(compiler), "-c", "Release",
                            "--no-build", "--", "emit-owned-nominal-modules-csharp", str(fixture),
                            "--root", str(router), "--out", str(generated)]
@@ -242,7 +247,7 @@ def main():
                     continue
                 receipt = json.loads(compiled.stdout)
                 try:
-                    elapsed = publish_guest(fixture.stem, fixture.with_suffix(".expected").read_text(), 0)
+                    elapsed = publish_guest(fixture.stem, expected.read_text(), 0)
                 except (AssertionError, subprocess.SubprocessError) as error:
                     failed.append(fixture.name)
                     print(f"ROUTER_EXECUTION_FAILED {fixture.name}: {error}", flush=True)

@@ -9,6 +9,8 @@ public sealed record ActorHttpEndpoint(ActorKind Kind, Action<ActorContext, Acto
 {
     /// <summary>Optional continuation after a successful response from the initial owner.</summary>
     public Action<ActorContext, ActorRuntime>? AfterResponse { get; init; }
+    /// <summary>Source self.end retires a reused handler after its successful response.</summary>
+    public bool SourceEndsAfterResponse { get; init; }
 
     /// <summary>A typed unary receive exposes request reads but no explicit
     /// reply or claim operation. The return is staged for successful turn exit.</summary>
@@ -66,7 +68,8 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private readonly HostContinuationScheduler _scheduler;
     private readonly ActorRuntime _actors;
     private readonly ActorHttpServerOptions _options;
-    private readonly Func<string, string, ActorHttpEndpoint> _resolve;
+    private readonly Func<string, string, ActorHttpEndpoint>? _resolve;
+    private readonly Action<SourceHttpExchange>? _publishSource;
     private readonly SemaphoreSlim _admission;
     private readonly SemaphoreSlim _rejections = new(16, 16);
     private readonly CancellationTokenSource _stopping = new();
@@ -81,11 +84,12 @@ public sealed class ActorHttpServer : IAsyncDisposable
 
     private readonly HashSet<Session> _retirements = [];
     private Exception? _retirementFailure;
+    private readonly HashSet<SourceHttpHandler> _sourcePools = [];
 
     private ActorHttpServer(ActorRuntime actors, ActorHttpServerOptions options,
-        Func<string, string, ActorHttpEndpoint> resolve)
+        Func<string, string, ActorHttpEndpoint>? resolve, Action<SourceHttpExchange>? publishSource = null)
     {
-        _actors = actors; _options = options; _resolve = resolve;
+        _actors = actors; _options = options; _resolve = resolve; _publishSource = publishSource;
         _reactor = actors.SharedSocketReactor ??
             throw new InvalidOperationException("HTTP transport requires a socket reactor on the actor runtime's shared carrier pool");
         // One outstanding accept, one request task, its response completion
@@ -123,6 +127,17 @@ public sealed class ActorHttpServer : IAsyncDisposable
         var server = new ActorHttpServer(actors, options, resolve);
         server._acceptLoop = server._scheduler.Run(server.AcceptAsync);
         return Task.FromResult(server);
+    }
+
+    internal static ActorHttpServer StartSource(ActorRuntime actors,
+        Action<SourceHttpExchange> publish, ActorHttpServerOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(actors);
+        ArgumentNullException.ThrowIfNull(publish);
+        options.Validate();
+        var server = new ActorHttpServer(actors, options, null, publish);
+        server._acceptLoop = server._scheduler.Run(server.AcceptAsync);
+        return server;
     }
 
     private async Task AcceptAsync()
@@ -202,18 +217,53 @@ public sealed class ActorHttpServer : IAsyncDisposable
         var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
         timeout.CancelAfter(_options.RequestTimeout);
         HttpExchangeLease? lease = null; ActorRef actor = default; byte[]? body = null;
+        SourceHttpExchange? sourceExchange = null;
+        SourceHttpHandler? sourceHandler = null;
         Task rootTermination = Task.CompletedTask;
         Task responseContinuation = Task.CompletedTask;
         try
         {
             body = await http.ReadRequestAsync(_options.MaxBodyBytes, timeout.Token);
-            var endpoint = _resolve(http.Method, http.Path);
+            SourceHttpMetadata? metadata = null;
+            ActorHttpEndpoint endpoint;
+            if (_publishSource is not null)
+            {
+                metadata = new SourceHttpMetadata(http);
+                sourceExchange = new SourceHttpExchange(metadata, timeout.Token);
+                _publishSource(sourceExchange);
+                SourceHttpSelection selected = await sourceExchange.Selection.WaitAsync(timeout.Token);
+                if (selected.Direct is { } direct)
+                {
+                    if (direct.Status is < 200 or > 599 || direct.ContentType.Any(c => c < ' ' || c > '~') ||
+                        System.Text.Encoding.UTF8.GetByteCount(direct.Body) > _options.MaxResponseBytes)
+                        throw new ArgumentException("Invalid supervisor HTTP response");
+                    byte[] response = System.Text.Encoding.UTF8.GetBytes(direct.Body);
+                    try
+                    {
+                        await http.WriteResponseAsync(direct.Status, direct.ContentType, response,
+                            metadata.ResponseHeaders, timeout.Token);
+                        sourceExchange.CompleteDirect(null);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(response); }
+                    return;
+                }
+                sourceHandler = selected.Handler ?? throw new InvalidOperationException("No source HTTP handler selected");
+                endpoint = sourceHandler.Endpoint;
+                if (sourceHandler.PoolSize != 0)
+                    lock (_retirementGate) _sourcePools.Add(sourceHandler);
+            }
+            else endpoint = _resolve!(http.Method, http.Path);
             ArgumentNullException.ThrowIfNull(endpoint);
             ArgumentNullException.ThrowIfNull(endpoint.Handle);
             if (endpoint.Kind is not (ActorKind.Private or ActorKind.Shared))
                 throw new ArgumentException("HTTP route requires a shared or isolated actor");
-            lease = new HttpExchangeLease(_actors, _scheduler, http, body, _options.MaxResponseBytes, timeout.Token);
+            lease = new HttpExchangeLease(_actors, _scheduler, http, body, _options.MaxResponseBytes, timeout.Token, metadata);
             body = null;
+            if (sourceHandler?.PoolSize > 0)
+            {
+                await sourceHandler.GetPool(_actors, this).DispatchAsync(lease, timeout.Token);
+                return;
+            }
             HttpExchangeTicket? ticket = null;
             byte[]? responseTicket = endpoint.AfterResponse is null
                 ? null : RandomNumberGenerator.GetBytes(16);
@@ -235,6 +285,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 try { endpoint.Handle(context, ActorHttpExchange.Claim(context, ticket!)); }
                 catch (Exception failure) { lease.Fail(failure); throw; }
             });
+            sourceHandler?.RecordCreation();
             ticket = lease.Admit(actor);
             rootTermination = lease.OwnerTermination;
             _actors.PostHostMessage(actor);
@@ -242,10 +293,22 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 responseContinuation = EnqueueResponseContinuationAsync(lease, actor, responseTicket, timeout.Token);
             await lease.Completion.WaitAsync(timeout.Token);
         }
-        catch (HttpFramingException failure) { await ErrorAsync(http, failure.Status); }
-        catch (EndOfStreamException) { }
-        catch (OperationCanceledException) { await ErrorAsync(http, lease is null ? 408 : 504); }
-        catch (Exception) { await ErrorAsync(http, 500); }
+        catch (HttpFramingException failure)
+        {
+            sourceExchange?.CompleteDirect(failure);
+            await ErrorAsync(http, failure.Status);
+        }
+        catch (EndOfStreamException failure) { sourceExchange?.CompleteDirect(failure); }
+        catch (OperationCanceledException failure)
+        {
+            sourceExchange?.CompleteDirect(failure);
+            await ErrorAsync(http, lease is null ? 408 : 504);
+        }
+        catch (Exception failure)
+        {
+            sourceExchange?.CompleteDirect(failure);
+            await ErrorAsync(http, 500);
+        }
         finally
         {
             if (body is not null) CryptographicOperations.ZeroMemory(body);
@@ -263,7 +326,8 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 // accesses before closing the socket. Keep the request permit
                 // until both initial and transferred actor generations retire.
                 http.Dispose();
-                await RetireAsync(lease, actor, rootTermination, responseContinuation, timeout);
+                await RetireAsync(sourceHandler?.PoolSize > 0 ? null : lease, actor,
+                    rootTermination, responseContinuation, timeout);
             }
         }
     }
@@ -359,6 +423,8 @@ public sealed class ActorHttpServer : IAsyncDisposable
             try
             {
                 await Task.WhenAll(retirements);
+                foreach (SourceHttpHandler handler in _sourcePools)
+                    await handler.DisposePoolAsync(this);
                 if (_retirementFailure is not null)
                     throw new InvalidOperationException("HTTP retirement failed", _retirementFailure);
             }
