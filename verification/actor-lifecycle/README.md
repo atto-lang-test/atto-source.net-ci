@@ -1,0 +1,7 @@
+# Single-turn actor lifecycle
+
+Run `python3 verification/actor-lifecycle/check.py /path/to/oresnet --native` on Linux x64 with .NET 10 and a native toolchain. A developer build of `oresnet.dll` can be supplied in place of the compiler executable. Guests are built from compiler output, with no interpreter. Without `--native` both fixtures use managed execution. Renamed and arithmetic variants run as managed guests in both modes.
+
+The two .atto files retain the source bytes of the paired actor-execution-durability/v1 fixtures. The compiler accepts a closed form through `check` and `emit-csharp`. It validates one ActorMail<int> receive, checked addition, one self output and stop, then a root that awaits readiness, sends one signed integer, unwraps one output, writes stdout and awaits termination. The runtime shares a single-turn implementation across both modes. A single message cannot distinguish serial and concurrent dispatch.
+
+The optional ATTO_LIFECYCLE_TRACE define records root observations on stderr. Readiness follows synchronous registration. The done observation follows the output write and checks the live count, native reservation and quota ledger. Physical termination can precede the root reading its reply. The single output slot transfers an owned integer and schedules continuations asynchronously. This probe does not establish general suspension, durable recovery or scalar-library CIL lowering.

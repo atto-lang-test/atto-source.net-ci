@@ -115,6 +115,12 @@ public static partial class OresParser
     {
         private readonly List<MainToken> _tokens = new();
         private int _index;
+        internal CounterMainReader(List<Token> tokens)
+        {
+            if (tokens.Count > 2049) throw new FormatException("E_ACTOR_LIFECYCLE: token budget");
+            foreach (var token in tokens) _tokens.Add(new MainToken(token.Text, token.Offset));
+        }
+
         internal CounterMainReader(string source)
         {
             ArgumentNullException.ThrowIfNull(source);
