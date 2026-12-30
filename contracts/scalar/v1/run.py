@@ -234,6 +234,10 @@ def capture_bounded(argv, timeout):
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # macOS reports EPERM, not ESRCH, once every group member is a zombie.
+                if proc.poll() is None:
+                    raise
         elif proc.poll() is None:
             proc.kill()
 
