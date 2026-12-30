@@ -1497,6 +1497,8 @@ public static partial class OresStructuredParser
                         borrowObserver?.Read(binding, Current.Offset);
                         if (binding.Loan is not null)
                             throw Error("BORROW", "E_BORROW_ACROSS_SUSPENSION: local loan " + name + " expired at a prior await");
+                        if (binding.Type == Int || binding.Type == Bool)
+                            throw Error("DROPPED", "scalar " + name + " has already been dropped");
                         throw Error("MOVED", "owner " + name + " has already moved");
                     }
                     if (taskCaptureScope >= 0 && i < taskCaptureScope && (!binding.Type.Copy || binding.Mutable))
@@ -1778,6 +1780,24 @@ public static partial class OresStructuredParser
                     Expect(";");
                     Line(indentation, "continue;");
                     returns = true;
+                }
+                else if (Take("drop!"))
+                {
+                    if (method!.ActorKey is not null || inStateGuard || taskCaptureScope >= 0)
+                        throw Error("OWNERSHIP", "scalar drop requires an ordinary local binding outside actor or child-task capture");
+                    Binding binding = Lookup(Name());
+                    if (binding.Type != Int && binding.Type != Bool)
+                    {
+                        borrowObserver?.Unavailable("resource-owning drop requires a deterministic destructor path");
+                        throw Error("OWNERSHIP", "drop requires a resource-free scalar; owning resource cleanup is not admitted");
+                    }
+                    Expect(";");
+                    // Logical scalar release has no destructor. Erase the
+                    // local slot and invalidate it on every outgoing flow.
+                    borrowObserver?.DropScalar(binding, Current.Offset);
+                    binding.Live = false;
+                    RecordExceptionalMove(binding);
+                    Line(indentation, binding.Code + " = default;");
                 }
                 else if (Take("stop!") || Take("stop"))
                 {

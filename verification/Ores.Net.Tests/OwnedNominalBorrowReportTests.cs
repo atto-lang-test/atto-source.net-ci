@@ -78,6 +78,7 @@ internal static class OwnedNominalBorrowReportTests
 
         ArgumentUnwind();
         PanicBypassesCatch();
+        ScalarDrop();
 
         JsonElement moved = Report(Item + "pub fnc main() -> int { val p = new Item(21); loop { if p.value eq 21 do val q = take! p; break; fi } return p.value; }").Single();
         RequireVerdict(moved, "reject", "E_MOVED"); RequireOps(moved, "Move", "Read", "DropIfOwned");
@@ -148,6 +149,29 @@ internal static class OwnedNominalBorrowReportTests
             !panic.GetProperty("instructions").EnumerateArray().Any(instruction =>
                 instruction.GetProperty("op").GetProperty("op").GetString() == "Return"))
             throw new Exception("panic ownership exit must be terminal without a guest catch successor");
+    }
+
+    private static void ScalarDrop()
+    {
+        const string prefix = "pub fnc main(): int { val int x = 42; drop! x; ";
+        JsonElement positive = Report(prefix + "return 42; }").Single();
+        RequireVerdict(positive, "accept");
+        RequireOps(positive, "Init", "Drop", "Return");
+        if (!OresStructuredParser.EmitOwnedNominalCSharp(prefix + "return 42; }")
+                .Contains("Local_x_0 = default;", StringComparison.Ordinal))
+            throw new Exception("scalar drop did not invalidate its physical binding slot");
+        foreach (string tail in new[] { "return x; }", "drop! x; return 42; }" })
+        {
+            JsonElement rejected = Report(prefix + tail).Single();
+            RequireVerdict(rejected, "reject", "E_DROPPED");
+            RequireOps(rejected, "Drop", "Read");
+        }
+        JsonElement conditional = Report("pub fnc main(): int { val x = 42; if true do drop! x; fi return x; }").Single();
+        RequireVerdict(conditional, "reject", "E_DROPPED");
+        JsonElement resource = Report(Item + "pub fnc main(): int { val x = new Item(42); drop! x; return 42; }").Single();
+        RequireVerdict(resource, "reject", "E_BORROW");
+        if (!resource.TryGetProperty("mirUnavailable", out _))
+            throw new Exception("owning resource drop must remain unavailable without a deterministic destructor");
     }
 
 }

@@ -176,6 +176,14 @@ public static partial class OresStructuredParser
                 return owner;
             }
 
+            internal void DropScalar(Binding binding, int node)
+            {
+                if (!Active) return;
+                (int owner, int loan) = Alias(binding);
+                if (owner == 0 || loan != 0) { Unavailable("scalar drop without a checked local slot"); return; }
+                Op(node, new JsonObject { ["op"] = "Drop", ["owner"] = owner });
+            }
+
             internal void DropTemporary(int owner, int node)
             {
                 if (owner != 0) Op(node, new JsonObject { ["op"] = "Drop", ["owner"] = owner });
@@ -328,6 +336,7 @@ public static partial class OresStructuredParser
             {
                 if (message.StartsWith("NET_NOMINAL_MUTABILITY:", StringComparison.Ordinal)) return "E_MUTABILITY";
                 if (message.StartsWith("NET_NOMINAL_MOVED:", StringComparison.Ordinal)) return "E_MOVED";
+                if (message.StartsWith("NET_NOMINAL_DROPPED:", StringComparison.Ordinal)) return "E_DROPPED";
                 if (message.StartsWith("NET_NOMINAL_LIFETIME:", StringComparison.Ordinal)) return "E_LIFETIME";
                 if (message.StartsWith("NET_NOMINAL_BORROW:", StringComparison.Ordinal) ||
                     message.StartsWith("NET_NOMINAL_TASK:", StringComparison.Ordinal))
@@ -351,6 +360,7 @@ public static partial class OresStructuredParser
                     Unavailable("compiler rejected before checking a callable");
                 }
                 if (!message.StartsWith("NET_NOMINAL_MOVED:", StringComparison.Ordinal) &&
+                    !message.StartsWith("NET_NOMINAL_DROPPED:", StringComparison.Ordinal) &&
                     !message.StartsWith("NET_NOMINAL_BORROW:", StringComparison.Ordinal) &&
                     !message.StartsWith("NET_NOMINAL_TASK:", StringComparison.Ordinal))
                     Unavailable("source or signature rejected before a complete ownership graph");
