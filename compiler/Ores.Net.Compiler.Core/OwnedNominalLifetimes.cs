@@ -126,8 +126,20 @@ public static partial class OresStructuredParser
         private void EmitLifetimeSelector(Method declaration, LifetimeSelector selector)
         {
             if (selector.Condition is { } condition)
-                Line(2, $"if ({Lookup(condition).Code}) return {Lookup(selector.TrueOrigin!).Code};");
-            Line(2, $"return {Lookup(selector.FinalOrigin).Code};");
+            {
+                Binding test = Lookup(condition), origin = Lookup(selector.TrueOrigin!);
+                borrowObserver?.Read(test, Current.Offset);
+                borrowObserver?.IfStart();
+                borrowObserver?.Read(origin, Current.Offset);
+                borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
+                borrowObserver?.IfElse();
+                Line(2, $"if ({test.Code}) return {origin.Code};");
+                borrowObserver?.IfEnd();
+            }
+            Binding final = Lookup(selector.FinalOrigin);
+            borrowObserver?.Read(final, Current.Offset);
+            borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
+            Line(2, $"return {final.Code};");
             index = declaration.BodyEnd;
         }
 
@@ -138,6 +150,7 @@ public static partial class OresStructuredParser
             Expect("(");
             var actual = new List<string>();
             var loans = new List<Loan>();
+            var origins = new Dictionary<string, Loan>(StringComparer.Ordinal);
             try
             {
                 foreach (Parameter parameter in target.Parameters)
@@ -162,24 +175,47 @@ public static partial class OresStructuredParser
                         var loan = new Loan(binding, "", false);
                         callLoans.Add(loan);
                         loans.Add(loan);
+                        origins.Add(parameter.Name, loan);
+                        borrowObserver?.BeginLoan(loan, Current.Offset);
                     }
                     actual.Add(value.Code);
                 }
                 Expect(")");
                 // There is no general source borrow result that a caller could
                 // store, move, return, or use across await.
-                if (!Take(".")) throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
+                if (!Take("."))
+                {
+                    borrowObserver?.Unavailable("named borrow result rejected by the immediate projection source contract");
+                    throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
+                }
                 string member = Name();
                 Class owner = classes[target.Result.Name];
                 Field? field = owner.Fields.Find(candidate => candidate.Name == member);
                 if (field is null || !field.Public || field.Type != Int || field.Rebind || field.Writable || Current.Text == "(")
+                {
+                    borrowObserver?.Unavailable("named borrow result rejected by the immutable projection source contract");
                     throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
+                }
+                LifetimeSelector selector = target.NamedLifetime!;
+                if (selector.TrueOrigin is { } first && first != selector.FinalOrigin)
+                {
+                    borrowObserver?.IfStart();
+                    borrowObserver?.ReadThrough(origins[first], Current.Offset);
+                    borrowObserver?.IfElse();
+                    borrowObserver?.ReadThrough(origins[selector.FinalOrigin], Current.Offset);
+                    borrowObserver?.IfEnd();
+                }
+                else borrowObserver?.ReadThrough(origins[selector.FinalOrigin], Current.Offset);
                 return new Value(Int, Access.Value,
                     $"NominalProgram.{CallableCode(target)}({string.Join(", ", actual)}).{FieldIdentifier(member)}");
             }
             finally
             {
-                foreach (Loan loan in loans) callLoans.Remove(loan);
+                foreach (Loan loan in loans)
+                {
+                    borrowObserver?.EndLoan(loan, Current.Offset);
+                    callLoans.Remove(loan);
+                }
             }
         }
     }

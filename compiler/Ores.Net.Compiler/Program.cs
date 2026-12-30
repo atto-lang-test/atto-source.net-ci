@@ -21,6 +21,26 @@ if (launcherCheck)
 if (args.Length > 0 && args[0] == "--machine-v1")
     return MachineV1.Run(args);
 
+// Diagnostic export uses the same checked nominal source entry point.
+if (args.Length > 0 && args[0] == "--emit-borrow-report")
+{
+    try
+    {
+        if (args.Length != 6 || args[2] != "--out" || args[4] != "--compiler-git-sha" ||
+            Path.GetExtension(args[1]) != ".atto")
+            throw new FormatException("usage: oresnet --emit-borrow-report SOURCE.atto --out REPORT.jsonl --compiler-git-sha SHA");
+        string report = OresStructuredParser.EmitOwnedNominalBorrowReport(
+            ReadBoundedSource(args[1], rejectBom: true), args[1], args[5]);
+        WriteAtomicSource(args[3], report);
+        return 0;
+    }
+    catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Console.Error.WriteLine("oresnet: " + ex.Message);
+        return 1;
+    }
+}
+
 // Explicit bounded Array source emission; no default-mode fallback.
 if (args.Length > 0 && args[0] == "emit-growing-array-host-backed-v1")
 {

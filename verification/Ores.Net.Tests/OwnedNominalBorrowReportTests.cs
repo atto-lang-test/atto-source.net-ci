@@ -1,0 +1,73 @@
+using System.Text.Json;
+using Ores.Net.Compiler;
+
+internal static class OwnedNominalBorrowReportTests
+{
+    private const string Commit = "0123456789abcdef0123456789abcdef01234567";
+    private const string Item = "define class Item as pub val int value; end\n";
+
+    private static JsonElement[] Report(string source) => OresStructuredParser.EmitOwnedNominalBorrowReport(source, "test.atto", Commit)
+        .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        .Select(line => { using var document = JsonDocument.Parse(line); return document.RootElement.Clone(); }).ToArray();
+
+    private static string[] Operations(JsonElement row) => row.GetProperty("mir").GetProperty("blocks").EnumerateArray()
+        .SelectMany(block => block.GetProperty("instructions").EnumerateArray())
+        .Select(operation => operation.GetProperty("op").GetProperty("op").GetString()!).ToArray();
+
+    private static void RequireVerdict(JsonElement row, string verdict, string? code = null)
+    {
+        JsonElement local = row.GetProperty("local");
+        if (local.GetProperty("verdict").GetString() != verdict || local.GetProperty("code").GetString() != code)
+            throw new Exception("Unexpected local verdict " + row);
+    }
+
+    private static void RequireOps(JsonElement row, params string[] operations)
+    {
+        string[] actual = Operations(row);
+        foreach (string operation in operations)
+            if (!actual.Contains(operation, StringComparer.Ordinal)) throw new Exception("Missing typed ownership operation " + operation);
+    }
+
+    internal static void Run()
+    {
+        const string prefix = Item + "pub susp fnc main() -> int { val p = new Item(21); val view = borrow! p; ";
+        JsonElement positive = Report(prefix + "val n = view.value; await process.sleep_async(1); return n + p.value; }").Single();
+        RequireVerdict(positive, "accept");
+        RequireOps(positive, "Init", "Borrow", "ReadThrough", "EndBorrow", "Suspend", "Return");
+        string[] operations = Operations(positive);
+        if (Array.IndexOf(operations, "EndBorrow") >= Array.IndexOf(operations, "Suspend"))
+            throw new Exception("NLL expiration was not recorded before the independent await");
+        JsonElement negative = Report(prefix + "await process.sleep_async(1); return view.value; }").Single();
+        RequireVerdict(negative, "reject", "E_LOAN_SUSPEND");
+        RequireOps(negative, "Borrow", "Suspend");
+        if (Operations(negative).Contains("EndBorrow", StringComparer.Ordinal))
+            throw new Exception("A loan needed after await was falsely retired");
+
+        // A field name equal to the local loan is not a reference to the loan.
+        OresStructuredParser.EmitOwnedNominalCSharp(Item + "define class View as pub val int view; end\n" +
+            "pub susp fnc main() -> int { val p = new Item(21); val view = borrow! p; val n = view.value; " +
+            "await process.sleep_async(1); val fresh = new View(21); return n + fresh.view; }");
+
+        JsonElement[] named = Report(Item + "fnc pick<lt! a>(bool flag, Borrow<Item, lt=a> x, Borrow<Item, lt=a> y) -> Borrow<Item, lt=a> { if flag do return x; fi return y; }\n" +
+            "pub fnc main() -> int { val p = new Item(21); val q = new Item(21); return pick(true, p, q).value + pick(false, p, q).value; }");
+        if (named.Length != 2) throw new Exception("Missing named lifetime selector or caller graph");
+        foreach (JsonElement row in named)
+        {
+            RequireVerdict(row, "accept"); RequireOps(row, "Borrow", "ReadThrough", "EndBorrow", "Return");
+            if (!row.GetProperty("mir").GetProperty("blocks").EnumerateArray()
+                .Any(block => block.GetProperty("successors").GetArrayLength() == 2))
+                throw new Exception("Named lifetime branch paths were flattened");
+        }
+        JsonElement moved = Report(Item + "pub fnc main() -> int { val p = new Item(21); loop { if p.value eq 21 do val q = take! p; break; fi } return p.value; }").Single();
+        RequireVerdict(moved, "reject", "E_MOVED"); RequireOps(moved, "Move", "Read", "DropIfOwned");
+        JsonElement unsupported = Report(Item + "pub fnc main() -> int { let p = new Item(21); set p <- new Item(42); return p.value; }").Single();
+        RequireVerdict(unsupported, "accept");
+        if (!unsupported.TryGetProperty("mirUnavailable", out _) || unsupported.TryGetProperty("mir", out _))
+            throw new Exception("Unexported ownership reinitialization must not produce partial affirmative MIR");
+        JsonElement[] deferred = Report(Item + "susp fnc read_later(borrow! Item x) -> int { await process.sleep_async(1); return x.value; } " +
+            "pub susp fnc main() -> int { val p = new Item(21); val pending = read_later(p); return await pending; }");
+        RequireVerdict(deferred[^1], "reject", "E_BORROW");
+        if (deferred.Any(row => !row.TryGetProperty("mirUnavailable", out _)))
+            throw new Exception("Retained borrowed call requires source-level contract verification");
+    }
+}

@@ -697,7 +697,39 @@ public static partial class OresStructuredParser
                 return;
             Loan[] active = ActiveLocalLoans.ToArray();
             if (active.Any(loan => loan.Mutable || loan.Borrower is null)) return;
-            foreach (Loan loan in active) loan.Borrower!.Live = false;
+            // Root-level aliases cannot be shadowed while in scope. Preserve
+            // a loan needed by a later direct reference rather than deferring
+            // the diagnostic until the stale alias is read. Branch-local
+            // lifetimes continue using checked branch rollback and join.
+            if (scopes.Count == 1 && active.FirstOrDefault(loan => RootLoanReferencedLater(loan.Borrower!)) is { } retained)
+            {
+                borrowObserver?.Suspend(Current.Offset);
+                throw Error("BORROW", "E_BORROW_ACROSS_SUSPENSION: local loan " + retained.Borrower!.Name + " remains live after await");
+            }
+            foreach (Loan loan in active)
+            {
+                borrowObserver?.EndLoan(loan, Current.Offset);
+                loan.Borrower!.Live = false;
+            }
+        }
+
+        private bool RootLoanReferencedLater(Binding borrower)
+        {
+            for (int at = index; at < method!.BodyEnd; at++)
+            {
+                if (tokens[at].Text != borrower.Name) continue;
+                string previous = at > 0 ? tokens[at - 1].Text : "";
+                if (previous is "." or "new") continue;
+                if (previous is ":" or "as" && at >= 3 && tokens[at - 3].Text is "val" or "let" or "const") continue;
+                if (previous is "val" or "let" or "const" && at + 1 < tokens.Count &&
+                    tokens[at + 1].Text != "=" && classes.ContainsKey(currentScope.Canonical(borrower.Name))) continue;
+                // A statically resolved callable with this spelling is not
+                // a read of the lexical alias.
+                if (at + 1 < tokens.Count && tokens[at + 1].Text == "(" &&
+                    functions.ContainsKey(currentScope.Canonical(borrower.Name))) continue;
+                return true;
+            }
+            return false;
         }
 
         private Value AwaitValue(Value future)
@@ -710,8 +742,13 @@ public static partial class OresStructuredParser
             if (future.Type.Name == "TaskFuture")
             {
                 if (method.ActorKey is not null || HasActiveLocalLoans || callLoans.Count != 0)
+                {
+                    borrowObserver?.Suspend(Current.Offset);
                     throw Error("TASK", "task join requires a root task scope without active loans");
+                }
                 future = ConsumeIntrinsicReceiver(future);
+                borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
+                borrowObserver?.Suspend(Current.Offset);
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
                     $"(await {future.Code}.JoinAsync())", Writable: result.Owned);
             }
@@ -749,8 +786,13 @@ public static partial class OresStructuredParser
                 return new Value(Void, Access.Value, $"{mail.Code}.AwaitResponse({future.Code})");
             }
             if (HasActiveLocalLoans || callLoans.Count != 0)
+            {
+                borrowObserver?.Suspend(Current.Offset);
                 throw Error("BORROW", "await cannot preserve a scoped active loan");
+            }
             future = ConsumeIntrinsicReceiver(future);
+            borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
+            borrowObserver?.Suspend(Current.Offset);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
                 result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);
         }
@@ -764,6 +806,7 @@ public static partial class OresStructuredParser
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
             exceptionalFlows.Add(before);
+            borrowObserver?.TryStart(scopes.Count - 1);
             bool successReturns;
             try { successReturns = Statements(indentation + 1, "}"); }
             finally { exceptionalFlows.RemoveAt(exceptionalFlows.Count - 1); }
@@ -778,6 +821,7 @@ public static partial class OresStructuredParser
             // A failing expression may already have consumed an owner.
             // Only owners live on both possible paths remain usable.
             Restore(before);
+            var reportHandler = borrowObserver?.TryCatch();
             Line(indentation, "catch (Exception)");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
@@ -787,6 +831,7 @@ public static partial class OresStructuredParser
             Line(indentation, "}");
             if (catchReturns) Restore(afterSuccess);
             else if (!successReturns) Join(afterSuccess, LiveBindings());
+            borrowObserver?.TryEnd(reportHandler);
             return successReturns && catchReturns;
         }
     }

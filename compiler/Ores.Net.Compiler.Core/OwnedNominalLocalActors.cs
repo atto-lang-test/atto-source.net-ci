@@ -380,6 +380,7 @@ public static partial class OresStructuredParser
             Method taskMethod = method;
             bool inheritedParking = parksForOutput.Contains(priorMethod) && parksForOutput.Add(taskMethod);
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            borrowObserver?.EnterChild();
             string body;
             try
             {
@@ -391,7 +392,7 @@ public static partial class OresStructuredParser
             finally
             {
                 if (inheritedParking) parksForOutput.Remove(taskMethod);
-                LeaveScope(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
+                LeaveScope(); borrowObserver?.LeaveChild(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
                 parentTaskCaptureScope = priorParentCapture; taskOwnedCaptures = priorOwnedCaptures;
                 loopBreakFloor = priorLoopFloor;
             }
@@ -417,7 +418,9 @@ public static partial class OresStructuredParser
                 code = $"GuestTcpTasks.Start<{tupleType}, {TypeCode(payload)}>({moved}, " +
                     $"values => new ISourceTcpMove[] {{ {handles} }}, async __owned => {{\n{locals}\n{scopedBody}}}{discardArgument})";
             }
-            return new Value(new NominalType("TaskFuture", payload), Access.Owned, code, Writable: true);
+            var resultType = new NominalType("TaskFuture", payload);
+            return new Value(resultType, Access.Owned, code, Writable: true,
+                ReportOwner: borrowObserver?.InitializeTemporary(resultType, Current.Offset) ?? 0);
         }
 
         private Value ReadTrapExpression()
