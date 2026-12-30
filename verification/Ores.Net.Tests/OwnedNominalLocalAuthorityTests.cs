@@ -8,6 +8,8 @@ internal static class OwnedNominalLocalAuthorityTests
           pub update(mut self)(): void { set self.value <- 42; }
         end
         fnc write(borrow! mut Boxed target): void { set target.value <- 42; }
+        define class Holder as pub let Boxed item; end
+        fnc forward(mut Boxed target): void { write(target); }
         """;
 
     private static void Emit(string body) => OresStructuredParser.EmitOwnedNominalCSharp(
@@ -45,7 +47,22 @@ internal static class OwnedNominalLocalAuthorityTests
         Reject("let x = new Boxed(); set x <- new Boxed(); set x.value <- 42; return 42;", "MUTABILITY");
         Reject("val x = new Boxed(); set x <- new Boxed(); return x.value;", "OWNERSHIP");
         Emit("const mut int x = 42; return x;");
+        RejectMissingMutableArgument("val x = new Boxed(); write(x); return x.value;");
+        RejectMissingMutableArgument("val x = new Holder(new Boxed()); write(x.item); return x.item.value;");
+        RejectMissingMutableArgument("write(new Boxed()); return 42;");
+        RejectMissingMutableArgument("val x = new Boxed(); write(take! x); return 42;");
+        Emit("val x = new Holder(new Boxed()); write(borrow! x.item); return x.item.value;");
+        Emit("val x = new Boxed(); forward(borrow! x); return x.value;");
+        Emit("val x = new Boxed(); val writer = borrow! mut x; write(writer); return writer.value;");
+        Reject("val x = new Boxed(); val reader = borrow! x; write(reader); return reader.value;", "BORROW");
         ExplicitWorkersSelection();
+    }
+
+    private static void RejectMissingMutableArgument(string body)
+    {
+        try { Emit(body); }
+        catch (FormatException e) when (e.Message.Contains("E_BORROW_MUT_REQUIRED", StringComparison.Ordinal)) { return; }
+        throw new Exception("Expected explicit writable argument loan for " + body);
     }
 
     private static void ExplicitWorkersSelection()

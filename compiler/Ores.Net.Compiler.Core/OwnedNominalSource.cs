@@ -118,7 +118,7 @@ public static partial class OresStructuredParser
         private bool UsesSourceRuntime => usesHttp || usesProcessIo || usesLocalActors || usesTasks;
 
         private enum Access { Value, Place, Owned, Borrow }
-        private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake }
+        private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake, TerminalExchange }
         private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default);
         private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode, string? NamedLifetime = null);
         private sealed record Method(string Name, string Unit, string? Owner, bool Public, bool MutableReceiver, bool Routine,
@@ -170,7 +170,8 @@ public static partial class OresStructuredParser
         private sealed record Value(NominalType Type, Access Mode, string Code, Binding? Binding = null,
             bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
             bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false,
-            bool RequiresImmediateAwait = false, bool IndependentScalarTimer = false, int ReportOwner = 0);
+            bool RequiresImmediateAwait = false, bool IndependentScalarTimer = false, int ReportOwner = 0,
+            bool ExplicitBorrow = false);
 
         private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
@@ -2063,7 +2064,8 @@ public static partial class OresStructuredParser
                         yes.Type.Owned && yes.Mode != Access.Owned ? yes.Binding : null,
                         yes.Writable && no.Writable, Path: yes.Path,
                         BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture,
-                        RequiresImmediateAwait: yes.RequiresImmediateAwait || no.RequiresImmediateAwait);
+                        RequiresImmediateAwait: yes.RequiresImmediateAwait || no.RequiresImmediateAwait,
+                        ExplicitBorrow: yes.ExplicitBorrow && no.ExplicitBorrow);
                 }
                 return left;
             }
@@ -2210,7 +2212,7 @@ public static partial class OresStructuredParser
                 // Lexical loans keep their explicit qualifier. At a call, the
                 // already resolved formal can also direct a plain borrow! to
                 // request exclusive authority from an existing writable place.
-                bool writable = Take("mut") || argumentMode == ParameterMode.MutBorrow;
+                bool writable = Take("mut") || argumentMode is ParameterMode.MutBorrow or ParameterMode.TerminalExchange;
                 Value operand;
                 if (!writable) guardReadBorrowDepth++;
                 try { operand = Prefix(); }
@@ -2220,7 +2222,7 @@ public static partial class OresStructuredParser
                 if (writable) EnsureWritable(operand);
                 if (!writable) EnsureReadable(operand);
                 return new Value(operand.Type, Access.Borrow, operand.Code, operand.Binding, writable,
-                    Path: operand.Path);
+                    Path: operand.Path, ExplicitBorrow: true);
             }
             if (Current.Text is "copy!" or "copy!!")
             {
@@ -2911,14 +2913,15 @@ public static partial class OresStructuredParser
                         Parameter parameter = formal[actual.Count];
                         Value value = Expression(expected: parameter.Type, argumentMode: parameter.Mode);
                         value = CheckArgument(value, parameter.Type, parameter.Mode);
-                        if (parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow)
+                        bool terminalTransfer = parameter.Mode == ParameterMode.TerminalExchange && value.Mode == Access.Owned;
+                        if (!terminalTransfer && parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow or ParameterMode.TerminalExchange)
                         {
                             scopedLoan |= value.Mode != Access.Owned;
                             if (value.Binding is null && value.Type.Owned)
                                 borrowObserver?.Unavailable("temporary loan requires a checked temporary lifetime graph");
-                            Borrow(value, parameter.Mode == ParameterMode.MutBorrow);
+                            Borrow(value, parameter.Mode != ParameterMode.Borrow);
                         }
-                        if (parameter.Mode is ParameterMode.Take or ParameterMode.ImplicitTake)
+                        if (terminalTransfer || parameter.Mode is ParameterMode.Take or ParameterMode.ImplicitTake)
                             borrowObserver?.DropTemporary(value.ReportOwner, Current.Offset);
                         actual.Add(value.Code);
                     } while (Take(","));
@@ -2964,7 +2967,19 @@ public static partial class OresStructuredParser
             RequireRetainableValue(value);
             if (mode is ParameterMode.Take or ParameterMode.ImplicitTake && value.Mode != Access.Owned)
                 throw Error("OWNERSHIP", "consuming position requires a fresh value, take! or share!");
-            if (mode == ParameterMode.MutBorrow) EnsureWritable(value);
+            // The compiler-owned dispatch sink transfers an explicitly owned
+            // exchange and also supports its existing exclusive terminal loan.
+            // Ordinary mutable formals never participate in this transfer mode.
+            if (mode == ParameterMode.TerminalExchange && value.Mode == Access.Owned) return value;
+            if (mode is ParameterMode.MutBorrow or ParameterMode.TerminalExchange)
+            {
+                // A writable formal can reborrow existing exclusive authority.
+                // A caller-owned place (including a projection) must explicitly
+                // establish its loan; a fresh temporary is not a proven place.
+                if (value.Binding is null || value.Binding.Owns && !value.ExplicitBorrow)
+                    throw Error("BORROW", "E_BORROW_MUT_REQUIRED: writable formal requires borrow! of an owning place");
+                EnsureWritable(value);
+            }
             return value;
         }
 

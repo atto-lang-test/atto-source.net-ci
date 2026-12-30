@@ -344,7 +344,7 @@ public static partial class OresStructuredParser
                 }
                 case "dispatch":
                 {
-                    string exchange = Arguments([new Parameter("exchange", HttpExchange, ParameterMode.MutBorrow)],
+                    string exchange = Arguments([new Parameter("exchange", HttpExchange, ParameterMode.TerminalExchange)],
                         receiver);
                     return new Value(Void, Access.Value, $"{receiver.Code}.Dispatch({exchange})");
                 }
