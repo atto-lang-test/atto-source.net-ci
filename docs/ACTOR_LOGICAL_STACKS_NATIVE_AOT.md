@@ -108,3 +108,17 @@ objects and Task references. General nested callee PCs, reference roots,
 source-level socket admission and allocation-instrumented zero-GC are future
 work. The preceding `ActorRuntime.ActorCell` frame-storage description pertains
 to the distinct synchronous ActorRuntime path.
+
+### VM-host carrier domains
+
+Each trusted actor registration now binds an immutable `ActorKind.Private`
+(isolated) or `ActorKind.Shared` execution domain. The automatic pump submits
+DATA, WAKE, producer and supervisor CONTROL turns to this domain. The old
+registration overload continues to select private actors. The VM host accepts
+`ActorDispatcherOptions` for distinct worker counts, queue capacity and
+locality-steal grace. The legacy `maxActorWorkers` argument configures the
+per-domain worker limit. A one-worker configuration is per domain; global
+caller-driven single-thread debugging remains a separate scheduler profile.
+The trusted-in-process VM denies `ActorKind.Untrusted` admission until the
+hostile-tenant VM boundary is wired. Trusted manual dispatch remains a host
+entry point; the automatic pump carries the domain-routing guarantee.

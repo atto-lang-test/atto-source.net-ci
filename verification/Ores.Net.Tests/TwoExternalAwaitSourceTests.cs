@@ -38,6 +38,7 @@ internal static class TwoExternalAwaitSourceTests
         foreach (var outcome in Enum.GetValues<Outcome>()) RunTcp(outcome);
         RunConcurrentFrames();
         RunBudgetDenial();
+        RunDisjointCarrierDomains();
     }
 
     private static async Task<long> ReadByte(TcpClient socket, CancellationToken token)
@@ -212,6 +213,115 @@ internal static class TwoExternalAwaitSourceTests
         host.BeginShutdown(tenant); host.CompleteShutdown(tenant); host.Destroy(tenant);
         Require(host.ActorHeapReservedBytes == 0, "all native bytes refunded");
         Console.WriteLine($"NET_NATIVE_TWO_EXTERNAL_AWAIT_PASS outcome={outcome} leases={leases.Count}");
+    }
+
+    private static void RunDisjointCarrierDomains()
+    {
+        var host = new OresVmHost(maxTenants: 1);
+        var tenant = host.CreateIsolate("disjoint-pump-domains", new ActorDispatcherOptions {
+            PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1,
+            QueueCapacityPerDomain = 4, StealGraceMicroseconds = -1
+        }, maxActors: 3);
+        host.Start(tenant);
+        var shared = host.RegisterActor(tenant, 1, ActorKind.Shared, serial: true);
+        var isolated = host.RegisterSupervisedActor(tenant, shared, 2, serial: true, kind: ActorKind.Private);
+        foreach (var actor in new[] { shared, isolated })
+            host.ConfigureNamedActorState(tenant, actor, "TwoExternalAwaitCounter", AwaitActor_TwoExternalAwaitCounter.Layout,
+                new[] { new OresVmHost.ActorStateField(OresVmHost.ActorStateScalarKind.Int64) });
+        try { host.RegisterActor(tenant, 3, ActorKind.Untrusted); throw new Exception("untrusted actor admitted into trusted VM"); }
+        catch (InvalidOperationException e) when (e.Message == "trusted VM admits only shared and private actors") { }
+        Require(host.Snapshot(tenant).Actors == 2, "untrusted denial preserves actor admission");
+
+        var first = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sharedEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseShared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var isolatedEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var isolatedDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sharedDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var terminal = new TaskCompletionSource<OresVmHost.SupervisorTerminalNotice>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stopShared = new CancellationTokenSource();
+        using var stopIsolated = new CancellationTokenSource();
+        Thread? privateCarrier = null, sharedCarrier = null;
+        int privateSegments = 0, sharedSegments = 0;
+        var privateFrame = new AwaitActor_TwoExternalAwaitCounter(19, first.Task, second.Task);
+        var sharedFrame = new AwaitActor_TwoExternalAwaitCounter(1, Task.FromResult(20L), Task.FromResult(21L));
+        var scheduler = host.CreateTrustedScheduler();
+
+        void VerifyDomain(ActorKind kind)
+        {
+            var carrier = Thread.CurrentThread;
+            if (kind == ActorKind.Private) {
+                privateCarrier ??= carrier;
+                Require(ReferenceEquals(privateCarrier, carrier) && carrier.Name!.StartsWith("ores-net-private-"),
+                    "isolated segment ran outside private domain");
+                privateSegments++;
+            } else {
+                sharedCarrier ??= carrier;
+                Require(ReferenceEquals(sharedCarrier, carrier) && carrier.Name!.StartsWith("ores-net-shared-"),
+                    "shared segment ran outside shared domain");
+                sharedSegments++;
+            }
+        }
+
+        OresVmHost.ActorPumpStep Track(OresVmHost.ActorPumpStep step, ActorKind kind, TaskCompletionSource done)
+            => step with { Next = scope => {
+                VerifyDomain(kind);
+                var next = step.Next(scope);
+                if (next is not null) return Track(next, kind, done);
+                done.TrySetResult();
+                return null;
+            }};
+
+        var sharedPump = scheduler.RunPumpAsync(tenant, shared, AwaitActor_TwoExternalAwaitCounter.Layout,
+            (_, _) => throw new Exception("unexpected DATA"), scope => {
+                VerifyDomain(ActorKind.Shared);
+                sharedEntered.TrySetResult();
+                releaseShared.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+                return Track(sharedFrame.Start_add(scope), ActorKind.Shared, sharedDone);
+            }, (_, notice) => {
+                VerifyDomain(ActorKind.Shared);
+                Require(terminal.TrySetResult(notice), "duplicate cross-domain terminal");
+            }, stopShared.Token);
+        var privatePump = scheduler.RunPumpAsync(tenant, isolated, AwaitActor_TwoExternalAwaitCounter.Layout,
+            (_, _) => throw new Exception("unexpected DATA"), scope => {
+                VerifyDomain(ActorKind.Private);
+                isolatedEntered.TrySetResult();
+                return Track(privateFrame.Start_add(scope), ActorKind.Private, isolatedDone);
+            }, (_, _) => throw new Exception("unexpected terminal"), stopIsolated.Token);
+        try
+        {
+            scheduler.Enqueue(tenant, shared);
+            sharedEntered.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+            scheduler.Enqueue(tenant, isolated);
+            isolatedEntered.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+            first.SetResult(11); second.SetResult(12);
+            isolatedDone.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+            Require(privateFrame.Result == 42 && !sharedDone.Task.IsCompleted &&
+                !ReferenceEquals(privateCarrier, sharedCarrier), "isolated progress during held shared carrier");
+            stopIsolated.Cancel();
+            try { privatePump.WaitAsync(Timeout).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { }
+            host.RetireActor(tenant, isolated);
+            Require(!terminal.Task.IsCompleted, "supervisor CONTROL bypassed held shared carrier");
+            releaseShared.TrySetResult();
+            sharedDone.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+            Require(sharedFrame.Result == 42, "shared guest resumed on own domain");
+            var notice = terminal.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+            Require(notice.ChildId == isolated.Id && notice.ChildEpoch == isolated.Epoch &&
+                notice.Outcome == OresVmHost.SupervisorTerminalKind.Stopped, "exact cross-domain terminal");
+        }
+        finally {
+            releaseShared.TrySetResult(); stopIsolated.Cancel(); stopShared.Cancel();
+            try { Task.WhenAll(privatePump, sharedPump).WaitAsync(Timeout).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { }
+        }
+        Require(privateSegments == 3 && sharedSegments == 4 && !ReferenceEquals(privateCarrier, sharedCarrier),
+            "three DATA/WAKE segments per actor and one target-domain CONTROL");
+        host.RetireActor(tenant, shared);
+        host.BeginShutdown(tenant); host.CompleteShutdown(tenant); host.Destroy(tenant);
+        Require(host.ActorHeapReservedBytes == 0, "both domains physically retired");
+        Console.WriteLine("NET_VM_DISJOINT_CARRIER_DOMAINS_PASS isolated_segments=3 shared_segments=4 untrusted_admissions=0");
     }
 
     private static void RunBudgetDenial()
