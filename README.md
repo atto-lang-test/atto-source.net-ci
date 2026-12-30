@@ -30,6 +30,12 @@ AttoLang is designed around actors, explicit ownership, and portable concurrency
 
 Consult the checked-in source tree and CI workflows for verified commands and supported targets. Add target-specific build instructions and exact-head execution results as they become available; do not treat a passing host-unit test as proof of guest-language conformance.
 
+For a NativeAOT source HTTP guest, `ATTO_ROOT_CARRIERS=4` configures four
+carriers in each shared and private actor domain. The accepted range is 1–256.
+Unset the variable to use the processor-derived defaults. Carrier creation
+remains demand-driven, with socket readiness and root continuations running
+on shared carriers.
+
 ## Project status
 
 This README describes the repository's intended responsibilities. Feature support and release readiness must be established from implementation, tests, and CI evidence rather than this description alone.

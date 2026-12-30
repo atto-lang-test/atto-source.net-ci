@@ -101,6 +101,24 @@ def verify_signal_shutdown(binary, path, output, readiness=None):
         print(receipt, end="")
 
 
+def verify_carrier_configuration(spin, env, binary, out):
+    # Invalid configuration must fail before the source publishes its listener.
+    for value in ("0", "257", "-1", "1.5", "not-a-number"):
+        result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10,
+                                env=dict(env, ATTO_ROOT_CARRIERS=value))
+        if result.returncode == 0 or result.stdout or "ATTO_ROOT_CARRIERS must be an integer" not in result.stderr:
+            raise AssertionError(f"invalid root carrier configuration admitted: {value}")
+    for count in (1, 4):
+        configured = dict(env, ATTO_ROOT_CARRIERS=str(count))
+        for script in ("mixed-http.sh", "actor-profiles-http.sh"):
+            result = subprocess.run(["bash", str(spin / "tests" / script)], cwd=spin,
+                                    env=configured, capture_output=True, text=True)
+            (out / f"carriers-{count}-{script}.log").write_text(result.stdout + result.stderr)
+            if result.returncode:
+                raise AssertionError(result.stdout + result.stderr)
+        print(f"SPIN_NET_EXPLICIT_DOMAIN_CARRIERS_PASS shared={count} private={count}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("rid")
@@ -162,6 +180,7 @@ def main():
     verify_signal_shutdown(binaries["examples/mixed.atto"], "/hello", out / "mixed-sigterm.log")
     verify_signal_shutdown(binaries["examples/render.atto"], "/page?name=signal",
                            out / "render-sigterm.log", "SPIN_RENDER_READY")
+    verify_carrier_configuration(spin, env, binaries["examples/mixed.atto"], out)
 
 
 if __name__ == "__main__":

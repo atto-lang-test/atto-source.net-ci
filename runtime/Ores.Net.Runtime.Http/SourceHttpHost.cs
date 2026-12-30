@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -25,6 +26,8 @@ public sealed class SourceHttpEnvironment
     public static async Task RunAsync(Func<Task> main)
     {
         ArgumentNullException.ThrowIfNull(main);
+        int? configuredCarriers = ReadConfiguredCarriers();
+        var defaults = new ActorDispatcherOptions();
         using var reactor = new SocketReadinessReactor(4096);
         using var runtime = new ActorRuntime(new ActorRuntimeOptions
         {
@@ -34,6 +37,8 @@ public sealed class SourceHttpEnvironment
             DemandBackedActorHeaps = true,
             Dispatcher = new ActorDispatcherOptions
             {
+                SharedWorkers = configuredCarriers ?? defaults.SharedWorkers,
+                PrivateWorkers = configuredCarriers ?? defaults.PrivateWorkers,
                 SharedReactor = reactor,
                 QueueCapacityPerDomain = 8192
             }
@@ -72,6 +77,18 @@ public sealed class SourceHttpEnvironment
         });
         try { await mainTask.ConfigureAwait(false); }
         finally { await monitor.ConfigureAwait(false); }
+    }
+
+    private static int? ReadConfiguredCarriers()
+    {
+        const string variable = "ATTO_ROOT_CARRIERS";
+        string? configured = Environment.GetEnvironmentVariable(variable);
+        if (configured is null)
+            return null;
+        if (!int.TryParse(configured, NumberStyles.None, CultureInfo.InvariantCulture, out int count) ||
+            count < 1 || count > ActorDispatcherOptions.MaxWorkersPerDomain)
+            throw new InvalidOperationException($"{variable} must be an integer between 1 and {ActorDispatcherOptions.MaxWorkersPerDomain}");
+        return count;
     }
 
     private async Task StopListenersAsync()
