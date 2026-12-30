@@ -35,7 +35,7 @@ below.
 ## Compiled receive and response continuation
 
 `oresnet emit-http-actors-csharp input.atto --out HttpActors.g.cs` admits a
-closed source profile for shared and isolated HTTP actors. A handler claims
+closed source profile for `define shared actor` and `define isolated actor` HTTP actors. The isolated HTTP handlers currently use the runtime’s shared private scheduling domain (the coarse isolation profile). A handler claims
 its exchange, stages response headers, optionally reads the prebuffered
 request body, awaits a single response and ends its actor. Header values can
 come from a string literal or the current exchange's `request_id`. The

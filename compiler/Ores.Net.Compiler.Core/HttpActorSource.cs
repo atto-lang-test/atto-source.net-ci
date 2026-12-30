@@ -100,8 +100,14 @@ public static partial class OresParser
         {
             if (handlers.Count == 64) throw Deny("at most 64 handlers per source file");
             Expect("define");
-            bool isolated = Take("isoactor");
-            if (!isolated) Expect("actor");
+            bool isolated = Take("isolated");
+            if (isolated) Expect("actor");
+            else if (Take("isoactor")) isolated = true;
+            else
+            {
+                Take("shared");
+                Expect("actor");
+            }
             string name = Identifier();
             if (!names.Add(name)) throw Deny("duplicate HTTP actor '" + name + "'");
             Expect("as");

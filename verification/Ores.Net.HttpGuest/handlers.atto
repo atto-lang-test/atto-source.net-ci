@@ -1,4 +1,4 @@
-define actor SharedHello as
+define shared actor SharedHello as
   susp receive(ActorMail<String> mail): void {
     val request = http.claim(mail.value);
     request.set_header("X-Actor-Mode", "initial");
@@ -10,7 +10,7 @@ define actor SharedHello as
   }
 end
 
-define isoactor IsolatedEcho as
+define isolated actor IsolatedEcho as
   suspends receive(ActorMail<String> mail): void {
     val request = http.claim(mail.value);
     request.set_header("X-Actor-Mode", "isolated");
