@@ -5,6 +5,7 @@ internal static class ActorRuntimeSelfTest
 {
     public static void Run()
     {
+        SpawnQuotaTracksPhysicalOwnership();
         DemandBackedActorRuntimeReusesQuotaAfterStop();
         ThreeKindsUseAssignedDomainsAndActorArenas();
         DispatcherNeverExecutesActorWorkInlineOnProducer();
@@ -42,6 +43,61 @@ internal static class ActorRuntimeSelfTest
         Console.WriteLine("ACTOR_IO_HOST_INTEGRATION_PASS");
         Console.WriteLine(
             "PASS .NET integrated actor runtime mailbox, arena, domains, stop and fault isolation");
+    }
+
+    private static void SpawnQuotaTracksPhysicalOwnership()
+    {
+        var charge = new ActorSpawnQuotaGate.Charge(4608, 1024, 1024 * 1024, 256);
+        var gate = new ActorSpawnQuotaGate(charge, 2, 1);
+        using (var tiny = new ActorRuntime(Options(quota: gate, nativeBytes: 1)))
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                try
+                {
+                    tiny.Spawn(ActorKind.Private, (_, _) => { });
+                    throw new Exception("native allocation should fail");
+                }
+                catch (InvalidOperationException e) when (e.Message.Contains("budget")) { }
+                Require(tiny.LiveActors == 0 && gate.Usage == default &&
+                    tiny.NativeReservedBytes == 0, "failed allocation refunded spawn");
+            }
+        }
+
+        using var first = new ActorRuntime(Options(quota: gate));
+        using var peer = new ActorRuntime(Options(quota: gate));
+        using var pinned = new ManualResetEventSlim();
+        ActorArenaLifetimePin? pin = null;
+        var actor = first.Spawn(ActorKind.Private, (context, _) =>
+        {
+            pin = context.PinLifetime();
+            pinned.Set();
+        });
+        var terminated = first.ObserveTermination(actor);
+        try
+        {
+            first.Send(actor, new byte[] { 42 });
+            Require(pinned.Wait(TimeSpan.FromSeconds(5)), "pin acquired");
+            first.Stop(actor);
+            Require(WaitUntil(() => first.LiveActors == 0), "logical retirement");
+            Require(!terminated.IsCompleted && gate.Usage == charge, "pin retains spawn charge");
+            try
+            {
+                peer.SpawnWithIo(ActorKind.Shared, (_, _) => { });
+                throw new Exception("pinned capacity reused");
+            }
+            catch (InvalidOperationException e) when (e.Message == "E_SPAWN_QUOTA") { }
+            Require(peer.NativeReservedBytes == 0 && peer.LiveActors == 0, "denied before allocation");
+        }
+        finally { pin?.Dispose(); }
+        Require(terminated.Wait(TimeSpan.FromSeconds(5)) && gate.Usage == default,
+            "terminal observation follows quota refund");
+        var successor = peer.SpawnWithIo(ActorKind.Shared, (_, _) => { }).Actor;
+        Require(gate.Usage == charge, "replacement charged");
+        var done = peer.ObserveTermination(successor);
+        peer.Stop(successor);
+        Require(done.Wait(TimeSpan.FromSeconds(5)) && gate.Usage == default, "replacement refunded");
+        Console.WriteLine("ACTOR_SPAWN_PHYSICAL_QUOTA_PASS");
     }
 
     // Real actor runtime paths: one actor handler sends to a second mailbox.
@@ -890,7 +946,8 @@ internal static class ActorRuntimeSelfTest
     }
 
     private static ActorRuntimeOptions Options(
-        int ioBytes = 64 * 1024 * 1024, int ioRecords = 65_536) => new()
+        int ioBytes = 64 * 1024 * 1024, int ioRecords = 65_536,
+        ActorSpawnQuotaGate? quota = null, long nativeBytes = 1024 * 1024) => new()
     {
         MaxIoQueuedBytes = ioBytes,
         MaxIoQueuedRecords = ioRecords,
@@ -903,7 +960,8 @@ internal static class ActorRuntimeSelfTest
         ActorMaxAllocations = 64,
         ActorMaxLifetimePins = 16,
         ActorMaxReadLoans = 16,
-        NativeBudgetBytes = 1024 * 1024,
+        SpawnQuota = quota,
+        NativeBudgetBytes = nativeBytes,
         Dispatcher = new ActorDispatcherOptions
         {
             PrivateWorkers = 2,
