@@ -396,21 +396,35 @@ await using (var live = await ActorHttpServer.StartAsync(actors, Resolve,
     new ActorHttpServerOptions { MaxRequests = 2, RequestTimeout = TimeSpan.FromSeconds(2) }))
 using (var liveClient = new HttpClient { BaseAddress = live.Address })
 {
-    var first = liveClient.GetAsync("/timeout");
-    var second = liveClient.GetAsync("/timeout");
-    await Until(() => live.ActiveRequests == 2);
-    var burst = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => liveClient.GetAsync("/shared")));
+    // Pre-establish every transport while the listener is idle. A simultaneous
+    // TCP connect burst against backlog two can otherwise defer a request
+    // until after the two actor deadlines, when successful admission is legal.
+    HttpClient[] peers = Enumerable.Range(0, 12).Select(_ => new HttpClient { BaseAddress = live.Address }).ToArray();
     try
     {
-        Require(burst.All(response => response.StatusCode == HttpStatusCode.ServiceUnavailable) &&
-            live.RetirementAdmissionWaits == 0 && live.PeakRetirementAdmissionWaiters == 0,
-            "genuine nonresponding overload refuses without scheduling retirement waits");
+        foreach (HttpClient peer in peers)
+        {
+            Require(await peer.GetStringAsync("/shared") == "shared", "live cohort warmup");
+            await Until(() => live.ActiveRequests == 0);
+        }
+        long priorWaits = live.RetirementAdmissionWaits;
+        var first = liveClient.GetAsync("/timeout");
+        var second = liveClient.GetAsync("/timeout");
+        await Until(() => live.ActiveRequests == 2);
+        var burst = await Task.WhenAll(peers.Select(peer => peer.GetAsync("/shared")));
+        try
+        {
+            Require(burst.All(response => response.StatusCode == HttpStatusCode.ServiceUnavailable) &&
+                live.RetirementAdmissionWaits == priorWaits && live.RetirementAdmissionWaiters == 0 && live.ActiveRequests == 2,
+                "genuine nonresponding overload refuses without scheduling retirement waits");
+        }
+        finally { foreach (HttpResponseMessage response in burst) response.Dispose(); }
+        using var firstTimeout = await first; using var secondTimeout = await second;
+        Require(firstTimeout.StatusCode == HttpStatusCode.GatewayTimeout && secondTimeout.StatusCode == HttpStatusCode.GatewayTimeout,
+            "live actors retain both permits until their configured deadlines");
+        await Until(() => live.ActiveRequests == 0);
     }
-    finally { foreach (HttpResponseMessage response in burst) response.Dispose(); }
-    using var firstTimeout = await first; using var secondTimeout = await second;
-    Require(firstTimeout.StatusCode == HttpStatusCode.GatewayTimeout && secondTimeout.StatusCode == HttpStatusCode.GatewayTimeout,
-        "live actors retain both permits until their configured deadlines");
-    await Until(() => live.ActiveRequests == 0);
+    finally { foreach (HttpClient peer in peers) peer.Dispose(); }
 }
 
 var cancellationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
