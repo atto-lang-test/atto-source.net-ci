@@ -291,7 +291,7 @@ internal sealed record PointPlacement(List<PointStep> Steps, List<int> Result)
     }
 }
 
-internal sealed class Parser
+internal sealed partial class Parser
 {
     private readonly List<string> _tokens = [];
     private readonly List<int> _offsets = [];
@@ -642,7 +642,13 @@ internal sealed class Parser
                 [new ReturnStmt(result)],CompilerGenerated:true)];
     }
 
-    internal List<Function> Parse() => ParseCore(false);
+    internal List<Function> Parse()
+    {
+        for (int i = 0; i + 1 < _tokens.Count; i++)
+            if (_tokens[i] == "define" && _tokens[i + 1] == "class")
+                return ParseReceiverUnit();
+        return ParseCore(false);
+    }
 
     // Explicit bounded, side-effect-free typed scalar profile. It neither
     // invokes the legacy rewrite adapters nor extends their admission.
