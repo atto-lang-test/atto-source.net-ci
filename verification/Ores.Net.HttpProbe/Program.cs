@@ -273,10 +273,29 @@ Require(responseContinuations == 1, "only a completed response resumes its actor
 await using (var bounded = await ActorHttpServer.StartAsync(actors, Resolve,
     new ActorHttpServerOptions { MaxRequests = 1, MaxBodyBytes = 1024, RequestTimeout = TimeSpan.FromMilliseconds(350) }))
 {
-    using var boundedClient = new HttpClient { BaseAddress = bounded.Address, Timeout = TimeSpan.FromSeconds(5) };
+    int physicalConnections = 0;
+    using var connectionHandler = new SocketsHttpHandler
+    {
+        MaxConnectionsPerServer = 1,
+        ConnectCallback = async (connection, cancellation) =>
+        {
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                await socket.ConnectAsync(connection.DnsEndPoint, cancellation);
+                Interlocked.Increment(ref physicalConnections);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch { socket.Dispose(); throw; }
+        }
+    };
+    using var boundedClient = new HttpClient(connectionHandler)
+    { BaseAddress = bounded.Address, Timeout = TimeSpan.FromSeconds(5) };
     Require(await boundedClient.GetStringAsync("/linger") == "shared", "response before actor completion");
+    Require(bounded.ActiveRequests == 1, "completed response retains the actor admission");
     using var overload = await boundedClient.GetAsync("/shared");
     Require(overload.StatusCode == HttpStatusCode.ServiceUnavailable, "admission retained until actor finalization");
+    Require(physicalConnections == 1, "admission overload observed on the same persistent connection");
     await Until(() => bounded.ActiveRequests == 0);
     Require(await boundedClient.GetStringAsync("/private") == "private", "admission recovers after deadline");
 }

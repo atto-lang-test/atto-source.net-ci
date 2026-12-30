@@ -125,7 +125,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
     }
 
     public Uri Address { get; }
-    public int ActiveRequests => Volatile.Read(ref _active);
+    public int ActiveRequests => _options.MaxRequests - _admission.CurrentCount;
     public long Accepted => Interlocked.Read(ref _accepted);
     public long Rejected => Interlocked.Read(ref _rejected);
     public long Completed => Interlocked.Read(ref _completed);
@@ -240,8 +240,12 @@ public sealed class ActorHttpServer : IAsyncDisposable
 
     private async Task ErrorAsync(CarrierHttpConnection http, int status)
     {
+        // Once an exchange has begun its response, physical completion
+        // (or lack of it) owns the connection decision. A later logical
+        // actor failure cannot revoke a new sequential exchange.
+        if (http.HasStarted) return;
         http.ForceClose();
-        if (http.HasStarted || _stopping.IsCancellationRequested) return;
+        if (_stopping.IsCancellationRequested) return;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
         timeout.CancelAfter(TimeSpan.FromSeconds(1));
         try
@@ -254,7 +258,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
         catch (InvalidOperationException) when (http.HasStarted) { }
     }
 
-    private async Task DispatchAsync(CarrierHttpConnection http)
+    private async Task DispatchAsync(CarrierHttpConnection http, TaskCompletionSource<bool> transportReady)
     {
         var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
         timeout.CancelAfter(_options.RequestTimeout);
@@ -263,6 +267,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
         SourceHttpHandler? sourceHandler = null;
         Task rootTermination = Task.CompletedTask;
         Task responseContinuation = Task.CompletedTask;
+        Task transportObserver = Task.CompletedTask;
         try
         {
             body = await http.ReadRequestAsync(_options.MaxBodyBytes, timeout.Token);
@@ -285,6 +290,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                         await http.WriteResponseAsync(direct.Status, direct.ContentType, response,
                             metadata.ResponseHeaders, timeout.Token);
                         sourceExchange.CompleteDirect(null);
+                        transportReady.TrySetResult(http.CanReuse);
                     }
                     finally { CryptographicOperations.ZeroMemory(response); }
                     return;
@@ -301,6 +307,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 throw new ArgumentException("HTTP route requires a shared or isolated actor");
             lease = new HttpExchangeLease(_actors, _scheduler, http, body, _options.MaxResponseBytes, timeout.Token, metadata);
             body = null;
+            transportObserver = ObserveTransportAsync(lease, http, transportReady);
             if (sourceHandler?.PoolSize > 0)
             {
                 await sourceHandler.GetPool(_actors, _scheduler, this).DispatchAsync(lease, timeout.Token);
@@ -375,14 +382,33 @@ public sealed class ActorHttpServer : IAsyncDisposable
             }
             finally
             {
-                // Complete the physical write and cancel any pending exchange
-                // accesses before admitting another request. Keep the permit
-                // until both initial and transferred actor generations retire.
+                // Error paths have finished their final physical write by
+                // this point. Successful response observers can already have
+                // released the socket for a new exchange. Keep this request's
+                // admission until both actor generations physically retire.
+                transportReady.TrySetResult(http.CanReuse);
+                await transportObserver;
                 await RetireAsync(sourceHandler is not null && (sourceHandler.PoolSize > 0 ||
                     sourceHandler.Endpoint.SourceGeneralAsync) ? null : lease, actor,
                     rootTermination, responseContinuation, timeout);
             }
         }
+    }
+
+    private static async Task ObserveTransportAsync(HttpExchangeLease lease, CarrierHttpConnection http,
+        TaskCompletionSource<bool> transportReady)
+    {
+        Task outcome = await Task.WhenAny(lease.Completion, transportReady.Task);
+        if (outcome != lease.Completion) return;
+        try { await lease.Completion; }
+        catch (Exception)
+        {
+            // Dispatch owns the final HTTP error write and transport fence.
+            return;
+        }
+        // Completion is published after the physical write has ended. The
+        // actor's logical execution/retirement may still retain its admission.
+        transportReady.TrySetResult(http.CanReuse);
     }
 
     private async Task EnqueueResponseContinuationAsync(HttpExchangeLease lease,
@@ -447,6 +473,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
 
     private async Task RunSessionAsync(Session session, CarrierHttpConnection http, bool admitted)
     {
+        var actorRetirements = new List<Task>();
         try
         {
             while (true)
@@ -456,11 +483,27 @@ public sealed class ActorHttpServer : IAsyncDisposable
                     await RejectAsync(http);
                     return;
                 }
-                await DispatchAsync(http);
-                if (!http.CanReuse || _stopping.IsCancellationRequested) return;
+                // Observe completed retirement tasks before allowing this
+                // connection to accumulate further logical actor admissions.
+                for (int i = actorRetirements.Count - 1; i >= 0; i--)
+                {
+                    if (!actorRetirements[i].IsCompleted) continue;
+                    try { await actorRetirements[i]; }
+                    catch (Exception failure)
+                    {
+                        lock (_retirementGate) _retirementFailure ??= failure;
+                    }
+                    actorRetirements.RemoveAt(i);
+                }
+                var transportReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Task retirement = DispatchAsync(http, transportReady);
+                actorRetirements.Add(retirement);
+                Task outcome = await Task.WhenAny(retirement, transportReady.Task);
+                if (outcome == retirement) await retirement;
+                if (!await transportReady.Task || _stopping.IsCancellationRequested) return;
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
                 idle.CancelAfter(_options.RequestTimeout);
-                try { await http.WaitForNextRequestAsync(idle.Token); }
+                try { http = await http.NextRequestAsync(idle.Token); }
                 catch (IOException) { return; }
                 catch (OperationCanceledException) { return; }
                 admitted = await TryAdmissionAsync();
@@ -477,6 +520,11 @@ public sealed class ActorHttpServer : IAsyncDisposable
         finally
         {
             http.Dispose();
+            try { await Task.WhenAll(actorRetirements); }
+            catch (Exception failure)
+            {
+                lock (_retirementGate) _retirementFailure ??= failure;
+            }
             _connections.Release();
             lock (_retirementGate) _retirements.Remove(session);
         }

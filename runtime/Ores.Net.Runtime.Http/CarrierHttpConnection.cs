@@ -16,14 +16,26 @@ internal sealed class HttpFramingException(int status) : IOException
 /// The connection owns the framing bytes and never grants the socket to guest
 /// code. Protocol and admission errors retire the connection; a completed
 /// non-pipelined exchange can admit its next request.</summary>
-internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReactor reactor) : IDisposable
+internal sealed class CarrierHttpConnection : IDisposable
 {
+    private sealed class Transport(Socket socket, SocketReadinessReactor reactor)
+    {
+        internal Socket Socket { get; } = socket;
+        internal SocketReadinessReactor Reactor { get; } = reactor;
+        internal byte[] Input { get; } = new byte[8192];
+        internal int Begin, End, Disposed;
+    }
+
+    private readonly Transport _transport;
+    internal CarrierHttpConnection(Socket socket, SocketReadinessReactor reactor)
+        : this(new Transport(socket, reactor)) { }
+    private CarrierHttpConnection(Transport transport) => _transport = transport;
+
     private const int MaxHeaderBytes = 8192;
     private const int MaxLineBytes = 8192;
     private const int MaxHeaderFields = 64;
     private const int MaxChunkCount = 16384;
-    private readonly byte[] _input = new byte[8192];
-    private int _begin, _end, _started;
+    private int _started, _nextCreated;
     private bool _closeAfterResponse = true, _finished;
     private int _headerBytes;
     internal long AdmittedNs { get; private set; }
@@ -35,17 +47,16 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
     internal bool CanReuse => _finished && !_closeAfterResponse;
     internal void ForceClose() => _closeAfterResponse = true;
 
-    // No request permits are retained while waiting for a new sequential
-    // request. The socket remains owned by the carrier session.
-    internal async Task WaitForNextRequestAsync(CancellationToken cancellation)
+    // Each response-complete exchange retains immutable framing metadata
+    // even if its actor has not retired. The next exchange gets a fresh
+    // capability over the same carrier-owned socket and input buffer.
+    internal async Task<CarrierHttpConnection> NextRequestAsync(CancellationToken cancellation)
     {
-        if (!CanReuse) throw new InvalidOperationException("HTTP exchange cannot be reused");
-        Method = ""; Path = "/"; Target = "/";
-        Headers.Clear();
-        _started = 0;
-        _finished = false;
-        _closeAfterResponse = true;
-        await FillAsync(cancellation);
+        if (!CanReuse || Interlocked.Exchange(ref _nextCreated, 1) != 0)
+            throw new InvalidOperationException("HTTP exchange cannot be reused");
+        var next = new CarrierHttpConnection(_transport);
+        await next.FillAsync(cancellation);
+        return next;
     }
 
     internal Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -117,7 +128,7 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
             // Pipelined extra bytes in this read are never replayed as an
             // independent request. The sequential keepalive contract begins
             // only after an unambiguous complete request and response.
-            _closeAfterResponse = explicitClose || _begin != _end;
+            _closeAfterResponse = explicitClose || _transport.Begin != _transport.End;
             return body;
         }
         catch { CryptographicOperations.ZeroMemory(body); throw; }
@@ -194,12 +205,12 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
         var line = new StringBuilder();
         while (true)
         {
-            if (_begin == _end) await FillAsync(cancellation);
-            byte next = _input[_begin++];
+            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            byte next = _transport.Input[_transport.Begin++];
             if (next == '\r')
             {
-                if (_begin == _end) await FillAsync(cancellation);
-                if (_input[_begin++] != '\n') throw new HttpFramingException(400);
+                if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+                if (_transport.Input[_transport.Begin++] != '\n') throw new HttpFramingException(400);
                 return line.ToString();
             }
             if (next == '\n' || next == 0) throw new HttpFramingException(400);
@@ -212,19 +223,19 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
     {
         while (!target.IsEmpty)
         {
-            if (_begin == _end) await FillAsync(cancellation);
-            int count = Math.Min(target.Length, _end - _begin);
-            _input.AsMemory(_begin, count).CopyTo(target);
-            _begin += count;
+            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            int count = Math.Min(target.Length, _transport.End - _transport.Begin);
+            _transport.Input.AsMemory(_transport.Begin, count).CopyTo(target);
+            _transport.Begin += count;
             target = target[count..];
         }
     }
 
     private async Task FillAsync(CancellationToken cancellation)
     {
-        _end = await TransferAsync(_input, false, cancellation);
-        _begin = 0;
-        if (_end == 0) throw new EndOfStreamException("HTTP peer closed during framing");
+        _transport.End = await TransferAsync(_transport.Input, false, cancellation);
+        _transport.Begin = 0;
+        if (_transport.End == 0) throw new EndOfStreamException("HTTP peer closed during framing");
     }
 
     internal async Task WriteResponseAsync(int status, string contentType, ReadOnlyMemory<byte> body,
@@ -295,7 +306,7 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
 
     private async Task<int> TransferAsync(ReadOnlyMemory<byte> bytes, bool writing, CancellationToken cancellation)
     {
-        // The read path always owns the private _input buffer. The response
+        // The read path always owns the private _transport.Input buffer. The response
         // path retains its owned payload until the final readiness publisher.
         while (true)
         {
@@ -304,10 +315,10 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
                 TaskCreationOptions.RunContinuationsAsynchronously);
             void Publish(SocketReadiness state, int count) => completion.TrySetResult((state, count));
             SocketReadinessReactor.Watch? watch = writing
-                ? reactor.TryWrite(socket, bytes, Timeout.InfiniteTimeSpan, Publish)
-                : reactor.TryRead(socket, _input, Timeout.InfiniteTimeSpan, Publish);
+                ? _transport.Reactor.TryWrite(_transport.Socket, bytes, Timeout.InfiniteTimeSpan, Publish)
+                : _transport.Reactor.TryRead(_transport.Socket, _transport.Input, Timeout.InfiniteTimeSpan, Publish);
             if (watch is null) throw new IOException("HTTP readiness admission exhausted");
-            using var registration = cancellation.Register(() => reactor.Cancel(watch));
+            using var registration = cancellation.Register(() => _transport.Reactor.Cancel(watch));
             var result = await completion.Task;
             cancellation.ThrowIfCancellationRequested();
             if (result.State == SocketReadiness.Ready) return result.Count;
@@ -361,7 +372,8 @@ internal sealed class CarrierHttpConnection(Socket socket, SocketReadinessReacto
 
     public void Dispose()
     {
-        socket.Dispose();
-        CryptographicOperations.ZeroMemory(_input);
+        if (Interlocked.Exchange(ref _transport.Disposed, 1) != 0) return;
+        _transport.Socket.Dispose();
+        CryptographicOperations.ZeroMemory(_transport.Input);
     }
 }
