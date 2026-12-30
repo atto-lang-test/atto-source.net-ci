@@ -4,6 +4,23 @@ namespace Ores.Net.Compiler;
 
 public static partial class OresParser
 {
+    // Hosted entry point only. Check the whole closed group before starting the VM.
+    private const string WorkerAdmission = """
+        static bool Admit(int children)
+        {
+            var limit = Environment.GetEnvironmentVariable("ATTO_WORKERS_MAX_CHILDREN");
+            if (limit is null) return true;
+            if (limit.Length != 1 || limit[0] is < '1' or > '8')
+            {
+                Console.Error.WriteLine("E_SPAWN_POLICY");
+                return false;
+            }
+            if (children <= limit[0] - '0') return true;
+            Console.Error.WriteLine("E_SPAWN_QUOTA");
+            return false;
+        }
+        """;
+
     // The stateless profile uses one runtime
     // turn per child. Serial counters keep a single supervised actor across turns.
     public static string? TryEmitActorLifecycle(string source)
@@ -145,7 +162,16 @@ public static partial class OresParser
             #endif
                 }
 
-                public static Task Main() => OresVmHost.RunSerialCounterAsync(
+                {{WorkerAdmission}}
+
+                public static async Task<int> Main()
+                {
+                    if (!Admit(1)) return 1;
+                    await Run();
+                    return 0;
+                }
+
+                static Task Run() => OresVmHost.RunSerialCounterAsync(
                     "{{actor}}", {{Literal(initial)}}, [{{string.Join(", ", amounts.Select(Literal))}}],
                     static reply => Console.Write(reply.ToString(CultureInfo.InvariantCulture)), Trace);
             }
@@ -197,7 +223,16 @@ public static partial class OresParser
         #endif
             }
 
-            public static Task Main() => OresVmHost.RunUnderWorkersAsync(
+            {{WorkerAdmission}}
+
+            public static async Task<int> Main()
+            {
+                if (!Admit({{(second is null ? "1" : "2")}})) return 1;
+                await Run();
+                return 0;
+            }
+
+            static Task Run() => OresVmHost.RunUnderWorkersAsync(
                 "{{actor}}", {{(serial ? "true" : "false")}}, {{Literal(input)}},
                 static value => checked(value + {{Literal(delta)}}),
                 static reply => Console.Write(reply.ToString(CultureInfo.InvariantCulture)), Trace,
