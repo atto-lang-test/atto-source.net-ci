@@ -53,26 +53,59 @@ public static partial class OresParser
         long delta = r.Number();
         Expect(")", ";", "self", ".", "end", "(", ")", ";", "return", ";", "}", "end");
         Expect("pub", "async", "routine", "main", "(", ")", ":", "void", "{", "val");
-        string worker = Binding();
-        Expect("=", "spawn", actor, "(", ")");
-        if (r.TakeLifecycleUnder()) Expect("workers");
-        else Expect("with", "{", "supervisor", "=", "workers", ";", "}");
-        Expect(";", "await", worker, ".", "get_ready", "(", ")", ";", worker, ".", "send", "(");
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        string Local()
+        {
+            string name = Binding();
+            if (!names.Add(name)) throw new FormatException("E_REPLY_BINDING: duplicate binding");
+            return name;
+        }
+        string Spawn()
+        {
+            string worker = Local();
+            Expect("=", "spawn", actor, "(", ")");
+            if (r.TakeLifecycle("under")) Expect("workers");
+            else if (r.TakeLifecycle("with")) Expect("{", "supervisor", "=", "workers", ";", "}");
+            else throw new FormatException("E_SUPERVISOR_REQUIRED: explicit workers supervisor required");
+            Expect(";", "await", worker, ".", "get_ready", "(", ")", ";");
+            return worker;
+        }
+        string ReadOutput(string worker)
+        {
+            Expect(")", ";", "val");
+            string name = Local();
+            Expect("=", "(", "await", worker, ".", "outputs", ".", "next", "(", ")", ")",
+                ".", "value", ".", "unwrap", "(", ")", ";");
+            return name;
+        }
+        string first = Spawn();
+        string? second = r.TakeLifecycle("val") ? Spawn() : null;
+        Expect(first, ".", "send", "(");
         long input = r.Number();
-        Expect(")", ";", "val");
-        string reply = Binding();
-        if (worker == reply) throw new FormatException("E_ACTOR_LIFECYCLE: duplicate binding");
-        Expect("=", "(", "await", worker, ".", "outputs", ".", "next", "(", ")", ")",
-            ".", "value", ".", "unwrap", "(", ")", ";");
+        string reply = ReadOutput(first);
+        if (second is not null)
+        {
+            Expect(second, ".", "send", "(");
+            if (!r.TakeLifecycle(reply))
+                throw new FormatException("E_REPLY_BINDING: forward the first actor's reply");
+            Expect(".", "value");
+            reply = ReadOutput(second);
+        }
         Expect("stdio", ".", "stdout", ".", "write", "(", reply, ".", "value", ")", ";");
-        Expect("await", worker, ".", "get_done", "(", ")", ";", "return", ";", "}");
+        Expect("await", first, ".", "get_done", "(", ")", ";");
+        if (second is not null) Expect("await", second, ".", "get_done", "(", ")", ";");
+        Expect("return", ";", "}");
         r.Done();
-        // Both operands are known in this profile. Preserve the checked add
-        // in the emitted handler and reject impossible replies before spawn.
-        try { _ = checked(input + delta); }
+        // Reject impossible replies before either actor is admitted. The emitted
+        // handler still computes checked results from real mailbox payloads.
+        try
+        {
+            long intermediate = checked(input + delta);
+            if (second is not null) _ = checked(intermediate + delta);
+        }
         catch (OverflowException e)
         {
-            throw new FormatException("E_ACTOR_LIFECYCLE: checked i64 reply overflow", e);
+            throw new FormatException("E_OVERFLOW: checked i64 reply overflow", e);
         }
 
         static string Literal(long n) => n == long.MinValue ? "long.MinValue" :
@@ -95,7 +128,8 @@ public static partial class OresParser
             public static Task Main() => OresVmHost.RunUnderWorkersAsync(
                 "{{actor}}", {{(serial ? "true" : "false")}}, {{Literal(input)}},
                 static value => checked(value + {{Literal(delta)}}),
-                static reply => Console.Write(reply.ToString(CultureInfo.InvariantCulture)), Trace);
+                static reply => Console.Write(reply.ToString(CultureInfo.InvariantCulture)), Trace,
+                forwardToSibling: {{(second is null ? "false" : "true")}});
         }
         """;
     }
