@@ -50,6 +50,7 @@ internal static class OwnedNominalLifetimeTests
         Reject(One, "set pick(flag, x, y).value <- 1; return 42;", "OWNERSHIP");
         ReturnedFieldLoans();
         GenericAndUniqueOriginResults();
+        ReceiverFieldLoansAndFreshDefaults();
     }
 
     private static void GenericAndUniqueOriginResults()
@@ -83,6 +84,37 @@ internal static class OwnedNominalLifetimeTests
         RejectGeneric("val z = new Left(); val v = select(true, x, z); return v.value;", "LIFETIME");
         RejectGeneric("val v = identity(x); update(borrow! x); return v.value;", "BORROW");
         RejectGeneric("val v = identity(x); val q = take! v; return q.value;", "OWNERSHIP");
+    }
+
+    private static void ReceiverFieldLoansAndFreshDefaults()
+    {
+        const string definitions = """
+            define class Child as pub let int value = 21; end
+            define class Parent as
+                pub let mut Child child = new Child();
+                pub get_child(): Borrow<Child> { return self.child; }
+                pub bump(mut self)(): void { set self.child.value <- self.child.value + 1; }
+            end
+            """;
+        string EmitNested(string body, string? source = null) =>
+            OresStructuredParser.EmitOwnedNominalCSharp((source ?? definitions) +
+                "\npub fnc main(): int { val p = new Parent(); val q = new Parent(); " + body + " }");
+        string generated = EmitNested("val view = p.get_child(); val old = view.value; p.bump(); return old + q.child.value;");
+        if (!generated.Contains("= new Class_u0_Child();", StringComparison.Ordinal) ||
+            !generated.Contains("return this.Field_child;", StringComparison.Ordinal))
+            throw new Exception("Nominal field initializer and self field result must emit real ownership-preserving code");
+        try { EmitNested("val view = p.get_child(); p.bump(); return view.value;"); }
+        catch (FormatException e) when (e.Message.Contains("NET_NOMINAL_BORROW:", StringComparison.Ordinal))
+        {
+            try { OresStructuredParser.EmitOwnedNominalCSharp(
+                "define class Node as pub val Node child = new Node(); end pub fnc main(): int { return 42; }"); }
+            catch (FormatException cycle) when (cycle.Message.Contains("NET_NOMINAL_INIT:", StringComparison.Ordinal))
+            {
+                return;
+            }
+            throw new Exception("Recursive fresh field construction must reject before emission");
+        }
+        throw new Exception("A live self result loan must prevent overlapping mutation");
     }
 
     private static void ReturnedFieldLoans()

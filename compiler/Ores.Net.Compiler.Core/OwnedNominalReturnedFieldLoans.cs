@@ -10,19 +10,22 @@ public static partial class OresStructuredParser
         private Dictionary<string, int>? returnedReadLastMention;
 
         private Method ReadReturnedFieldLoan(string name, NominalType referent, IReadOnlyList<Parameter> parameters,
-            string? owner, bool isPublic, bool routine, bool constructor, bool staticMethod,
+            string? owner, bool isPublic, bool mutableReceiver, bool routine, bool constructor, bool staticMethod,
             bool suspend, string? actorKey, bool signatureOnly)
         {
-            if (owner is not null || isPublic || routine || constructor || staticMethod || suspend ||
-                actorKey is not null || signatureOnly || name == "main" ||
-                parameters.Count != 1 || parameters[0].Mode != ParameterMode.Borrow)
-                throw Error("LIFETIME", "returned field Borrow requires one readonly input in a private synchronous function");
+            bool receiverOrigin = owner is not null && !mutableReceiver && parameters.Count == 0;
+            bool parameterOrigin = owner is null && !isPublic && parameters.Count == 1 &&
+                parameters[0].Mode == ParameterMode.Borrow;
+            if ((!receiverOrigin && !parameterOrigin) || routine || constructor || staticMethod || suspend ||
+                actorKey is not null || signatureOnly || name == "main")
+                throw Error("LIFETIME", "returned field Borrow requires one readonly source in a synchronous function or method");
 
+            string origin = receiverOrigin ? "self" : parameters[0].Name;
             Expect("{");
             int start = index;
             Expect("return");
             Take("borrow!");
-            if (Current.Text != parameters[0].Name)
+            if (Current.Text != origin)
                 throw Error("LIFETIME", "returned field loan must project the declared borrowed input");
             index++;
             Expect(".");
@@ -31,14 +34,14 @@ public static partial class OresStructuredParser
                 throw Error("LIFETIME", "returned field loan requires a direct field projection");
             int end = index;
             Expect("}");
-            return new Method(name, currentScope.Unit.Identity, null, false, false, false,
-                referent, parameters, start, end, FieldLoan: new ReturnedFieldLoan(parameters[0].Name, field));
+            return new Method(name, currentScope.Unit.Identity, owner, isPublic, false, false,
+                referent, parameters, start, end, FieldLoan: new ReturnedFieldLoan(origin, field));
         }
 
         private void ValidateReturnedFieldLoan(Method declaration)
         {
             if (declaration.FieldLoan is not { } loan) return;
-            NominalType input = declaration.Parameters[0].Type;
+            NominalType input = declaration.Owner is { } owner ? new NominalType(owner) : declaration.Parameters[0].Type;
             if (!classes.TryGetValue(input.Name, out Class? parent) || parent.Interface || parent.ActorState ||
                 parent.Unit != declaration.Unit ||
                 !classes.TryGetValue(declaration.Result.Name, out Class? child) || child.Interface || child.ActorState ||
@@ -49,31 +52,43 @@ public static partial class OresStructuredParser
 
         private void EmitReturnedFieldLoan(Method declaration, ReturnedFieldLoan loan)
         {
-            Binding input = Lookup(loan.Parameter);
+            string input = declaration.Owner is not null ? "this" : Lookup(loan.Parameter).Code;
             // This projected, escaping result contract exceeds the current
             // scalar ownership-report schema. Do not invent a MIR graph.
             borrowObserver?.Unavailable("returned field loan requires a checked projected result graph");
-            Line(2, $"return {input.Code}.{FieldIdentifier(loan.Field)};");
+            Line(2, $"return {input}.{FieldIdentifier(loan.Field)};");
             index = declaration.BodyEnd;
         }
 
-        private Value CallReturnedFieldLoan(Method target, ReturnedFieldLoan loan)
+        private Value CallReturnedFieldLoan(Method target, ReturnedFieldLoan loan, Value? receiver)
         {
             if (method!.Unit != target.Unit || method.ActorKey is not null || inStateGuard ||
                 taskCaptureScope >= 0)
                 throw Error("LIFETIME", "returned field loan requires a local root or ordinary synchronous caller");
             Expect("(");
-            Parameter parameter = target.Parameters[0];
-            Value input = Expression(expected: parameter.Type, argumentMode: ParameterMode.Borrow);
-            RequireType(input, parameter.Type);
+            Value input;
+            NominalType inputType;
+            string call;
+            if (target.Owner is { } owner)
+            {
+                input = receiver ?? throw Error("LIFETIME", "borrowed result method requires a receiver");
+                inputType = new NominalType(owner);
+                call = $"{input.Code}.{CallableCode(target)}()";
+            }
+            else
+            {
+                inputType = target.Parameters[0].Type;
+                input = Expression(expected: inputType, argumentMode: ParameterMode.Borrow);
+                call = $"NominalProgram.{CallableCode(target)}({input.Code})";
+            }
+            RequireType(input, inputType);
             if (input.Binding is not { Owns: true } root || input.Path.Length != 0 ||
                 input.Mode is not (Access.Place or Access.Borrow))
                 throw Error("LIFETIME", "returned field loan requires a proven live owning input place");
             EnsureReadable(input);
             Expect(")");
             borrowObserver?.Unavailable("returned field loan requires a checked projected result graph");
-            return new Value(target.Result, Access.Borrow,
-                $"NominalProgram.{CallableCode(target)}({input.Code})", root,
+            return new Value(target.Result, Access.Borrow, call, root,
                 Writable: false, Path: "." + loan.Field, ReturnedReadBorrow: true);
         }
 

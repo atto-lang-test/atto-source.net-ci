@@ -119,7 +119,8 @@ public static partial class OresStructuredParser
 
         private enum Access { Value, Place, Owned, Borrow }
         private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake, TerminalExchange }
-        private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default);
+        private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default,
+            bool FreshNominalDefault = false);
         private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode, string? NamedLifetime = null);
         private sealed record Method(string Name, string Unit, string? Owner, bool Public, bool MutableReceiver, bool Routine,
             NominalType Result, IReadOnlyList<Parameter> Parameters, int BodyStart, int BodyEnd,
@@ -524,13 +525,19 @@ public static partial class OresStructuredParser
                     bool mutableAccess = Take("mut");
                     NominalType type = ReadType();
                     string fieldName = Name();
-                    string? initial = Take("=") ? FieldDefault(type) : null;
+                    string? initial = null;
+                    bool nominalDefault = false;
+                    if (Take("="))
+                    {
+                        nominalDefault = Current.Text == "new" && !type.Array && !type.Scalar;
+                        initial = nominalDefault ? ReadNominalFieldDefault(type) : FieldDefault(type);
+                    }
                     Expect(";");
                     if (owner.Fields.Any(field => field.Name == fieldName) || owner.Methods.ContainsKey(fieldName))
                         throw Error("DUPLICATE", "field " + fieldName);
                     // A rebindable field slot does not by itself grant writes
                     // to the referenced object. Only explicit mut does so.
-                    owner.Fields.Add(new Field(fieldName, type, publicMember, mutableField, mutableAccess, initial));
+                    owner.Fields.Add(new Field(fieldName, type, publicMember, mutableField, mutableAccess, initial, nominalDefault));
                     continue;
                 }
                 if (Current.Text == "constructor")
@@ -614,8 +621,8 @@ public static partial class OresStructuredParser
                     Expect("<");
                     NominalType referent = ReadType();
                     Expect(">");
-                    return ReadReturnedFieldLoan(name, referent, parameters, owner, isPublic, routine,
-                        constructor, staticMethod, suspend, actorKey, signatureOnly);
+                    return ReadReturnedFieldLoan(name, referent, parameters, owner, isPublic, mutableReceiver,
+                        routine, constructor, staticMethod, suspend, actorKey, signatureOnly);
                 }
                 result = ReadType();
             }
@@ -867,7 +874,7 @@ public static partial class OresStructuredParser
                     foreach (Method required in contract.Methods.Values.SelectMany(overloads => overloads))
                     {
                         if (!owner.Methods.TryGetValue(required.Name, out List<Method>? candidates) ||
-                            !candidates.Any(candidate => candidate.Public && !candidate.Static &&
+                            !candidates.Any(candidate => candidate.Public && !candidate.Static && candidate.FieldLoan is null &&
                                 candidate.Result == required.Result && candidate.MutableReceiver == required.MutableReceiver &&
                                 candidate.Parameters.Select(parameter => (parameter.Type, parameter.Mode))
                                     .SequenceEqual(required.Parameters.Select(parameter => (parameter.Type, parameter.Mode)))))
@@ -875,6 +882,7 @@ public static partial class OresStructuredParser
                     }
                 }
             }
+            ValidateNominalFieldDefaults();
             foreach (Method function in functions.Values)
             {
                 SwitchScope(sourceByIdentity[function.Unit]);
@@ -2852,7 +2860,7 @@ public static partial class OresStructuredParser
         private Value Call(Method target, string receiver, Value? receiverValue)
         {
             if (target.FieldLoan is { } fieldLoan)
-                return CallReturnedFieldLoan(target, fieldLoan);
+                return CallReturnedFieldLoan(target, fieldLoan, receiverValue);
             if (target.NamedLifetime is not null)
                 throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
             ValidateType(target.Result, allowVoid: true);
