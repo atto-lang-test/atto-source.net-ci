@@ -1273,11 +1273,57 @@ public sealed class SourceHttpMail
     public SourceActorAwait Await(Task task) => new(this, task);
     public SourceActorAwait<T> Await<T>(Task<T> task) => new(this, task);
 
-    internal void ScheduleAwait(Task task, Action resume) => ScheduleHandoff(task, resume);
+    // The compiler uses these only for direct calls within this invocation.
+    // A member that parks on I/O, waits again, or has no cooperative handoff
+    // uses the existing task observer and mailbox delivery path.
+    public SourceActorAwait AwaitMember(Task task) => new(this, task) { Member = true };
+    public SourceActorAwait<T> AwaitMember<T>(Task<T> task) => new(this, task) { Member = true };
 
-    internal void ScheduleCooperate(Action resume) => ScheduleHandoff(null, resume);
+    private CooperativeHandoff? _cooperative;
 
-    private void ScheduleHandoff(Task? task, Action resume)
+    // One optional return per handoff. Only the authenticated actor turn can
+    // attach it and only its own committed token can consume it. No task
+    // completion callback can enter guest code on a producer thread.
+    private sealed class CooperativeHandoff(SourceHttpMail mail, ActorHttpExchange exchange, Action resume)
+    {
+        private Task? _member;
+        private Action? _caller;
+        internal bool Contended { get; set; }
+
+        internal bool Attach(Task member, Action caller)
+        {
+            if (Contended || _member is not null) return false;
+            _member = member;
+            _caller = caller;
+            return true;
+        }
+
+        internal void Resume(ActorContext next)
+        {
+            if (next.Self != mail._actor.Self || !ReferenceEquals(mail._cooperative, this))
+                throw new InvalidOperationException("Foreign or stale cooperative HTTP handoff");
+            mail._cooperative = null;
+            mail._actor = next;
+            resume();
+            if (_member is null || mail._awaitRegistrationFailure is not null) return;
+            if (!_member.IsCompleted)
+            {
+                mail.ScheduleAwait(_member, _caller!);
+                return;
+            }
+            // The helper unwound on this same turn. Check lease generation,
+            // actor authority and cancellation again before its caller runs.
+            exchange.ValidateSourceOwner(next);
+            _caller!();
+        }
+    }
+
+    internal void ScheduleAwait(Task task, Action resume, bool member = false) =>
+        ScheduleHandoff(task, resume, member);
+
+    internal void ScheduleCooperate(Action resume) => ScheduleHandoff(null, resume, false);
+
+    private void ScheduleHandoff(Task? task, Action resume, bool member)
     {
         if (_awaitRegistrationFailure is not null) return;
         try
@@ -1293,8 +1339,30 @@ public sealed class SourceHttpMail
                 _actor = next;
                 resume();
             }
-            if (task is null) exchange.ScheduleSourceCooperate(_actor, Resume);
-            else exchange.ScheduleSourceAwait(_actor, task, Resume);
+            if (task is null)
+            {
+                if (_cooperative is { } earlier)
+                {
+                    // There is no unique child to join. Retain independent
+                    // mailbox delivery for both cooperative suspensions.
+                    earlier.Contended = true;
+                    exchange.ScheduleSourceCooperate(_actor, Resume);
+                }
+                else
+                {
+                    _cooperative = new CooperativeHandoff(this, exchange, resume);
+                    exchange.ScheduleSourceCooperate(_actor, _cooperative.Resume);
+                }
+            }
+            else
+            {
+                if (member && _cooperative is { } handoff)
+                {
+                    exchange.ValidateSourceOwner(_actor);
+                    if (handoff.Attach(task, resume)) return;
+                }
+                exchange.ScheduleSourceAwait(_actor, task, Resume);
+            }
         }
         catch (Exception failure)
         {

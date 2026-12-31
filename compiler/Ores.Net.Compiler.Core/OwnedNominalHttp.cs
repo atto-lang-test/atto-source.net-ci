@@ -291,7 +291,13 @@ public static partial class OresStructuredParser
                     (helperArguments.Length == 0 ? "" : ", ") + mail + ")";
                 // The helper belongs to this logical receive. A direct
                 // suspending member call resumes in the same invocation.
-                string code = helper.Suspend || parks ? $"await {mail}.Await({call})" : call;
+                // Only a direct scalar/void member return in this receive can
+                // reuse the helper's cooperative turn. Keep owned results,
+                // nested callers and ordinary task waits on the usual path.
+                bool direct = helper.Suspend && !parks && !actor.Unary && !method.ActorHook
+                    && !method.ActorHelper && (helper.Result == Int || helper.Result == Bool || helper.Result.Void);
+                string awaiter = direct ? "AwaitMember" : "Await";
+                string code = helper.Suspend || parks ? $"await {mail}.{awaiter}({call})" : call;
                 return new Value(helper.Result, helper.Result.Owned ? Access.Owned : Access.Value,
                     helper.Result.Void || !helper.Suspend && !parks ? code : $"({code})", Writable: helper.Result.Owned && !helper.Result.Shared);
             }

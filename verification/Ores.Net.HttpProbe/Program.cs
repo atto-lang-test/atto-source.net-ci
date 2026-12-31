@@ -23,6 +23,7 @@ static async Task Until(Func<bool> condition, Func<string>? describe = null)
 
 await StageOperationProbe.Run();
 await SourceHeaderValidationProbe.Run();
+await SourceHttpMemberReturnProbe.Run();
 
 using var reactor = new SocketReadinessReactor(256);
 using var actors = new ActorRuntime(new ActorRuntimeOptions
