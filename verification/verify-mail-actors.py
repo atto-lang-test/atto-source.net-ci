@@ -55,6 +55,7 @@ EXPECTED = {
     "saved-locals": (0, SAVED_LOCALS),
     "saved-text-mail": (0, {"|", "a|a", "é😀|é😀", "0123456789" * 4 + "|" + "0123456789" * 4}),
     "saved-frames-reused": (0, {"5000", "10000", "15000", "20000"}),
+    "saved-frames-for-of": (0, ["at 4", "at 5", "at 6", "at 15"]),
     "saved-frames-deep": (0, {"2500 2500", "2501 2501"}),
     "saved-frames-off-gc-heap": (0, {"1", "2", "3", "4"}),
     "saved-frames-restart": (0, ["value 60 done 1", "value 120 done 2", "value 180 done 3"]),
