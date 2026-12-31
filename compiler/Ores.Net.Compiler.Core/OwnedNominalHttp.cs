@@ -746,6 +746,10 @@ public static partial class OresStructuredParser
             return false;
         }
 
+        // Every source await ends a step of a general actor's receive, and
+        // its live values wait in the actor's heap.
+        private string AwaitStep(string task) => SavesActorFrames ? SavedAwait("Save", task) : $"await {task}";
+
         private Value AwaitValue(Value future)
         {
             if (inStateGuard) throw Error("STATE", "state guard may not suspend");
@@ -764,7 +768,7 @@ public static partial class OresStructuredParser
                 borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
                 borrowObserver?.Suspend(Current.Offset);
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                    $"(await {future.Code}.JoinAsync())", Writable: result.Owned);
+                    $"({AwaitStep($"{future.Code}.JoinAsync()")})", Writable: result.Owned);
             }
             if (InStageActor)
             {
@@ -808,8 +812,7 @@ public static partial class OresStructuredParser
             borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
             borrowObserver?.Suspend(Current.Offset);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                SavesActorFrames ? SavedAwait("Save", result.Void ? future.Code : future.Code + ".TakeAsync()") :
-                result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);
+                result.Void ? AwaitStep(future.Code) : $"({AwaitStep($"{future.Code}.TakeAsync()")})", Writable: result.Owned && !result.Shared);
         }
 
         private bool TryStatement(int indentation)

@@ -1436,6 +1436,9 @@ public static partial class OresStructuredParser
             string declarationText = declaration.Constructor
                 ? $"{visibility} {TypeIdentifier(declaration.Owner!)}({arguments})"
                 : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}{generic}({arguments}){constraint}";
+            int bodyOutput = output.Length;
+            savedAwaits.Clear();
+            capturedLocals.Clear();
             Line(1, declarationText);
             Line(1, "{");
             if (declaration.Suspend && declaration.ActorKey is null && Enumerable.Range(declaration.BodyStart,
@@ -1472,6 +1475,7 @@ public static partial class OresStructuredParser
             if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
                 throw Error("RETURN", "callable requires its declared terminal return");
             Line(1, "}");
+            CompleteSavedAwaits(bodyOutput);
             if (!returns) borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
             borrowObserver?.Accept(Current.Offset);
             method = null;
@@ -1558,7 +1562,11 @@ public static partial class OresStructuredParser
             for (int i = scopes.Count - 1; i >= 0; i--)
                 if (scopes[i].TryGetValue(name, out Binding? binding))
                 {
-                    if (taskCaptureScope >= 0 && i < taskCaptureScope) borrowObserver?.ChildCapture();
+                    if (taskCaptureScope >= 0 && i < taskCaptureScope)
+                    {
+                        borrowObserver?.ChildCapture();
+                        capturedLocals.Add(binding.Code);
+                    }
                     if (!binding.Live && !(allowReinitialize && binding.Mutable && binding.Owns))
                     {
                         borrowObserver?.Read(binding, Current.Offset);
@@ -1776,7 +1784,7 @@ public static partial class OresStructuredParser
                     Value value = CheckArgument(Expression(expected: payload), payload,
                         payload.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
                     Expect(";");
-                    Line(indentation, $"await {channel.Code}.WriteAsync({value.Code}, SourceHttpEnvironment.CurrentSourceCancellation());");
+                    Line(indentation, AwaitStep($"{channel.Code}.WriteAsync({value.Code}, SourceHttpEnvironment.CurrentSourceCancellation())") + ";");
                 }
                 else if (Take("set"))
                 {
@@ -2322,10 +2330,10 @@ public static partial class OresStructuredParser
                     if (!channel.Type.Channel) throw Error("TYPE", "readch requires a typed channel or stdin");
                     NominalType value = channel.Type.Argument!;
                     return new Value(value, value.Owned ? Access.Owned : Access.Value,
-                        $"(await {channel.Code}.ReadAsync(SourceHttpEnvironment.CurrentSourceCancellation()))", Writable: value.Owned);
+                        $"({AwaitStep($"{channel.Code}.ReadAsync(SourceHttpEnvironment.CurrentSourceCancellation())")})", Writable: value.Owned);
                 }
                 return new Value(new NominalType("Result", new NominalType("Option", Text), IoErrorValue),
-                    Access.Owned, "(await GuestProcessIo.ReadLineAsync())", Writable: true);
+                    Access.Owned, $"({AwaitStep("GuestProcessIo.ReadLineAsync()")})", Writable: true);
             }
             if (Take("await"))
             {

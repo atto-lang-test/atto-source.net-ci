@@ -654,6 +654,16 @@ public sealed class SourceMailActorRef
         if (TaskScheduler.Current is Frame frame) frame.Hold();
     }
 
+    // A throw, a cancellation or another actor's failure appears after the
+    // await. A panic belongs to the step that was running, which it undoes.
+    internal static void CommitStep(Task done)
+    {
+        if (TaskScheduler.Current is not Frame frame || !frame.Running) return;
+        if (done.IsFaulted && done.Exception!.InnerException is not (GuestThrowSignal or OperationCanceledException or
+            SourceActorFailureException)) return;
+        frame.Owner.CommitTurn();
+    }
+
     /// <summary>One live receive or lifecycle hook. C# captures this scheduler
     /// at each await, so a timer or I/O completion can only post a resumption
     /// to the mailbox.</summary>
@@ -669,7 +679,7 @@ public sealed class SourceMailActorRef
 
         internal static Frame? Active => s_running;
         internal ActorContext Turn => context.Actor;
-
+        internal bool Running => s_running == this;
         internal void Hold() { if (s_running == this) owner._holder = this; }
 
         internal void InTurn(ActorContext turn, Action<SourceMail> action)

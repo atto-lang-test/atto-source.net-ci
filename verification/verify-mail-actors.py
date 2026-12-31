@@ -25,6 +25,7 @@ def saved_locals(n):
 SAVED_LOCALS = {saved_locals(n) for n in range(1, 9)}
 # name: (exit code, lines in order, or a set when actors may interleave)
 EXPECTED = {
+    "await-steps": (0, {"1: 99", "2: 99", "3: 99", "4: 99", "5: 99", "6: 100", "7: 100", "printing is not an await"}),
     "request-failed-turn-send": (2, ["sink got 4"]),
     "stage-failed-turn-send": (0, {"a", "sink got a"}),
     "failed-turn-send": (0, ["room for 512", "sink got 5", "sink got 6", "sink got 7", "seen 3"]),
@@ -56,6 +57,7 @@ EXPECTED = {
     "saved-text-mail": (0, {"|", "a|a", "é😀|é😀", "0123456789" * 4 + "|" + "0123456789" * 4}),
     "saved-frames-reused": (0, {"5000", "10000", "15000", "20000"}),
     "saved-frames-for-of": (0, ["at 4", "at 5", "at 6", "at 15"]),
+    "saved-frames-tasks": (0, {"1 12", "2 23", "3 34"}),
     "saved-frames-deep": (0, {"2500 2500", "2501 2501"}),
     "saved-frames-off-gc-heap": (0, {"1", "2", "3", "4"}),
     "saved-frames-restart": (0, ["value 60 done 1", "value 120 done 2", "value 180 done 3"]),

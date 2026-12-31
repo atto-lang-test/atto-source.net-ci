@@ -25,7 +25,8 @@ public interface ISourceFrameCells<TSelf>
 /// If the task is not finished, Put moves each live value into the actor's own
 /// heap and clears the C# variable, so a suspended receive keeps no guest value
 /// on the .NET heap. Take moves them back, and Done returns the result or
-/// rethrows. Outside an actor, or when nothing suspends, it is a plain await.
+/// rethrows. An await that the source wrote ends a step of the receive, even
+/// when the work had already finished. Outside an actor, or when nothing suspends, it is a plain await.
 /// Each step passes on one reference only, as a plain await does: every byte
 /// here is paid once per nested call on the machine stack.</summary>
 public static class SourceActorFrame
@@ -42,7 +43,11 @@ public static class SourceActorFrame
     private static object Open(Task task, SourceHttpMail? mail, bool output)
     {
         ArgumentNullException.ThrowIfNull(task);
-        if (task.IsCompleted) return task;
+        if (task.IsCompleted)
+        {
+            if (!output) SourceMailActorRef.CommitStep(task);
+            return task;
+        }
         if (mail is not null) return new MailWait(task, mail);
         return SourceMailActorRef.Running?.OpenFrame(task, output) ?? (object)task;
     }
@@ -66,7 +71,13 @@ public static class SourceActorFrame
     internal static TResult Finish<TResult>(object place)
     {
         Task task = TaskOf(place);
-        (place as SourceFrameBlock)?.Release();
+        if (place is SourceFrameBlock block)
+        {
+            bool output = block.Output;
+            block.Release();
+            // The work may have finished before the receive could pause.
+            if (!output) SourceMailActorRef.CommitStep(task);
+        }
         if (task is Task<TResult> result) return GuestAwaitResults.ReadCompleted(result);
         GuestAwaitResults.ObserveCompleted(task);
         return default!;

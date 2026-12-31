@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace Ores.Net.Compiler;
@@ -22,19 +23,40 @@ public static partial class OresStructuredParser
 
         // Moves every live value that the actor's heap can hold into it for the
         // time of the suspension. The rest stays in the C# state machine.
+        // A value that a task or stream closure uses stays too: the closure may
+        // run while this function waits. Closures can follow the await in a
+        // loop, so the list is completed at the end of the function.
+        private readonly List<(string Code, string Type, string Kind)[]> savedAwaits = [];
+        private readonly HashSet<string> capturedLocals = new(StringComparer.Ordinal);
+
         private string SavedAwait(string save, string arguments)
         {
-            string saving = $"SourceActorFrame.{save}({arguments})";
-            var values = scopes.SelectMany(scope => scope.Values)
+            savedAwaits.Add(scopes.Skip(Math.Max(0, taskCaptureScope)).SelectMany(scope => scope.Values)
                 .Where(binding => binding is { Live: true, Loan: null } && !loopElements.Contains(binding))
-                .Select(binding => (binding.Code, Type: TypeCode(binding.Type), Kind: FrameKind(binding.Type)))
-                .Where(value => value.Kind is not null).ToArray();
-            if (values.Length == 0) return $"(await {saving}).Done()";
-            string shape = string.Join(", ", values.Select((value, at) => $"ref {value.Type} v{at}"));
-            if (!savedShapes.TryGetValue(shape, out var saved))
-                savedShapes.Add(shape, saved = (savedShapes.Count, [.. values.Select(value => value.Kind!)]));
-            string locals = string.Join(", ", values.Select(value => "ref " + value.Code));
-            return $"SavedFrames.Load{saved.Id}(await SavedFrames.Save{saved.Id}({saving}, {locals}), {locals})";
+                .Select(binding => (binding.Code, Type: TypeCode(binding.Type), Kind: FrameKind(binding.Type)!))
+                .Where(value => value.Kind is not null).ToArray());
+            int id = savedAwaits.Count - 1;
+            return $"\u0001{id}\u0001SourceActorFrame.{save}({arguments})\u0002{id}\u0002";
+        }
+
+        private void CompleteSavedAwaits(int start)
+        {
+            if (savedAwaits.Count == 0) return;
+            string body = System.Text.RegularExpressions.Regex.Replace(output.ToString(start, output.Length - start),
+                "([\u0001\u0002])([0-9]+)\\1", match =>
+                {
+                    bool opens = match.Value[0] == '\u0001';
+                    var values = savedAwaits[int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture)]
+                        .Where(value => !capturedLocals.Contains(value.Code)).ToArray();
+                    if (values.Length == 0) return opens ? "(await " : ").Done()";
+                    string shape = string.Join(", ", values.Select((value, at) => $"ref {value.Type} v{at}"));
+                    if (!savedShapes.TryGetValue(shape, out var saved))
+                        savedShapes.Add(shape, saved = (savedShapes.Count, [.. values.Select(value => value.Kind)]));
+                    string locals = string.Join(", ", values.Select(value => "ref " + value.Code));
+                    return opens ? $"SavedFrames.Load{saved.Id}(await SavedFrames.Save{saved.Id}(" : $", {locals}), {locals})";
+                });
+            output.Length = start;
+            output.Append(body);
         }
 
         // By parameter list: one pair of helpers for each combination of types.
