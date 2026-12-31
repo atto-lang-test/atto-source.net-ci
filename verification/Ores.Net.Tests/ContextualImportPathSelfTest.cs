@@ -15,6 +15,7 @@ internal static class ContextualImportPathSelfTest
             ("network.http", "super.config", "network.config"),
             ("network.http", "super.super.common", "common"),
             (null, "pkg.a.b.c.d.e.f.g", "a.b.c.d.e.f.g"),
+            (null, "pkg.bus.stop", "bus.stop"),
             ("network.http", "pkg.config", "config")
         };
         foreach (var c in accepted)

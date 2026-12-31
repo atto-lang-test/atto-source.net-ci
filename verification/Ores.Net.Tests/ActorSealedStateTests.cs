@@ -14,7 +14,7 @@ internal static class ActorSealedStateTests
           worker.send(4);
           val first = (await worker.outputs.next()).value.unwrap();
           stdio.stdout.write(first.value);
-          stop worker;
+          stop! worker;
           await worker.get_done();
           return;
         }
@@ -54,6 +54,18 @@ internal static class ActorSealedStateTests
         string plain = Swap(Block, "state { let int count: 3; }", "let int count = 3;");
         if (OresParser.TryEmitActorLifecycle(plain) != expected)
             throw new Exception("sealed state: a plain field and a state block emit different programs");
+
+        // Only `stop!` is reserved.
+        if (OresParser.TryEmitActorLifecycle(Block.Replace("worker.", "stop.")
+                .Replace("val worker ", "val stop ").Replace("stop! worker;", "stop! stop;")) is null)
+            throw new Exception("sealed state: an actor named stop was not recognised");
+        try
+        {
+            OresParser.TryEmitActorLifecycle(Swap(Block, "stop! worker;", "stop worker;"));
+            throw new Exception("sealed state: stop without its bang was accepted");
+        }
+        catch (FormatException error) when (error.Message.Contains("E_STOP_REQUIRES_BANG") &&
+            error.Message.Contains("'stop! worker'")) { }
 
         int refused = 0;
         foreach (string source in new[] { Block, plain })

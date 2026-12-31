@@ -16,7 +16,7 @@ pub fnc main(): int {
     let consumer = spawn Consumer();
     producer pipe consumer;
     producer.send(2);
-    stop producer;
-    stop consumer;
+    stop! producer;
+    stop! consumer;
     return 0;
 }
