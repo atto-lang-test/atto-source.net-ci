@@ -631,26 +631,15 @@ public static partial class OresStructuredParser
                 guardResult = null;
                 loopBreakFloor = priorLoopFloor;
             }
+            evaluatedEffects++;
             string lambda = $"({TypeCode(stateType)} {parameter.Code}) => {{\n{body}}}";
             string code = $"{CurrentActorMail().Code}.HandleState(actorState, {writable.ToString().ToLowerInvariant()}, {lambda})";
             return new Value(result, result.Owned ? Access.Owned : Access.Value, code, Writable: result.Owned);
         }
 
-        // Lower the checked physical suspension into a generated closure
-        // retaining only this invocation's owning locals. The runtime binds
-        // its continuation token to the same actor frame and reacquires a
-        // physical turn before executing the body. No guest closure is ever
-        // executed in a reactor publisher or on the CLR thread pool.
-        private void TimerContinuation(int indentation, string[] terminators)
+        // `10ms` or `2s`, as one token or two adjacent ones.
+        private long ReadDuration()
         {
-            if (inStateGuard || actorTimerAwait || actorTerminalAwait ||
-                scopes.Count != 1 || httpActors[method!.ActorKey!].Unary)
-                throw Error("ACTOR", "timer suspension requires a straight-line owning HTTP receive frame");
-            if (HasActiveLocalLoans || callLoans.Count != 0)
-                throw Error("BORROW", "actor receive cannot suspend with active loans");
-            Expect("await");
-            Expect("sleep");
-            Expect("(");
             Token amount = Current;
             string digits = amount.Text;
             string? unit = null;
@@ -676,6 +665,25 @@ public static partial class OresStructuredParser
                 delay *= 1000;
             }
             if (delay > 600_000) throw Error("TIME", "HTTP sleep exceeds timer budget");
+            return delay;
+        }
+
+        // Lower the checked physical suspension into a generated closure
+        // retaining only this invocation's owning locals. The runtime binds
+        // its continuation token to the same actor frame and reacquires a
+        // physical turn before executing the body. No guest closure is ever
+        // executed in a reactor publisher or on the CLR thread pool.
+        private void TimerContinuation(int indentation, string[] terminators)
+        {
+            if (inStateGuard || actorTimerAwait || actorTerminalAwait ||
+                scopes.Count != 1 || httpActors[method!.ActorKey!].Unary)
+                throw Error("ACTOR", "timer suspension requires a straight-line owning HTTP receive frame");
+            if (HasActiveLocalLoans || callLoans.Count != 0)
+                throw Error("BORROW", "actor receive cannot suspend with active loans");
+            Expect("await");
+            Expect("sleep");
+            Expect("(");
+            long delay = ReadDuration();
             Expect(")"); Expect(";");
             actorTimerAwait = true;
             string mail = CurrentActorMail().Code;
@@ -738,6 +746,10 @@ public static partial class OresStructuredParser
             return false;
         }
 
+        // Every source await ends a step of a general actor's receive.
+        private string AwaitStep(string task) =>
+            mailActorKeys.Count == 0 ? $"await {task}" : $"await SourceMailActorRef.AwaitStep({task})";
+
         private Value AwaitValue(Value future)
         {
             if (inStateGuard) throw Error("STATE", "state guard may not suspend");
@@ -756,7 +768,7 @@ public static partial class OresStructuredParser
                 borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
                 borrowObserver?.Suspend(Current.Offset);
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                    $"(await {future.Code}.JoinAsync())", Writable: result.Owned);
+                    $"({AwaitStep($"{future.Code}.JoinAsync()")})", Writable: result.Owned);
             }
             if (InStageActor)
             {
@@ -768,7 +780,7 @@ public static partial class OresStructuredParser
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
                     result.Void ? expression : $"({expression})", Writable: result.Owned);
             }
-            if (method.ActorKey is not null)
+            if (method.ActorKey is not null && !InMailActor)
             {
                 if (httpActors[method.ActorKey].GeneralAsync)
                 {
@@ -800,7 +812,7 @@ public static partial class OresStructuredParser
             borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
             borrowObserver?.Suspend(Current.Offset);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);
+                result.Void ? AwaitStep(future.Code) : $"({AwaitStep($"{future.Code}.TakeAsync()")})", Writable: result.Owned && !result.Shared);
         }
 
         private bool TryStatement(int indentation)

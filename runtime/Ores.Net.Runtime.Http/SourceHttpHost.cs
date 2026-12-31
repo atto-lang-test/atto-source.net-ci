@@ -31,6 +31,9 @@ public sealed class SourceHttpEnvironment
     private readonly Dictionary<(long Site, long Task), SourceSelectPlan> _staticSelections = [];
     private readonly List<SourceLocalActorRef> _localActors = [];
     private readonly List<SourceStageActorRef> _stageActors = [];
+    private readonly List<SourceMailActorRef> _mailActors = [];
+    private readonly SourceMailQuiescence _mailQuiescence = new();
+    private long _nextMailActor;
     private readonly List<ISourceChildTask> _childTasks = [];
     internal static readonly AsyncLocal<CancellationToken> TaskCancellation = new();
     internal static readonly AsyncLocal<long> TaskIdentity = new();
@@ -91,6 +94,11 @@ public sealed class SourceHttpEnvironment
                 }
             }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
             return terminated ? 143L : result;
+        }
+        catch (SourceActorFailureException failure)
+        {
+            await Console.Error.WriteLineAsync(failure.Message).ConfigureAwait(false);
+            return 2;
         }
         catch (ActorRuntime.WorkerTerminalFaultException failure)
         {
@@ -219,10 +227,15 @@ public sealed class SourceHttpEnvironment
         return terminated;
     }
 
+    internal const int MaximumSourceTasks = 4096;
+
     private static async Task<bool> RunHostedAsync(Func<Task> main, bool processIo, bool outboundHttp,
         bool tcpNetwork, bool sourceErrors, ActorRuntime runtime, SocketReadinessReactor reactor)
     {
-        using var scheduler = runtime.CreateHostContinuationScheduler(tcpNetwork ? 1024 : 32);
+        // Every admitted source task can become ready in the same turn, next
+        // to its scope's own completion. A smaller reservation would refuse a
+        // continuation after admission and strand that task.
+        using var scheduler = runtime.CreateHostContinuationScheduler(2 * MaximumSourceTasks + 32);
         using var outputScheduler = runtime.CreateHostContinuationScheduler(8192);
         await using var stdout = new SourceStdout(reactor, outputScheduler,
             maximumRecordBytes: processIo ? 1_048_577 : 65_536);
@@ -248,7 +261,15 @@ public sealed class SourceHttpEnvironment
         {
             SourceHttpEnvironment? prior = CurrentEnvironment.Value;
             CurrentEnvironment.Value = environment;
-            try { await main(); }
+            try
+            {
+                await main();
+                // A slot nobody spawned can never handle the mail it holds.
+                environment.DropReservedActors();
+                // Accepted mail is never dropped by a normal return. Work it
+                // sends is accepted too; only a termination signal cuts it off.
+                await Task.WhenAny(environment._mailQuiescence.WhenIdle(), signal.Task);
+            }
             catch (ChannelClosedException) when (Volatile.Read(ref environment._stopping) != 0) { }
             catch (OperationCanceledException) when (Volatile.Read(ref environment._stopping) != 0) { }
             finally
@@ -458,16 +479,19 @@ public sealed class SourceHttpEnvironment
     public static CancellationToken CurrentSourceCancellation() => TaskCancellation.Value.CanBeCanceled
         ? TaskCancellation.Value : CurrentProcess()._rootCancellation.Token;
 
-    private ActorRuntime.ActorWorkersSupervisor? SelectWorkers(bool supervised, int mailboxCapacity, bool stage)
+    private ActorRuntime.ActorWorkersSupervisor? SelectWorkers(bool supervised, int mailboxCapacity, bool stage,
+        SourceMailActorRef? parent = null)
     {
-        ActorRuntime.RequireHostPubSubAuthority("select a source actor supervisor");
+        // A general actor may spawn from its own running turn. Its child
+        // inherits the parent's supervisor and never gains a wider one.
+        if (parent is null) ActorRuntime.RequireHostPubSubAuthority("select a source actor supervisor");
         CurrentSourceCancellation().ThrowIfCancellationRequested();
         if (Volatile.Read(ref _stopping) != 0) throw new OperationCanceledException("Source root stopped");
-        if (_requireExplicitSupervisor && !supervised)
+        if (_requireExplicitSupervisor && !supervised && parent?.Workers is null)
             throw GuestResults.Throw(new GuestError("SpawnError", "E_SUPERVISOR_REQUIRED: explicit workers selection required"));
         if (mailboxCapacity < 0 || mailboxCapacity > (stage ? 1 : 64))
             throw GuestResults.Throw(new GuestError("SpawnError", "E_SPAWN_POLICY: invalid mailbox narrowing"));
-        return supervised ? _workers : null;
+        return supervised ? _workers : parent?.Workers;
     }
 
     private bool RetiredChild(Task done)
@@ -511,6 +535,75 @@ public sealed class SourceHttpEnvironment
         actor.Stop();
         await actor.GetDone();
         throw new OperationCanceledException("Source root stopped during actor admission");
+    }
+
+    /// <summary>Admits a general actor and returns before its start hook runs.
+    /// Mail sent meanwhile waits until the actor is ready.</summary>
+    public static SourceMailActorRef SpawnMailActor(ActorKind kind, string name, bool serial,
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0) =>
+        AdmitMailActor(kind, name, serial, factory, supervised, mailboxCapacity);
+
+    /// <summary>Gives out an actor's reference before the actor is spawned.</summary>
+    public static SourceMailActorSlot ReserveMailActor(ActorKind kind, string name, bool serial) =>
+        new(AdmitMailActor(kind, name, serial, null, false, 0));
+
+    private void DropReservedActors()
+    {
+        SourceMailActorRef[] actors;
+        lock (_mailActors) actors = _mailActors.ToArray();
+        foreach (SourceMailActorRef actor in actors) actor.DropReserved();
+    }
+
+    private static SourceMailActorRef AdmitMailActor(ActorKind kind, string name, bool serial,
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory, bool supervised, int mailboxCapacity)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        SourceMailActorRef? parent = SourceMailActorRef.Current;
+        ActorRuntime.ActorWorkersSupervisor? workers = environment.SelectWorkers(supervised, mailboxCapacity, stage: false, parent);
+        lock (environment._mailActors)
+        {
+            if (Volatile.Read(ref environment._stopping) != 0) throw new OperationCanceledException("Source root stopped");
+            environment._mailActors.RemoveAll(child => environment.RetiredChild(child.GetDone()));
+            try
+            {
+                var actor = SourceMailActorRef.Spawn(++environment._nextMailActor, environment._runtime, environment._scheduler,
+                    kind, name, serial, environment._mailQuiescence,
+                    message => _ = environment._stderr?.WriteLineAsync(message, default),
+                    environment.InProcessContext, factory, workers, mailboxCapacity, nested: parent is not null);
+                environment._mailActors.Add(actor);
+                return actor;
+            }
+            catch (InvalidOperationException failure) when (failure.Message.StartsWith("E_SPAWN_", StringComparison.Ordinal) ||
+                failure.Message.StartsWith("E_SUPERVISOR_", StringComparison.Ordinal))
+            {
+                throw GuestResults.Throw(new GuestError("SpawnError", failure.Message));
+            }
+        }
+    }
+
+    // Actor state stores a reference by its number, never by address.
+    internal static SourceMailActorRef MailActor(long id)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        lock (environment._mailActors)
+        {
+            // Numbers only grow, so the list stays sorted.
+            int low = 0, high = environment._mailActors.Count - 1;
+            while (low <= high)
+            {
+                int middle = (low + high) / 2;
+                SourceMailActorRef actor = environment._mailActors[middle];
+                if (actor.Id == id) return actor;
+                if (actor.Id < id) low = middle + 1; else high = middle - 1;
+            }
+            return SourceMailActorRef.Released();
+        }
+    }
+
+    public static async Task<SourceMailActorRef> ReadyAsync(SourceMailActorRef actor)
+    {
+        await actor.GetReady();
+        return actor;
     }
 
     public static SourceStageActorRef SpawnStageActor(Type input, Type output,
@@ -580,7 +673,7 @@ public sealed class SourceHttpEnvironment
                 }
                 CurrentSourceCancellation().ThrowIfCancellationRequested();
                 environment._childTasks.RemoveAll(task => task.TryRetireJoined());
-                if (environment._childTasks.Count >= 4096)
+                if (environment._childTasks.Count >= MaximumSourceTasks)
                     throw new InvalidOperationException("Source structured task scope exceeded its quota");
                 identity = checked(++environment._nextTaskIdentity);
                 SourceTaskHandle<T> Create()
@@ -618,13 +711,26 @@ public sealed class SourceHttpEnvironment
         ISourceChildTask[] tasks;
         SourceLocalActorRef[] actors;
         SourceStageActorRef[] stages;
+        SourceMailActorRef[] mailActors;
+        lock (_mailActors) mailActors = _mailActors.ToArray();
         lock (_stageActors) stages = _stageActors.ToArray();
         lock (_childTasks) tasks = _childTasks.ToArray();
         lock (_localActors) actors = _localActors.ToArray();
         foreach (ISourceChildTask task in tasks) task.Cancel();
         foreach (SourceStageActorRef stage in stages) stage.Stop();
         foreach (SourceLocalActorRef actor in actors) actor.Stop();
-        try { await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))); }
+        try
+        {
+            // Reverse registration order: a child ends before the actor that
+            // spawned it. A failed actor still reports below.
+            foreach (SourceMailActorRef actor in mailActors.Reverse())
+            {
+                actor.Stop();
+                await Task.WhenAny(actor.GetDone());
+            }
+            await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))
+                .Concat(mailActors.Select(actor => actor.GetDone())));
+        }
         finally
         {
             try { await Task.WhenAll(tasks.Select(task => task.RetireAsync())); }
