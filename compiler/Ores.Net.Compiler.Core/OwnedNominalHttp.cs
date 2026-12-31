@@ -768,7 +768,7 @@ public static partial class OresStructuredParser
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
                     result.Void ? expression : $"({expression})", Writable: result.Owned);
             }
-            if (method.ActorKey is not null)
+            if (method.ActorKey is not null && !InMailActor)
             {
                 if (httpActors[method.ActorKey].GeneralAsync)
                 {

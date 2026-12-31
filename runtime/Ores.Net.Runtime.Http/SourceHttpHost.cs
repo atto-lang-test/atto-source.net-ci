@@ -33,6 +33,7 @@ public sealed class SourceHttpEnvironment
     private readonly List<SourceStageActorRef> _stageActors = [];
     private readonly List<SourceMailActorRef> _mailActors = [];
     private readonly SourceMailQuiescence _mailQuiescence = new();
+    private long _nextMailActor;
     private readonly List<ISourceChildTask> _childTasks = [];
     internal static readonly AsyncLocal<CancellationToken> TaskCancellation = new();
     internal static readonly AsyncLocal<long> TaskIdentity = new();
@@ -534,7 +535,7 @@ public sealed class SourceHttpEnvironment
     /// <summary>Admits a general actor and returns before its start hook runs.
     /// Mail sent meanwhile waits until the actor is ready.</summary>
     public static SourceMailActorRef SpawnMailActor(ActorKind kind, string name, bool serial,
-        Func<SourceLocalActorContext, SourceMailActorBehavior> factory, bool supervised = false, int mailboxCapacity = 0)
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0)
     {
         SourceHttpEnvironment environment = CurrentProcess();
         ActorRuntime.ActorWorkersSupervisor? workers = environment.SelectWorkers(supervised, mailboxCapacity, stage: false);
@@ -544,18 +545,10 @@ public sealed class SourceHttpEnvironment
             environment._mailActors.RemoveAll(child => environment.RetiredChild(child.GetDone()));
             try
             {
-                var actor = SourceMailActorRef.Spawn(environment._runtime, environment._scheduler, kind, name, serial,
-                    environment._mailQuiescence, message => _ = environment._stderr?.WriteLineAsync(message, default),
-                    context =>
-                    {
-                        SourceMailActorBehavior behavior = environment.InProcessContext(() => factory(context));
-                        return behavior with
-                        {
-                            Receive = mail => environment.InProcessContext(() => behavior.Receive(mail)),
-                            TearDown = behavior.TearDown is null ? null
-                                : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; })
-                        };
-                    }, workers, mailboxCapacity);
+                var actor = SourceMailActorRef.Spawn(++environment._nextMailActor, environment._runtime, environment._scheduler,
+                    kind, name, serial, environment._mailQuiescence,
+                    message => _ = environment._stderr?.WriteLineAsync(message, default),
+                    environment.InProcessContext, factory, workers, mailboxCapacity);
                 environment._mailActors.Add(actor);
                 return actor;
             }
@@ -565,6 +558,14 @@ public sealed class SourceHttpEnvironment
                 throw GuestResults.Throw(new GuestError("SpawnError", failure.Message));
             }
         }
+    }
+
+    // Actor state stores a reference by its number, never by address.
+    internal static SourceMailActorRef MailActor(long id)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        lock (environment._mailActors)
+            return environment._mailActors.Find(actor => actor.Id == id) ?? SourceMailActorRef.Released();
     }
 
     public static async Task<SourceMailActorRef> ReadyAsync(SourceMailActorRef actor)

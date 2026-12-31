@@ -85,6 +85,9 @@ public abstract class SourceActorState
         Store(field, value, Initialized);
     }
 
+    protected SourceMailActorRef ReadActor(int field) => SourceHttpEnvironment.MailActor(Cell(field).Value);
+    protected void WriteActor(int field, SourceMailActorRef value) => WriteInt(field, value.Id);
+
     protected string ReadText(int field)
     {
         var (length, flags) = Cell(field);

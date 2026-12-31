@@ -11,7 +11,8 @@ public static partial class OresStructuredParser
         private sealed record LocalActor(string Key, string Unit, bool Public, bool Isolated, bool Unary,
             IReadOnlyDictionary<NominalType, NominalType> Contracts, Class? State, Method? Init,
             Method Receive, Method? TearDown, IReadOnlyDictionary<string, Method> Helpers,
-            NominalType? StageInput = null, NominalType? StageOutput = null);
+            NominalType? StageInput = null, NominalType? StageOutput = null,
+            NominalType? Mail = null, bool Serial = false);
         private readonly Dictionary<string, LocalActor> localActors = new(StringComparer.Ordinal);
         private bool usesLocalActors, usesTasks;
         private int taskCaptureScope = -1;
@@ -221,8 +222,16 @@ public static partial class OresStructuredParser
             return (selected, mailboxCapacity);
         }
 
-        private Value ReadLocalSpawn()
+        private Value ReadLocalSpawn(bool awaitOperand)
         {
+            int spawned = index;
+            if (NominalName() is var general && localActors.TryGetValue(general, out LocalActor? mailActor) && mailActor.Mail is not null)
+            {
+                if (mailActor.Unit != currentScope.Unit.Identity && !mailActor.Public)
+                    throw Error("ACTOR", "private actor " + general);
+                return ReadMailSpawn(mailActor, awaitOperand);
+            }
+            index = spawned;
             if (!method!.Suspend || method.ActorKey is not null || inStateGuard)
                 throw Error("EFFECT", "actor spawn requires an admitted root suspension scope");
             string key = NominalName();
@@ -285,13 +294,14 @@ public static partial class OresStructuredParser
         }
 
         private bool IsLocalActorNativeType(NominalType type) => type.ActorReference || type == RequestErrorType ||
-            type.Name == "TaskFuture" || InLocalActor && (type == ActorSelf || type.Name == "ActorMail");
+            type == SendAckType || type == SendErrorType || type.Name == "TaskFuture" || InLocalActor && (type == ActorSelf || type.Name == "ActorMail");
 
         private Value LocalActorMember(Value receiver, string member)
         {
             if (receiver.Type.ActorReference)
             {
                 LocalActor actor = localActors[receiver.Type.Name["ActorRef:".Length..]];
+                if (actor.Mail is not null) return MailActorReferenceMember(receiver, actor, member);
                 if (member == "get_done")
                 {
                     Expect("("); Expect(")");
@@ -315,6 +325,9 @@ public static partial class OresStructuredParser
                     "code" => new Value(Int, Access.Value, receiver.Code + ".Code"),
                     _ => throw Error("TYPE", "unknown RequestError property")
                 };
+            if (receiver.Type == SendAckType && member == "sequence" || receiver.Type == SendErrorType && member is "code" or "message")
+                return new Value(member == "message" ? Text : Int, Access.Value,
+                    receiver.Code + (member == "message" ? ".Message" : member == "code" ? ".Code" : ".Sequence"));
             if (receiver.Type.Name == "TaskFuture")
             {
                 Expect("("); Expect(")");
@@ -323,22 +336,25 @@ public static partial class OresStructuredParser
                     receiver.Code + ".GetReady()", Writable: true);
                 throw Error("TASK", "unknown TaskFuture operation " + member);
             }
+            if (receiver.Type == ActorSelf && InMailActor) return MailActorSelfMember(member);
             if (receiver.Type == ActorSelf && member == "handle_state") return StateGuard();
             if (receiver.Type.Name == "ActorMail")
             {
                 LocalActor actor = localActors[method!.ActorKey!];
+                if (member == "sequence" && actor.Mail is not null)
+                    return new Value(Int, Access.Value, receiver.Code + ".Sequence");
                 if (member == "value")
                 {
                     NominalType request = receiver.Type.Argument!;
                     if (request.Name == "Union") throw Error("ACTOR", "union mail requires nominal request narrowing");
                     return new Value(request, request.Copy ? Access.Value : Access.Borrow,
                         $"{receiver.Code}.Value<{TypeCode(request)}>()", receiver.Binding, Path: ".value",
-                        MoveCode: actor.StageInput is not null && request.Owned
+                        MoveCode: (actor.StageInput ?? actor.Mail) is not null && request.Owned
                             ? $"{receiver.Code}.TakeValue<{TypeCode(request)}>()" : null);
                 }
                 if (member == "respond_with")
                 {
-                    if (actor.StageInput is not null || actor.Unary || actor.Contracts.Count != 1 && narrowedReply is null)
+                    if (actor.Mail is not null || actor.StageInput is not null || actor.Unary || actor.Contracts.Count != 1 && narrowedReply is null)
                         throw Error("ACTOR", "reply requires the narrowed request in an ordinary receive");
                     NominalType reply = narrowedReply ?? actor.Contracts.Values.Single();
                     string args = Arguments([new Parameter("reply", reply, reply.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)]);
@@ -357,6 +373,16 @@ public static partial class OresStructuredParser
             string state = actor.State is null ? "" : "actorState, ";
             string context = CurrentActorMail().Code;
             string code = $"{CallableCode(helper)}({state}{args}{(args.Length == 0 ? "" : ", ")}{context})";
+            if (actor.Mail is not null && (helper.Suspend || parksForOutput.Contains(helper)))
+            {
+                if (HasActiveLocalLoans || callLoans.Count != 0)
+                    throw Error("BORROW", "suspending actor method cannot retain an active loan");
+                if (helper.Suspend)
+                    return new Value(new NominalType("Future", helper.Result), Access.Owned,
+                        helper.Result.Void ? code : FutureExpression(helper.Result, code), Writable: true);
+                code = $"await SourceHttpEnvironment.Await({code}, null)";
+                if (!helper.Result.Void) code = "(" + code + ")";
+            }
             return new Value(helper.Result, helper.Result.Owned ? Access.Owned : Access.Value, code, Writable: helper.Result.Owned);
         }
 

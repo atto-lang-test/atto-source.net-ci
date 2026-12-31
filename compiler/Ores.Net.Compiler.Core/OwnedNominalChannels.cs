@@ -51,6 +51,7 @@ public static partial class OresStructuredParser
         {
             if (Take("<")) { Expect("void"); Expect(">"); }
             Value outcome = Expression();
+            if (outcome.Type.Result) return ReadResultMatch(outcome, indentation);
             if (outcome.Type.Name != "TryWriteResult")
                 throw Error("MATCH", "channel probe match requires TryWriteResult");
             outcome = ConsumeIntrinsicReceiver(outcome);

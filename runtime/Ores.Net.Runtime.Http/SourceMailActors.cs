@@ -3,13 +3,12 @@ using System.Text;
 
 namespace Ores.Net.Runtime.Http;
 
-public readonly record struct SourceSendAck(long Sequence);
+public sealed record SourceSendAck(long Sequence);
 public sealed record SourceSendError(long Code, string Message);
 
-/// <summary>State is null for a stateless actor. An actor whose state cannot be
-/// restored after a failure is never restarted; it ends with that failure.</summary>
-public sealed record SourceMailActorBehavior(Func<SourceMail, Task> Receive, SourceActorState? State, bool Restartable,
-    Action<SourceLocalActorContext>? TearDown = null);
+/// <summary>State is null for a stateless actor.</summary>
+public sealed record SourceMailActorBehavior(Func<SourceMail, Task> RunReceive, SourceActorState? State,
+    Func<SourceLocalActorContext, Task>? TearDown = null);
 
 public sealed class SourceActorFailureException(string message, Exception inner) : Exception(message, inner);
 
@@ -17,13 +16,20 @@ public sealed class SourceActorFailureException(string message, Exception inner)
 /// segment runs as a separate physical turn of the owning actor.</summary>
 public sealed class SourceMail : SourceLocalActorContext
 {
-    private readonly object _payload;
+    private object? _payload;
     public long Sequence { get; }
     internal SourceMail(ActorContext actor, long sequence, object payload) : base(actor)
     { Sequence = sequence; _payload = payload; }
 
+    public bool Is<T>() => _payload is T;
     public T Value<T>() => _payload is T value ? value :
-        throw new InvalidOperationException("Actor mail has a different message type");
+        throw new InvalidOperationException("Actor mail has a different message type or was already taken");
+    public T TakeValue<T>()
+    {
+        T value = Value<T>();
+        _payload = null;
+        return value;
+    }
 }
 
 /// <summary>Counts accepted messages until their receive finishes. Work a
@@ -65,18 +71,26 @@ public sealed class SourceMailActorRef
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
     private readonly string _name;
-    private readonly Func<SourceLocalActorContext, SourceMailActorBehavior> _factory;
+    private readonly Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> _factory;
     private readonly SourceMailQuiescence _quiescence;
     private readonly Action<string> _report;
+    private readonly Func<Func<Task>, Task> _enter;
     private readonly int _capacity, _maximumLive;
     private readonly CancellationTokenSource _ending = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Dictionary<long, object> _objects = [];
-    private readonly Dictionary<long, (ReceiveScheduler Scheduler, Task Task)> _resumes = [];
+    private readonly Dictionary<long, (Frame Scheduler, Task Task)> _resumes = [];
     // Turn-confined: messages held back while the live-receive limit is reached.
     private readonly Queue<(long Sequence, object Payload)> _deferred = [];
-    private readonly HashSet<ReceiveScheduler> _live = [];
+    private readonly HashSet<Frame> _live = [];
+    // Resumptions held back while another frame must not be interleaved.
+    private readonly Queue<(Frame Scheduler, Task Task)> _heldResumes = [];
+    // The start or tear_down hook runs alone. A frame waiting for its own
+    // implicit output keeps the turn: source order shows no suspension there.
+    private Frame? _exclusive, _holder;
+    private object[]? _stored;
+    private bool _pumpPosted, _stopRequested;
     private readonly Queue<long> _failures = [];
     private ActorRef _actor;
     private SourceMailActorBehavior? _behavior;
@@ -86,20 +100,32 @@ public sealed class SourceMailActorRef
     private bool _stopping, _stopPosted, _ended;
 
     private SourceMailActorRef(ActorRuntime runtime, string name, int maximumLive, int capacity,
-        SourceMailQuiescence quiescence, Action<string> report,
-        Func<SourceLocalActorContext, SourceMailActorBehavior> factory)
+        SourceMailQuiescence quiescence, Action<string> report, Func<Func<Task>, Task> enter,
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory)
     {
         _runtime = runtime; _name = name; _maximumLive = maximumLive; _capacity = capacity;
-        _quiescence = quiescence; _report = report; _factory = factory;
+        _quiescence = quiescence; _report = report; _enter = enter; _factory = factory;
     }
 
-    internal static SourceMailActorRef Spawn(ActorRuntime runtime, HostContinuationScheduler scheduler, ActorKind kind,
-        string name, bool serial, SourceMailQuiescence quiescence, Action<string> report,
-        Func<SourceLocalActorContext, SourceMailActorBehavior> factory,
+    internal long Id { get; private init; }
+
+    // Stands in for an actor whose record was already released.
+    internal static SourceMailActorRef Released()
+    {
+        var actor = new SourceMailActorRef(null!, "released", 1, 1, new(), _ => { }, null!, null!) { _ended = true, _stopping = true };
+        actor._ready.TrySetException(new InvalidOperationException("Actor has ended"));
+        _ = actor._ready.Task.Exception;
+        actor._done.TrySetResult();
+        return actor;
+    }
+
+    internal static SourceMailActorRef Spawn(long id, ActorRuntime runtime, HostContinuationScheduler scheduler, ActorKind kind,
+        string name, bool serial, SourceMailQuiescence quiescence, Action<string> report, Func<Func<Task>, Task> enter,
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory,
         ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0)
     {
         var actor = new SourceMailActorRef(runtime, name, serial ? 1 : MaximumLiveReceives,
-            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, factory);
+            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory) { Id = id };
         // The DATA bound is enforced here. The runtime mailbox stays wider so
         // full DATA can never refuse a resumption or a stop.
         actor._actor = workers is not null ? runtime.SpawnUnderWorkers(workers, kind, actor.Dispatch)
@@ -177,17 +203,16 @@ public sealed class SourceMailActorRef
             case Token.Start: Start(context); return;
             case Token.Pump: Pump(context); return;
             case Token.Stop:
-                if (_ended) return;
-                try { _behavior?.TearDown?.Invoke(new SourceLocalActorContext(context)); }
-                catch (Exception failure) { _failure = failure; }
-                End(context);
+                _stopRequested = true;
+                if (_exclusive is null) BeginTearDown(context);
                 return;
             case Token.Resume:
             {
-                (ReceiveScheduler Scheduler, Task Task) resume;
+                (Frame Scheduler, Task Task) resume;
                 lock (_gate)
                     if (!_resumes.Remove(BinaryPrimitives.ReadInt64LittleEndian(bytes[1..]), out resume)) return;
-                Run(context, resume.Scheduler, resume.Task);
+                if (_holder is not null && _holder != resume.Scheduler) _heldResumes.Enqueue(resume);
+                else Run(context, resume.Scheduler, resume.Task);
                 return;
             }
         }
@@ -205,73 +230,127 @@ public sealed class SourceMailActorRef
             };
         }
         if (payload is null) throw new InvalidOperationException("Actor mail lost its payload");
-        if (_live.Count >= _maximumLive || _deferred.Count != 0) _deferred.Enqueue((sequence, payload));
+        if (!CanBegin || _deferred.Count != 0 || _heldResumes.Count != 0) _deferred.Enqueue((sequence, payload));
         else Begin(context, sequence, payload);
     }
 
+    private bool CanBegin => _exclusive is null && _holder is null && _behavior is not null && _live.Count < _maximumLive;
+
     private void Start(ActorContext context)
     {
-        try
+        var start = new SourceLocalActorContext(context);
+        BeginExclusive(context, start, async () => _behavior = await _factory(start), Started);
+    }
+
+    private void Started(ActorContext context)
+    {
+        if (_behavior!.State is { } state)
         {
-            _behavior = _factory(new SourceLocalActorContext(context));
-            if (_behavior.State is { } state) { state.Commit(); state.TurnScoped = true; }
-            context.StageHostReply(() => _ready.TrySetResult(),
-                () => _ready.TrySetException(new InvalidOperationException("Actor " + _name + " start was discarded")));
+            state.TurnScoped = true;
+            if (_stored is not null) state.ImportCommitted(context, _stored);
+            state.Commit();
         }
-        catch (Exception failure)
-        {
-            // A failed start settles READY and DONE; it is never restarted.
-            _failure = failure;
-            _ready.TrySetException(new SourceActorFailureException("actor " + _name + " failed to start: " + failure.Message, failure));
-            End(context);
-        }
+        _stored = null;
+        context.StageHostReply(() => _ready.TrySetResult(),
+            () => _ready.TrySetException(new InvalidOperationException("Actor " + _name + " start was discarded")));
+        if (_stopRequested) BeginTearDown(context);
+    }
+
+    private void BeginTearDown(ActorContext context)
+    {
+        if (_ended) return;
+        if (_behavior?.TearDown is not { } hook) { End(context); return; }
+        var teardown = new SourceLocalActorContext(context);
+        BeginExclusive(context, teardown, () => hook(teardown), End);
+    }
+
+    private void BeginExclusive(ActorContext context, SourceLocalActorContext frameContext, Func<Task> body,
+        Action<ActorContext> completed)
+    {
+        var frame = new Frame(this, frameContext, completed);
+        _exclusive = frame;
+        Begin(context, frame, body);
     }
 
     private void Begin(ActorContext context, long sequence, object payload)
     {
         lock (_gate) --_queued;
-        var receive = new ReceiveScheduler(this, new SourceMail(context, sequence, payload));
-        _live.Add(receive);
-        SourceMailActorBehavior behavior = _behavior ?? throw new InvalidOperationException("Actor is not started");
-        CancellationToken prior = SourceHttpEnvironment.TaskCancellation.Value;
-        SourceHttpEnvironment.TaskCancellation.Value = _ending.Token;
-        Task<Task> entry;
-        try { entry = new Task<Task>(() => behavior.Receive(receive.Mail), CancellationToken.None, TaskCreationOptions.DenyChildAttach); }
-        finally { SourceHttpEnvironment.TaskCancellation.Value = prior; }
-        receive.Entry = entry;
-        Run(context, receive, entry);
+        var mail = new SourceMail(context, sequence, payload);
+        var frame = new Frame(this, mail, null);
+        _live.Add(frame);
+        SourceMailActorBehavior behavior = _behavior!;
+        Begin(context, frame, () => behavior.RunReceive(mail));
     }
 
-    private void Run(ActorContext context, ReceiveScheduler receive, Task segment)
+    private void Begin(ActorContext context, Frame frame, Func<Task> body)
     {
-        if (_ended || !_live.Contains(receive)) return;
-        receive.RunTurn(context, segment);
-        Task outcome = receive.Entry.IsCompletedSuccessfully ? receive.Entry.Result : receive.Entry;
+        CancellationToken prior = SourceHttpEnvironment.TaskCancellation.Value;
+        SourceHttpEnvironment.TaskCancellation.Value = _ending.Token;
+        try { frame.Entry = new Task(() => frame.Body = _enter(body), CancellationToken.None, TaskCreationOptions.DenyChildAttach); }
+        finally { SourceHttpEnvironment.TaskCancellation.Value = prior; }
+        Run(context, frame, frame.Entry);
+    }
+
+    private void Run(ActorContext context, Frame frame, Task segment)
+    {
+        if (_ended || frame.Retired) return;
+        if (_holder == frame) _holder = null;
+        frame.RunTurn(context, segment);
+        Task outcome = frame.Body ?? frame.Entry;
         if (outcome.IsFaulted || outcome.IsCanceled)
         {
-            Fail(context, outcome.Exception?.InnerException ?? new OperationCanceledException("receive was cancelled"));
+            Exception failure = outcome.Exception?.InnerException ?? new OperationCanceledException("actor turn was cancelled");
+            if (frame.Completed is null) Fail(context, failure);
+            else FailHook(context, frame, failure);
             return;
         }
-        // Each finished turn is a commit point, including one that suspends.
-        _behavior!.State?.Commit();
-        if (!outcome.IsCompleted) return;
-        _live.Remove(receive);
-        Settle(1);
+        if (outcome.IsCompleted)
+        {
+            frame.Retired = true;
+            if (_holder == frame) _holder = null;
+            _behavior?.State?.Commit();
+            if (frame.Completed is { } completed)
+            {
+                _exclusive = null;
+                completed(context);
+            }
+            else
+            {
+                _live.Remove(frame);
+                Settle(1);
+            }
+        }
+        // An explicit suspension is a commit point; held output is not.
+        else if (_holder != frame) _behavior?.State?.Commit();
         SchedulePump();
+    }
+
+    private void FailHook(ActorContext context, Frame frame, Exception failure)
+    {
+        // A failed start settles READY and DONE; it is never restarted.
+        _failure = failure;
+        frame.Retired = true;
+        _ready.TrySetException(new SourceActorFailureException("actor " + _name + " failed to start: " + failure.Message, failure));
+        _ = _ready.Task.Exception;
+        End(context);
     }
 
     private void SchedulePump()
     {
-        if (_deferred.Count == 0) return;
+        if (_ended || _pumpPosted || _holder is not null ||
+            _heldResumes.Count == 0 && (_deferred.Count == 0 || !CanBegin)) return;
+        _pumpPosted = true;
         try { _runtime.PostHostMessage(_actor, [(byte)Token.Pump]); }
-        catch (InvalidOperationException) { }
+        catch (InvalidOperationException) { _pumpPosted = false; }
     }
 
     private void Pump(ActorContext context)
     {
-        if (_ended || _live.Count >= _maximumLive || !_deferred.TryDequeue(out var next)) return;
-        Begin(context, next.Sequence, next.Payload);
-        if (_live.Count < _maximumLive) SchedulePump();
+        _pumpPosted = false;
+        if (_ended || _holder is not null) return;
+        if (_heldResumes.TryDequeue(out var held)) Run(context, held.Scheduler, held.Task);
+        else if (CanBegin && _deferred.TryDequeue(out var next)) Begin(context, next.Sequence, next.Payload);
+        SchedulePump();
     }
 
     private void Settle(int receives)
@@ -292,12 +371,14 @@ public sealed class SourceMailActorRef
         while (_failures.TryPeek(out long oldest) && now - oldest > RestartWindow) _failures.Dequeue();
         _failures.Enqueue(now);
         int abandoned = _live.Count;
+        foreach (Frame frame in _live) frame.Retired = true;
         lock (_gate)
             foreach (long resume in _resumes.Keys.ToArray())
-                if (_live.Contains(_resumes[resume].Scheduler)) _resumes.Remove(resume);
+                if (_resumes[resume].Scheduler.Retired) _resumes.Remove(resume);
         _live.Clear();
-        SourceMailActorBehavior behavior = _behavior!;
-        if (!behavior.Restartable || _failures.Count > MaximumRestarts)
+        _heldResumes.Clear();
+        _holder = null;
+        if (_failures.Count > MaximumRestarts)
         {
             _failure = failure;
             _report("actor " + _name + " ended after a failure: " + failure.Message);
@@ -305,27 +386,12 @@ public sealed class SourceMailActorRef
             return;
         }
         _report("actor " + _name + " restarted after a failure: " + failure.Message);
-        try
-        {
-            object[]? stored = behavior.State?.ExportCommitted(context);
-            behavior.State?.Release(context);
-            _behavior = _factory(new SourceLocalActorContext(context));
-            if (_behavior.State is { } state)
-            {
-                state.Commit();
-                state.TurnScoped = true;
-                state.ImportCommitted(context, stored!);
-            }
-        }
-        catch (Exception restart)
-        {
-            _failure = restart;
-            _report("actor " + _name + " could not restart: " + restart.Message);
-            End(context);
-            return;
-        }
+        SourceActorState? state = _behavior!.State;
+        _stored = state?.ExportCommitted(context);
+        state?.Release(context);
+        _behavior = null;
         Settle(abandoned);
-        SchedulePump();
+        Start(context);
     }
 
     private void End(ActorContext context)
@@ -341,6 +407,8 @@ public sealed class SourceMailActorRef
             _resumes.Clear();
         }
         _deferred.Clear();
+        _heldResumes.Clear();
+        foreach (Frame frame in _live) frame.Retired = true;
         _live.Clear();
         _ending.Cancel();
         _quiescence.Release(abandoned);
@@ -372,23 +440,35 @@ public sealed class SourceMailActorRef
         _behavior = null;
     }
 
-    /// <summary>One live receive. C# captures this scheduler at each await, so
-    /// a timer or I/O completion can only post a resumption to the mailbox.</summary>
-    private sealed class ReceiveScheduler(SourceMailActorRef owner, SourceMail mail) : TaskScheduler
+    // Called where generated code waits for output the source did not await.
+    internal static void HoldCurrentTurn()
     {
-        [ThreadStatic] private static ReceiveScheduler? s_running;
-        internal SourceMail Mail { get; } = mail;
-        internal Task<Task> Entry { get; set; } = null!;
+        if (TaskScheduler.Current is Frame frame) frame.Hold();
+    }
 
-        internal void RunTurn(ActorContext context, Task segment)
+    /// <summary>One live receive or lifecycle hook. C# captures this scheduler
+    /// at each await, so a timer or I/O completion can only post a resumption
+    /// to the mailbox.</summary>
+    private sealed class Frame(SourceMailActorRef owner, SourceLocalActorContext context,
+        Action<ActorContext>? completed) : TaskScheduler
+    {
+        [ThreadStatic] private static Frame? s_running;
+        internal Action<ActorContext>? Completed { get; } = completed;
+        internal Task Entry { get; set; } = null!;
+        internal Task? Body { get; set; }
+        internal bool Retired { get; set; }
+
+        internal void Hold() { if (s_running == this) owner._holder = this; }
+
+        internal void RunTurn(ActorContext turn, Task segment)
         {
-            ReceiveScheduler? prior = s_running;
+            Frame? prior = s_running;
             s_running = this;
-            Mail.Actor = context;
+            context.Actor = turn;
             try
             {
                 if (segment == Entry) segment.RunSynchronously(this);
-                else if (!TryExecuteTask(segment)) throw new InvalidOperationException("Receive segment already ran");
+                else if (!TryExecuteTask(segment)) throw new InvalidOperationException("Actor segment already ran");
             }
             finally { s_running = prior; }
         }

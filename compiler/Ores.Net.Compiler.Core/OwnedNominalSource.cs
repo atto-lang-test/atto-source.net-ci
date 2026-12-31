@@ -136,6 +136,7 @@ public static partial class OresStructuredParser
             internal bool Public { get; } = isPublic;
             internal bool Interface { get; } = interfaceType;
             internal bool ActorState { get; } = actorState;
+            internal bool NativeState { get; init; }
             internal List<Field> Fields { get; } = [];
             internal List<Method> Constructors { get; } = [];
             internal List<NominalType> Interfaces { get; } = [];
@@ -280,7 +281,7 @@ public static partial class OresStructuredParser
             if (Take("ActorRef"))
             {
                 Expect("<"); string actor = NominalName(); Expect(">");
-                if (!localActors.ContainsKey(actor)) throw Error("ACTOR", "unknown typed actor reference " + actor);
+                if (!localActors.ContainsKey(actor) && !mailActorKeys.Contains(actor)) throw Error("ACTOR", "unknown typed actor reference " + actor);
                 return LocalActorReference(actor);
             }
             if (Current.Text is "Array" or "Option" or "Result" or "Future" or "TaskFuture" or "ActorMail" or "UnaryRequest" or "Channel" or "TryWriteResult")
@@ -311,6 +312,8 @@ public static partial class OresStructuredParser
                 Expect(">");
                 return new NominalType("Shared", new NominalType(target));
             }
+            if (Current.Text is "Ack" or "SendError" && mailActorKeys.Count != 0 && !classes.ContainsKey(currentScope.Canonical(Current.Text)))
+                return Take("Ack") ? SendAckType : Take("SendError") ? SendErrorType : throw Error("TYPE", "send result type");
             return new NominalType(NominalName());
         }
 
@@ -334,7 +337,10 @@ public static partial class OresStructuredParser
             { Name: "Error", Argument: null } => "Ores.Net.Runtime.GuestError",
             { Name: "IoError", Argument: null } => "Ores.Net.Runtime.Http.SourceIoError",
             { Name: "RequestError" } => "SourceRequestError",
+            { Name: "$SendAck" } => "SourceSendAck",
+            { Name: "$SendError" } => "SourceSendError",
             { Name: var name } when name.StartsWith("ActorRef:", StringComparison.Ordinal) =>
+                mailActorKeys.Contains(name["ActorRef:".Length..]) ? "SourceMailActorRef" :
                 IsStageActor(name["ActorRef:".Length..]) ? "SourceStageActorRef" : "SourceLocalActorRef",
             { Name: "UnaryRequest", Argument: { } payload } => $"IGuestUnaryRequest<{TypeCode(payload)}>",
             { Name: "ActorPipeGraph" } => "SourceActorPipeGraph",
@@ -372,6 +378,7 @@ public static partial class OresStructuredParser
             { Name: "HttpHandler" } => "SourceHttpHandler",
             { Name: "HttpServer" } => "SourceHttpListener",
             { Name: "HttpResponse" } => "ActorHttpResponse",
+            { Name: "ActorMail" } when InMailActor => "SourceMail",
             { Name: "ActorMail" } when InStageActor => "SourceStageMail",
             { Name: "ActorMail", Argument: { Name: "HttpRequest" } } => "SourceUnaryHttpMail",
             { Name: "HttpRequest" } => "SourceUnaryHttpRequest",
@@ -384,7 +391,7 @@ public static partial class OresStructuredParser
         {
             if (IsStreamType(type)) { if (type.Argument is { } payload) ValidateType(payload); usesProcessIo = true; return; }
             if (type.Channel || type.Name == "TryWriteResult") { ValidateType(type.Argument!); usesProcessIo = true; return; }
-            if (type.Copy || type == ErrorValue || allowVoid && type.Void) return;
+            if (type.Copy || type == ErrorValue || type == SendAckType || type == SendErrorType || allowVoid && type.Void) return;
             if (type == IoErrorValue)
             {
                 usesProcessIo = true;
@@ -700,6 +707,7 @@ public static partial class OresStructuredParser
                 .Concat(classes.Values.SelectMany(owner => owner.Constructors))
                 .Concat(httpActors.Values.SelectMany(actor => actor.Helpers.Values.Append(actor.Receive)
                     .Concat(actor.OnStart is { } hook ? [hook] : Array.Empty<Method>())))
+                .Concat(MailActorMethods())
                 .Where(declaration => !declaration.SignatureOnly).ToArray();
             IEnumerable<Method> ResolveCandidates(Method declaration, int at)
             {
@@ -730,10 +738,12 @@ public static partial class OresStructuredParser
                     return functionsAndMethods.Where(candidate => candidate.Owner is not null &&
                             candidate.Name == symbol && (candidate.Unit == declaration.Unit ||
                                 scope.Imports.Values.Any(imported => imported.TargetIdentity == candidate.Unit)))
-                        .Concat(declaration.ActorKey is { } key && httpActors[key].Helpers.TryGetValue(symbol, out Method? helper)
+                        .Concat(declaration.ActorKey is { } key && ActorHelpers(key).TryGetValue(symbol, out Method? helper)
                             ? [helper] : Array.Empty<Method>());
                 }
                 if (functions.TryGetValue(scope.Canonical(symbol), out Method? local)) return [local];
+                if (declaration.ActorKey is { } mailKey && mailActorKeys.Contains(mailKey) &&
+                    ActorHelpers(mailKey).TryGetValue(symbol, out Method? mailHelper)) return [mailHelper];
                 if (scope.Imports.TryGetValue(symbol, out var importedFunctionBinding) &&
                     importedFunctionBinding.Import.Kind == "fnc")
                 {
@@ -778,11 +788,15 @@ public static partial class OresStructuredParser
                 throw Error("EFFECT", "constructor output requires initialization continuation authority");
         }
 
-        private string ContextMailCode() => method!.ActorKey is not null
+        private IReadOnlyDictionary<string, Method> ActorHelpers(string key) =>
+            localActors.TryGetValue(key, out LocalActor? local) ? local.Helpers : httpActors[key].Helpers;
+
+        private string ContextMailCode() => InMailActor ? "null" : method!.ActorKey is not null
             ? CurrentActorMail().Code : parksForOutput.Contains(method) ? "__source_mail" : "null";
 
         private void ReadDeclarations(bool allowLibrary)
         {
+            DiscoverMailActors();
             foreach (SourceScope scope in sourceScopes)
             {
                 SwitchScope(scope);
@@ -815,14 +829,23 @@ public static partial class OresStructuredParser
                 while (Current.Text.Length != 0 && (!module || Current.Text != "end"))
                 {
                     bool isPublic = Take("pub");
-                    if (Take("define"))
+                    if (Take("declare")) ReadForwardActor();
+                    else if (Current.Text is "mtd" || Current.Text is "susp" or "suspends" && tokens[index + 1].Text == "mtd")
+                    {
+                        bool suspendsMethod = Take("susp") || Take("suspends");
+                        Expect("mtd");
+                        ReadAttachedActorMethod(suspendsMethod);
+                    }
+                    else if (Take("define"))
                     {
                         if (!isPublic) isPublic = Take("pub");
                         if (Current.Text is "actor" or "isolated" or "shared" or "serial" or "unary")
                         {
-                            if (IsLocalActorDeclaration()) ReadLocalActor(isPublic);
+                            if (IsMailActorDeclaration(index, out _)) ReadMailActor(isPublic);
+                            else if (IsLocalActorDeclaration()) ReadLocalActor(isPublic);
                             else ReadHttpActor();
                         }
+                        else if (Current.Text == "state" && tokens[index + 1].Text == "on") { index++; ReadAttachedActorState(); }
                         else if (Take("interface")) ReadInterface(isPublic);
                         else ReadClass(isPublic);
                     }
@@ -861,6 +884,7 @@ public static partial class OresStructuredParser
                     else throw Error("IMPORT", "unsupported nominal import selector " + import.Kind);
                 }
             }
+            FinishMailActors();
             foreach (Class owner in classes.Values)
             {
                 SwitchScope(sourceByIdentity[owner.Unit]);
@@ -900,7 +924,7 @@ public static partial class OresStructuredParser
                 if (actor.OnStart is { } hook) ValidateSignature(hook);
                 foreach (Method helper in actor.Helpers.Values) ValidateSignature(helper);
             }
-            foreach (LocalActor actor in localActors.Values)
+            foreach (LocalActor actor in localActors.Values.Where(actor => actor.Mail is null))
             {
                 SwitchScope(sourceByIdentity[actor.Receive.Unit]);
                 if (actor.StageInput is { } input)
@@ -1035,6 +1059,8 @@ public static partial class OresStructuredParser
                         ? $"() => {{ {entryCall}; return Task.FromResult(0L); }}" : $"() => Task.FromResult({entryCall})";
                     Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")}{(usesNetwork ? ", tcpNetwork: true" : "")});");
                 }
+                else if (mailActorKeys.Count != 0)
+                    Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunActorProgramAsync(() => {(entry.Result.Void ? $"{{ {entryCall}; return Task.FromResult(0L); }}" : $"Task.FromResult({entryCall})")});");
                 else if (entry.Result == Void)
                     Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
                 else Line(1, $"public static long Run() => {entryCall};");
@@ -1053,7 +1079,8 @@ public static partial class OresStructuredParser
                 if (actor.TearDown is { } teardown) EmitMethod(teardown);
                 foreach (Method helper in actor.Helpers.Values) EmitMethod(helper);
                 EmitMethod(actor.Receive);
-                EmitLocalActorSpawner(actor);
+                if (actor.Mail is not null) EmitMailSpawner(actor);
+                else EmitLocalActorSpawner(actor);
             }
             if (usesHttp) EmitActorBindings();
             Line(0, "}");
@@ -1240,11 +1267,13 @@ public static partial class OresStructuredParser
                 EmitStreamCoreTypes();
             }
             if (usesLocalActors || usesTasks) EmitLocalActorCoreTypes();
+            if (mailActorKeys.Count != 0) EmitMailActorCoreTypes();
             if (sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "trap!"))) EmitTrapCoreTypes();
         }
 
         private void EmitClass(Class owner)
         {
+            if (owner.NativeState) { EmitMailState(owner); return; }
             if (owner.Interface)
             {
                 Line(0, $"internal interface {TypeIdentifier(owner.Name)}");
@@ -1341,7 +1370,7 @@ public static partial class OresStructuredParser
             bool parks = parksForOutput.Contains(declaration);
             if (parks && declaration.Parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow))
                 throw Error("BORROW", "implicit stdout parking cannot retain an exclusive formal loan");
-            bool asyncMethod = localActor && InStageActor && declaration.Suspend ||
+            bool asyncMethod = localActor && InStageActor && declaration.Suspend || InMailActor && (declaration.Suspend || parks) ||
                 declaration.ActorKey is null && (declaration.Suspend || parks) ||
                 declaration.ActorKey is not null && !localActor && !declaration.ActorHook &&
                 (!declaration.ActorHelper || declaration.Suspend || parks) && httpActors[declaration.ActorKey].GeneralAsync;
@@ -1505,7 +1534,7 @@ public static partial class OresStructuredParser
                         return CaptureMovedTaskOwner(binding, i);
                     if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
                         !(InLocalActor && (guardMoveDepth != 0 || guardReadBorrowDepth != 0)) &&
-                        !(InStageActor && binding.Type.Name == "ActorMail" && guardMoveDepth == 0))
+                        !((InStageActor || InMailActor) && binding.Type.Name == "ActorMail" && guardMoveDepth == 0))
                         throw Error("STATE", "state guard cannot capture an external owning or borrowed referent");
                     return binding;
                 }
@@ -1615,6 +1644,7 @@ public static partial class OresStructuredParser
                     index + 2 < tokens.Count && tokens[index + 1].Text == "." && tokens[index + 2].Text == "end")
                 {
                     Expect("self"); Expect("."); Expect("end"); Expect("("); Expect(")"); Expect(";");
+                    if (InLocalActor) throw Error("ACTOR", "self.end belongs to HTTP actors");
                     if (httpActors[method.ActorKey].GeneralAsync)
                         Line(indentation, CurrentActorMail().Code + ".End();");
                     else
@@ -1720,7 +1750,7 @@ public static partial class OresStructuredParser
                 {
                     Expect("cooperate");
                     Take(";");
-                    if (method.ActorKey is null || !method.Suspend || !httpActors[method.ActorKey].GeneralAsync ||
+                    if (method.ActorKey is null || InLocalActor || !method.Suspend || !httpActors[method.ActorKey].GeneralAsync ||
                         HasActiveLocalLoans || callLoans.Count != 0 || inStateGuard)
                         throw Error("EFFECT", "cooperation requires an admitted suspendable actor frame without live loans");
                     Line(indentation, $"await {CurrentActorMail().Code}.Cooperate();");
@@ -1750,7 +1780,7 @@ public static partial class OresStructuredParser
                 else if (Take("loop"))
                 {
                     nonRetiringFlowDepth++;
-                    if (method!.ActorKey is not null && (InLocalActor || !httpActors[method.ActorKey].GeneralAsync))
+                    if (method!.ActorKey is not null && !InMailActor && (InLocalActor || !httpActors[method.ActorKey].GeneralAsync))
                         throw Error("EFFECT", "actor loop requires a general actor receive frame");
                     if (method.Constructor) RequireCompleteConstructor();
                     Dictionary<Binding, BindingLiveness> before = LiveBindings();
@@ -1849,7 +1879,7 @@ public static partial class OresStructuredParser
                     returns = true;
                 }
 
-                else if (method.ActorKey is not null && Current.Text == "await" &&
+                else if (method.ActorKey is not null && !InMailActor && Current.Text == "await" &&
                     index + 1 < tokens.Count && tokens[index + 1].Text == "sleep")
                 {
                     TimerContinuation(indentation, terminators);
@@ -1874,6 +1904,11 @@ public static partial class OresStructuredParser
                     Expect(";");
                     initializedFields.Add(fieldName);
                     Line(indentation, $"{place.Code} = {value.Code};");
+                }
+                else if (InMailActor && AtPlainAssignment())
+                {
+                    Line(indentation, Assignment() + ";");
+                    Expect(";");
                 }
                 else
                 {
@@ -2018,8 +2053,20 @@ public static partial class OresStructuredParser
                 string sign = tokens[index - 1].Text == "++" ? "+" : "-";
                 return $"{place.Code} = checked({place.Code} {sign} 1L)";
             }
-            if (!Take("<-")) Expect("=");
+            string? compound = null;
+            if (Current.Text is "+" or "-" && tokens[index + 1].Text == "=")
+            {
+                compound = Current.Text;
+                index += 2;
+            }
+            if (compound is null && !Take("<-")) Expect("=");
+            if (compound is not null && place.Type != Int) throw Error("TYPE", "compound assignment requires int");
             Value value = Expression(expected: place.Type);
+            if (compound is not null)
+            {
+                RequireType(value, Int);
+                value = value with { Code = $"checked({place.Code} {compound} {value.Code})", Mode = Access.Value };
+            }
             if (InLocalActorInit && inStateGuard && localActorInitConditionalDepth == 0 && loops.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
                 place.Path.StartsWith(".", StringComparison.Ordinal) && !place.Path[1..].Contains('.'))
                 localActorInitialized.Add(place.Path[1..]);
@@ -2342,7 +2389,7 @@ public static partial class OresStructuredParser
             if (Current.Text.StartsWith('"')) return new Value(Text, Access.Value, ReadTextLiteral());
             if (Current.Text is "Some" or "None" or "Ok" or "Err")
                 return TaggedConstructor();
-            if (Take("spawn")) return ReadLocalSpawn();
+            if (Take("spawn")) return ReadLocalSpawn(awaitOperand);
             if (Take("emit"))
             {
                 if (!InStageActor || inStateGuard || !method!.Suspend)
@@ -2469,7 +2516,7 @@ public static partial class OresStructuredParser
                 string operation = Name();
                 if (operation == "sleep_async")
                 {
-                    if (!method!.Suspend || method.ActorKey is not null)
+                    if (!method!.Suspend || method.ActorKey is not null && !InMailActor)
                         throw Error("EFFECT", "process timer requires a source task");
                     string delay = Arguments([new Parameter("milliseconds", Int, ParameterMode.Value)]);
                     return new Value(ResponseFuture, Access.Owned, $"SourceHttpEnvironment.SleepAsync({delay})",
@@ -2524,7 +2571,7 @@ public static partial class OresStructuredParser
                 string formatted = value.Type == Text ? value.Code : $"GuestText.Format({value.Code})";
                 if (operation is "err" or "meta")
                 {
-                    if (method!.ActorKey is not null) throw Error("EFFECT", "process diagnostic output requires the source root");
+                    if (method!.ActorKey is not null && !InMailActor) throw Error("EFFECT", "process diagnostic output requires the source root");
                     return new Value(Void, Access.Value,
                         $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.ErrorLineAsync({formatted}), null)");
                 }
