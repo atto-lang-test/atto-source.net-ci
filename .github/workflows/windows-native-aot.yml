@@ -462,6 +462,34 @@ jobs:
             throw "Earlier hello.ores Native AOT output changed after native.add: '$previousOutput'"
           }
           Write-Host 'Native AOT source isolation proven: hello=14 and native.add=42'
+      - name: Execute canonical .atto as real Windows Native AOT
+        shell: pwsh
+        run: |
+          $atto = 'contracts/atto-parity-v1/add.atto'
+          $legacy = 'contracts/v1/semantics/fixtures/add.ores'
+          $expected = (Get-FileHash -LiteralPath $legacy -Algorithm SHA256).Hash
+          $actualHash = (Get-FileHash -LiteralPath $atto -Algorithm SHA256).Hash
+          if ($actualHash -cne $expected) {
+            throw 'Canonical AttoLang corpus differs from reviewed native.add source bytes'
+          }
+          ./scripts/publish-windows.ps1 -Source $atto -Rid win-x64 -Output artifacts/atto-parity
+          $exe = 'artifacts/atto-parity/win-x64/oreslang-app.exe'
+          ./verification/assert-native-release.ps1 -Binary $exe -Rid win-x64
+          $actual = & $exe
+          if ($LASTEXITCODE -ne 0 -or ($actual | Out-String).Trim() -cne '42') {
+            throw "Canonical .atto Native AOT expected 42, got '$actual'"
+          }
+          foreach ($existing in @(
+            @{File='artifacts/parity/win-x64/oreslang-app.exe'; Expected='42'},
+            @{File='artifacts/apps/win-x64/oreslang-app.exe'; Expected='14'}
+          )) {
+            $value = & $existing.File
+            if ($LASTEXITCODE -ne 0 -or ($value | Out-String).Trim() -cne $existing.Expected) {
+              throw "Native AOT source isolation failed for $($existing.File)"
+            }
+          }
+          Get-FileHash -LiteralPath $exe -Algorithm SHA256
+          Write-Host 'WINDOWS_NET_NATIVE_AOT_CANONICAL_ATTO_GUEST_EXECUTED_42'
       - name: Execute shared native.precedence in Windows Native AOT
         shell: pwsh
         run: |
@@ -611,7 +639,7 @@ jobs:
             target_rid = 'win-x64'
             checks = @('managed-regressions','native-compiler','native-app',
                        'native-PE','arithmetic-negative','CFG-native-execution',
-                       'signed-relational-atto-native42',
+                       'signed-relational-atto-native42','canonical-atto-native42',
                        'strict-rem-guest42-min-zero','strict-mod-guest42-min-zero',
                        'strict-pow-xor-guest42-min-overflow-negative')
             relational_fixture_blob_sha = $fixtureBlob
@@ -648,6 +676,7 @@ jobs:
           path: |
             ${{ runner.temp }}/oreslang-net-aot-receipt.json
             artifacts/relational-native/win-x64/oreslang-app.exe
+            artifacts/atto-parity/win-x64/oreslang-app.exe
             artifacts/compiler/win-x64/oresnet.exe
           if-no-files-found: error
           retention-days: 14
