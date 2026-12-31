@@ -354,4 +354,6 @@ host.RetireActor(rawTenant, raw);
 host.BeginShutdown(rawTenant);
 host.CompleteShutdown(rawTenant);
 host.Destroy(rawTenant);
+ActorGenerationUpgradeChecks.Run();
+Console.WriteLine("PASS actor-generation-upgrade: v1 to v2 to v3 to v2, linked ahead of time");
 Console.WriteLine("PASS actor-counter-native-aot: A=1,2,3 B=1,2 independent state, no reentrancy, cancellation and restart");
