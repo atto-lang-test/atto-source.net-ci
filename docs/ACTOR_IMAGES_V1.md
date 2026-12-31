@@ -14,7 +14,7 @@ The command prints the image's SHA-256. With `--upgrade-from`, nothing is built
 if a live actor of the older version could not become the new one.
 
 ```csharp
-var v2 = ActorImageV1.Load("counter-v2.image", expectedSha256);
+var v2 = await ActorImageV1.LoadAsync("counter-v2.image", expectedSha256);
 var result = route.Upgrade(v2);   // or cohort.Stage(v2)
 ```
 

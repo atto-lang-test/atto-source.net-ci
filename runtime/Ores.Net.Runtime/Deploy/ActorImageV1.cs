@@ -27,7 +27,7 @@ namespace Ores.Net.Runtime.Deploy;
 /// There is no manual unload, so code cannot be unloaded under a live
 /// actor.</para>
 /// </summary>
-public sealed unsafe class ActorImageV1
+public sealed class ActorImageV1
 {
     /// <summary>First line of an image's description. It names the whole contract, host functions included.</summary>
     public const string Header = "atto.net.actor.image.v1";
@@ -41,7 +41,7 @@ public sealed unsafe class ActorImageV1
     private const int MaxFields = 16;
 
     /// <summary>Mirrors AttoActorHost in native/actor-image/System.cs.</summary>
-    private struct Host
+    private unsafe struct Host
     {
         public delegate* unmanaged[Cdecl]<nint, long, long, long*, int> AddInt64;
     }
@@ -52,12 +52,12 @@ public sealed unsafe class ActorImageV1
         public ExceptionDispatchInfo? Failure;
     }
 
-    private static readonly Host* s_host = CreateHost();
+    private static readonly unsafe Host* s_host = CreateHost();
 
     private readonly nint _library;
-    private readonly delegate* unmanaged[Cdecl]<Host*, nint, long*, int> _receive;
+    private readonly unsafe delegate* unmanaged[Cdecl]<Host*, nint, long*, int> _receive;
 
-    private ActorImageV1(nint library, nint receive)
+    private unsafe ActorImageV1(nint library, nint receive)
     {
         _library = library;
         _receive = (delegate* unmanaged[Cdecl]<Host*, nint, long*, int>)receive;
@@ -68,21 +68,28 @@ public sealed unsafe class ActorImageV1
     /// <summary>
     /// Load the image at <paramref name="path"/>, or throw
     /// <see cref="InvalidDataException"/> before any actor changes. Pass the
-    /// result to <see cref="ActorCodeRouteV1.Upgrade"/> or a cohort.
+    /// result to <see cref="ActorCodeRouteV1.Upgrade"/> or a cohort. File reads
+    /// and writes are asynchronous; mapping the small library is not.
     /// </summary>
     /// <param name="path">The file scripts/build-actor-image.sh wrote.</param>
     /// <param name="expectedSha256">Its SHA-256 in lowercase hexadecimal.</param>
-    public static ActorCodeGenerationV1 Load(string path, string expectedSha256)
+    /// <param name="cancellation">Stops before the library is loaded.</param>
+    public static async Task<ActorCodeGenerationV1> LoadAsync(string path, string expectedSha256,
+        CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(expectedSha256);
         if (OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("actor images are built for Linux and macOS only");
-        var bytes = ReadBounded(path);
+        var bytes = await ReadBoundedAsync(path, cancellation).ConfigureAwait(false);
         var sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
         if (!string.Equals(sha256, expectedSha256, StringComparison.Ordinal))
             throw Refused($"SHA-256 is {sha256}, expected {expectedSha256}");
-        var library = LoadPrivateCopy(bytes);
+        return Open(await LoadPrivateCopyAsync(bytes, cancellation).ConfigureAwait(false), sha256);
+    }
+
+    private static unsafe ActorCodeGenerationV1 Open(nint library, string sha256)
+    {
         if (!NativeLibrary.TryGetExport(library, DescribeSymbol, out var describe) ||
             !NativeLibrary.TryGetExport(library, ReceiveSymbol, out var receive))
         {
@@ -131,7 +138,7 @@ public sealed unsafe class ActorImageV1
         return new ActorCodeGenerationV1(sha256, lines[1], layout, lines[3], lines[4], dispatch, fields, names);
     }
 
-    private long Dispatch(OresVmHost.ActorDispatchScope scope)
+    private unsafe long Dispatch(OresVmHost.ActorDispatchScope scope)
     {
         var turn = new Turn(scope);
         var handle = GCHandle.Alloc(turn);
@@ -152,7 +159,7 @@ public sealed unsafe class ActorImageV1
 
     /// <summary>An exception must not unwind through native frames, so it waits in the turn.</summary>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static int AddInt64(nint handle, long field, long delta, long* result)
+    private static unsafe int AddInt64(nint handle, long field, long delta, long* result)
     {
         var turn = (Turn)GCHandle.FromIntPtr(handle).Target!;
         if (turn.Failure is not null) return 1;
@@ -168,34 +175,35 @@ public sealed unsafe class ActorImageV1
         }
     }
 
-    private static Host* CreateHost()
+    private static unsafe Host* CreateHost()
     {
         var host = (Host*)NativeMemory.Alloc((nuint)sizeof(Host)); // lives as long as the process
         host->AddInt64 = &AddInt64;
         return host;
     }
 
-    private static byte[] ReadBounded(string path)
+    private static async Task<byte[]> ReadBoundedAsync(string path, CancellationToken cancellation)
     {
-        using var file = File.OpenRead(path);
-        var buffer = new MemoryStream();
-        var chunk = new byte[81920];
-        for (int read; (read = file.Read(chunk)) > 0;)
+        using var file = File.OpenHandle(path, options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var bytes = new byte[65536];
+        for (var length = 0; ;)
         {
-            if (buffer.Length + read > MaxBytes) throw Refused($"larger than {MaxBytes} bytes");
-            buffer.Write(chunk, 0, read);
+            var read = await RandomAccess.ReadAsync(file, bytes.AsMemory(length), length, cancellation).ConfigureAwait(false);
+            if (read == 0) return bytes[..length];
+            length += read;
+            if (length > MaxBytes) throw Refused($"larger than {MaxBytes} bytes");
+            if (length == bytes.Length) Array.Resize(ref bytes, length * 2);
         }
-        return buffer.ToArray();
     }
 
     /// <summary>Load exactly the checked bytes, so replacing the operator's file has no effect.</summary>
-    private static nint LoadPrivateCopy(byte[] bytes)
+    private static async Task<nint> LoadPrivateCopyAsync(byte[] bytes, CancellationToken cancellation)
     {
         var folder = Directory.CreateTempSubdirectory("atto-actor-image-"); // only this user can open it
         try
         {
             var copy = Path.Combine(folder.FullName, "image");
-            File.WriteAllBytes(copy, bytes);
+            await File.WriteAllBytesAsync(copy, bytes, cancellation).ConfigureAwait(false);
             return NativeLibrary.Load(copy);
         }
         catch (Exception failure) when (failure is DllNotFoundException or BadImageFormatException)

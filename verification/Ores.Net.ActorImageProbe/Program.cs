@@ -18,7 +18,7 @@ static void Require(bool condition, string label)
 }
 
 string Sha(string name) => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(Path.Combine(folder, name))));
-ActorCodeGenerationV1 Load(string name) => ActorImageV1.Load(Path.Combine(folder, name), Sha(name));
+ActorCodeGenerationV1 Load(string name) => ActorImageV1.LoadAsync(Path.Combine(folder, name), Sha(name)).GetAwaiter().GetResult();
 
 // What the image says about itself is what the linked-in build of the same source says.
 void SameVersion(ActorCodeGenerationV1 loaded, ActorCodeGenerationV1 linked) => Require(
@@ -29,7 +29,7 @@ void SameVersion(ActorCodeGenerationV1 loaded, ActorCodeGenerationV1 linked) => 
 
 void Refused(string name, string? sha, string reason)
 {
-    try { ActorImageV1.Load(Path.Combine(folder, name), sha ?? Sha(name)); }
+    try { ActorImageV1.LoadAsync(Path.Combine(folder, name), sha ?? Sha(name)).GetAwaiter().GetResult(); }
     catch (InvalidDataException refusal) when (refusal.Message.Contains(reason, StringComparison.Ordinal)) { return; }
     throw new Exception($"actor image: {name} was not refused with '{reason}'");
 }
