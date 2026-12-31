@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git hash-object stdlib/core/borrow_ranges.atto)" = ea99208eb3936a2e46b8c36750709b95672793d1
+          test "$(git hash-object stdlib/core/borrow_ranges.atto)" = 61d4c96b7768f85242f7359b6af474e41540a875
           test "$(git hash-object verification/formal/borrow-range-signed-i64-v1.smt2)" = f480834a34612068cb2bc04e457e47b79f42d27a
           sudo apt-get update
           sudo apt-get install -y z3
