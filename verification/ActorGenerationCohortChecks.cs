@@ -21,6 +21,8 @@ internal static class ActorGenerationCohortChecks
     private const ulong Salt = 0xA770DE9107UL;
     private const int N = 60;
 
+    private static ActorCodeGenerationV1 V1 = Counter_V1.Generation, V2 = Counter_V2.Generation, V3 = Counter_V3.Generation;
+
     private static void Require(bool condition, string label)
     {
         if (!condition) throw new Exception("compiled actor cohort: " + label);
@@ -65,7 +67,7 @@ internal static class ActorGenerationCohortChecks
     /// <summary>All on v2, two messages in, so that the two fields can never give the same reply.</summary>
     private static Fleet OnV2()
     {
-        var fleet = new Fleet(Counter_V2.Generation, 999, 1000);
+        var fleet = new Fleet(V2, 999, 1000);
         fleet.Round(_ => true, "v2");
         fleet.Round(_ => true, "v2 again");
         return fleet;
@@ -77,7 +79,7 @@ internal static class ActorGenerationCohortChecks
         var fleet = OnV2();
         var cohort = fleet.Cohort;
         var old = cohort.StableImage;
-        Require(cohort.Stage(Counter_V3.Generation) == Route.Ok, "stage v3");
+        Require(cohort.Stage(V3) == Route.Ok, "stage v3");
         var report = cohort.StartCanary(new(new[] { 1000, 5000, 10_000 }, 1, 5, 0), 0, cohort.RoutingEpoch);
         long now = 0;
         foreach (var bps in new long[] { 1000, 5000, 10_000 }) {
@@ -95,12 +97,12 @@ internal static class ActorGenerationCohortChecks
     /// <summary>The host rejects v3's low replies: every canary returns to v2 with its state, and v3 can be retired.</summary>
     private static void UnhealthyRollback()
     {
-        var fleet = new Fleet(Counter_V1.Generation, 5, 0);
+        var fleet = new Fleet(V1, 5, 0);
         var cohort = fleet.Cohort;
         fleet.Round(_ => false, "v1");
 
         // v1 to v2 adds a field, so it goes to everyone or to no one.
-        Require(cohort.Stage(Counter_V2.Generation) == Route.Ok, "stage v2");
+        Require(cohort.Stage(V2) == Route.Ok, "stage v2");
         Require(cohort.SetTraffic(5000, cohort.RoutingEpoch) == Route.RollbackUnavailable, "no partial schema change");
         Require(cohort.SetTraffic(10_000, cohort.RoutingEpoch) == Route.Ok, "all to v2");
         foreach (var model in fleet.Models.Values) model.Steps = 1000; // the new field's constant
@@ -108,7 +110,7 @@ internal static class ActorGenerationCohortChecks
         Require(cohort.Promote(cohort.RoutingEpoch) == Route.Ok, "promote v2");
 
         fleet.Low.Clear();
-        Require(cohort.Stage(Counter_V3.Generation) == Route.Ok, "stage v3");
+        Require(cohort.Stage(V3) == Route.Ok, "stage v3");
         var bad = cohort.CandidateImage;
         cohort.StartCanary(new(new[] { 5000, 10_000 }, 1000, 1000, 0, member => !fleet.Low.Contains(member.Key)),
             0, cohort.RoutingEpoch);
@@ -127,7 +129,7 @@ internal static class ActorGenerationCohortChecks
         var fleet = OnV2();
         var cohort = fleet.Cohort;
         AttoDeployOperationIdV1 Id() => cohort.IssueOperation()!.Value;
-        Require(cohort.Submit(Id(), new Request.Stage(Counter_V3.Generation, cohort.RoutingEpoch)).Status == Route.Ok, "stage");
+        Require(cohort.Submit(Id(), new Request.Stage(V3, cohort.RoutingEpoch)).Status == Route.Ok, "stage");
         var id = Id();
         var half = new Request.SetTraffic(5000, cohort.RoutingEpoch);
         Require(cohort.Submit(id, half) is { Status: Route.Ok, Replayed: false }, "half");
@@ -145,7 +147,7 @@ internal static class ActorGenerationCohortChecks
             var host = new OresVmHost(maxTenants: 1);
             var isolate = host.CreateIsolate(name, maxActors: N);
             host.Start(isolate);
-            return new AttoShardNodeV1(name, host, host.CreateTrustedScheduler(), isolate, Counter_V2.Generation);
+            return new AttoShardNodeV1(name, host, host.CreateTrustedScheduler(), isolate, V2);
         }).ToArray();
         using var table = new AttoKeyedActorShardsV1("compiled", "Counter", 4, 16, nodes, (key, epoch, reply) => {
             Require(reply == (replies.TryGetValue(key, out var last) ? last : 1000) + 1, $"{key} counts on");
@@ -162,6 +164,13 @@ internal static class ActorGenerationCohortChecks
             Drain(shard);
         }
         Require(replies.Count == N && replies.Values.All(reply => reply == 1002), "every message ran once, on moved state");
+    }
+
+    /// <summary>The same checks on other builds of the three versions.</summary>
+    public static void Run(ActorCodeGenerationV1 v1, ActorCodeGenerationV1 v2, ActorCodeGenerationV1 v3)
+    {
+        (V1, V2, V3) = (v1, v2, v3);
+        Run();
     }
 
     public static void Run()

@@ -272,6 +272,8 @@ bool validEmitActorAwait = args.Length == 4 && args[0] == "emit-actor-await-csha
 bool validEmitActorSource = args.Length == 4 && args[0] == "emit-actor-csharp" && args[2] == "--out";
 // One prelinked version of an actor for in-place hot upgrade.
 // With --upgrade-from, only if a live actor of the older version can become this one.
+bool validEmitActorImage = (args.Length == 4 || (args.Length == 6 && args[4] == "--upgrade-from")) &&
+    args[0] == "emit-actor-image-csharp" && args[2] == "--out";
 bool validEmitActorGeneration = (args.Length == 6 || (args.Length == 8 && args[6] == "--upgrade-from")) &&
     args[0] == "emit-actor-generation-csharp" && args[2] == "--label" && args[4] == "--out";
 bool validEmitHttpActors = args.Length == 4 && args[0] == "emit-http-actors-csharp" && args[2] == "--out";
@@ -289,7 +291,7 @@ bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-
 if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValue ||
         (!validCheck && !validCompile) || !string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))) ||
     (mathI64Granted && !validCheck && !validCompile) ||
-    (!validEmitActorGeneration && !validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
+    (!validEmitActorImage && !validEmitActorGeneration && !validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
      !validStaticFacts && !validTaskCheck && !validTaskCompile && !validChannelTaskCheck && !validChannelTaskCompile &&
      !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validExternalReceive && !validCounterMain && !validEmitSource && !moduleCommand))
 {
@@ -299,7 +301,7 @@ if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValu
     Console.Error.WriteLine("       oresnet check-udp-task-i64 input.atto | oresnet compile-udp-task-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-async-iterator-i64 input.atto | oresnet compile-async-iterator-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-critical-task-i64 input.atto | oresnet compile-critical-task-i64 input.atto --out path/OresGenerated.dll");
-    Console.Error.WriteLine("usage: oresnet check-channel-task-i64 FILE.atto | oresnet compile-channel-task-i64 FILE.atto --out path/OresGenerated.dll | oresnet check-enum-v1 FILE.atto | oresnet compile-enum-v1 FILE.atto --out path/OresGenerated.dll | oresnet check input.atto|input.ores | oresnet run-async input.ores | oresnet compile input.atto|input.ores --out path/OresGenerated.dll | oresnet check-task-i64 input.ores | oresnet compile-task-i64 input.ores --out path/OresGenerated.dll | oresnet check-structured input.atto|input.ores | oresnet compile-structured input.atto|input.ores --out path/OresGenerated.dll | oresnet emit-csharp input.atto|input.ores --out path/OresProgram.cs | oresnet emit-fsharp input.atto|input.ores --out path/OresProgram.fs | oresnet static-facts input.atto|input.ores | oresnet static-facts-structured input.atto|input.ores | oresnet plan-actor-pipe input.atto (typed plan only, not executable actors) | oresnet emit-actor-csharp Counter.atto --out path/Actor_Counter.g.cs | oresnet emit-actor-generation-csharp Counter.atto --label V1 --out path/Counter_V1.g.cs [--upgrade-from OLDER.atto] | oresnet emit-external-counter-csharp ROOT --out path/DeclaredActor_Counter.g.cs | oresnet emit-counter-main-csharp ROOT --out path/GeneratedCounterMainV2.g.cs | oresnet check-declared-receive-syntax receive.atto (syntax only, NOT guest execution)");
+    Console.Error.WriteLine("usage: oresnet check-channel-task-i64 FILE.atto | oresnet compile-channel-task-i64 FILE.atto --out path/OresGenerated.dll | oresnet check-enum-v1 FILE.atto | oresnet compile-enum-v1 FILE.atto --out path/OresGenerated.dll | oresnet check input.atto|input.ores | oresnet run-async input.ores | oresnet compile input.atto|input.ores --out path/OresGenerated.dll | oresnet check-task-i64 input.ores | oresnet compile-task-i64 input.ores --out path/OresGenerated.dll | oresnet check-structured input.atto|input.ores | oresnet compile-structured input.atto|input.ores --out path/OresGenerated.dll | oresnet emit-csharp input.atto|input.ores --out path/OresProgram.cs | oresnet emit-fsharp input.atto|input.ores --out path/OresProgram.fs | oresnet static-facts input.atto|input.ores | oresnet static-facts-structured input.atto|input.ores | oresnet plan-actor-pipe input.atto (typed plan only, not executable actors) | oresnet emit-actor-csharp Counter.atto --out path/Actor_Counter.g.cs | oresnet emit-actor-generation-csharp Counter.atto --label V1 --out path/Counter_V1.g.cs [--upgrade-from OLDER.atto] | oresnet emit-actor-image-csharp Counter.atto --out path/Actor.cs [--upgrade-from OLDER.atto] | oresnet emit-external-counter-csharp ROOT --out path/DeclaredActor_Counter.g.cs | oresnet emit-counter-main-csharp ROOT --out path/GeneratedCounterMainV2.g.cs | oresnet check-declared-receive-syntax receive.atto (syntax only, NOT guest execution)");
     return 2;
 }
 
@@ -597,6 +599,18 @@ try
             OresParser.InspectSynchronousActorIncrement(source), args[3],
             args.Length == 8 ? OresParser.InspectSynchronousActorIncrement(ReadBoundedSource(args[7])) : null));
         Console.WriteLine($"Emitted prelinked actor generation C#: {Path.GetFullPath(args[5])}");
+        return 0;
+    }
+    if (validEmitActorImage)
+    {
+        if (!string.Equals(Path.GetExtension(args[3]), ".cs", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Actor image output requires a .cs file");
+        if (args.Length == 6 && !string.Equals(Path.GetExtension(args[5]), ".atto", StringComparison.Ordinal))
+            throw new ArgumentException("--upgrade-from requires an .atto source");
+        WriteAtomicSource(args[3], ActorGenerationSourceEmitter.EmitImageCSharp(
+            OresParser.InspectSynchronousActorIncrement(source),
+            args.Length == 6 ? OresParser.InspectSynchronousActorIncrement(ReadBoundedSource(args[5])) : null));
+        Console.WriteLine($"Emitted actor image C#: {Path.GetFullPath(args[3])}");
         return 0;
     }
     if (validEmitActorSource)

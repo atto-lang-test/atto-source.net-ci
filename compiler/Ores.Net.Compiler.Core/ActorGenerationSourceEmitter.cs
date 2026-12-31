@@ -31,20 +31,11 @@ public static class ActorGenerationSourceEmitter
         VerifiedActorIncrement? upgradeFrom = null)
     {
         ArgumentNullException.ThrowIfNull(method);
-        if (upgradeFrom is not null && ActorUpgradeCheckV1.Refusals(upgradeFrom, method) is { Count: > 0 } refusals)
-            throw new FormatException(string.Join('\n', refusals));
         if (!IsLabel(label))
             throw new ArgumentException("version label must be 1..32 ASCII letters, digits or '_'", nameof(label));
-        if (method.ScalarMailParameter is not null)
-            throw new NotSupportedException("typed actor mail has no hosted dispatch payload yet");
+        var plan = Plan(method, upgradeFrom);
         var schema = method.Schema;
-        if (method.Delta != 1 || method.FieldIndex < 0 || method.FieldIndex >= schema.Fields.Count ||
-            schema.Fields[method.FieldIndex].Name != method.FieldName ||
-            schema.Fields[method.FieldIndex].Kind != ActorStateFieldKind.Int64)
-            throw new InvalidOperationException("Unverified actor increment IR");
-        var layout = ActorStateLayoutPlan.FromSchema(schema).LayoutIdentity;
 
-        var state = ActorUpgradeCheckV1.StateDescriptor(schema);
         var fields = new StringBuilder();
         foreach (var field in schema.Fields)
         {
@@ -57,14 +48,9 @@ public static class ActorGenerationSourceEmitter
                 fields.Append("Boolean, BooleanDefault: ").Append(field.BooleanDefault ? "true" : "false");
             fields.Append("),\n");
         }
-        var protocol = $"atto.actor.protocol.v1|{schema.ActorName}|on_message()->int";
-        var control = $"atto.actor.control.v1|parent=runtime-root|child={schema.ActorName}"
-            + "|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation";
-        var defaults = string.Join(',', schema.Fields.Select(f => f.Kind == ActorStateFieldKind.Int64
-            ? Invariant(f.Int64Default) : f.BooleanDefault ? "true" : "false"));
         // Everything that decides behaviour, so equal ids mean equal versions.
         var imageId = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n',
-            "atto.net.actor.generation.v1", state, layout, protocol, control, defaults,
+            "atto.net.actor.generation.v1", plan.State, plan.Layout, plan.Protocol, plan.Control, plan.Defaults,
             $"add:{Invariant(method.FieldIndex)}:{Invariant(method.Delta)}"))));
         var names = string.Join(", ", schema.Fields.Select(f => '"' + f.Name + '"'));
 
@@ -77,10 +63,10 @@ public static class ActorGenerationSourceEmitter
             {
                 public static readonly ActorCodeGenerationV1 Generation = new(
                     ImageId: "{{imageId}}",
-                    StateDescriptor: "{{state}}",
-                    LayoutIdentity: "{{layout}}",
-                    ProtocolCanonical: "{{protocol}}",
-                    ControlCanonical: "{{control}}",
+                    StateDescriptor: "{{plan.State}}",
+                    LayoutIdentity: "{{plan.Layout}}",
+                    ProtocolCanonical: "{{plan.Protocol}}",
+                    ControlCanonical: "{{plan.Control}}",
                     Dispatch: Dispatch,
                     Fields: new OresVmHost.ActorStateField[]
                     {
@@ -94,6 +80,64 @@ public static class ActorGenerationSourceEmitter
             }
 
             """.Replace("\r\n", "\n", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The actor part of a native image a running program can load
+    /// (<see cref="ActorImageV1"/>). scripts/build-actor-image.sh compiles it
+    /// ahead of time with native/actor-image/System.cs in place of the .NET
+    /// class library, so the image contains no .NET runtime.
+    /// </summary>
+    public static string EmitImageCSharp(VerifiedActorIncrement method, VerifiedActorIncrement? upgradeFrom = null)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        var plan = Plan(method, upgradeFrom);
+        return $$"""
+            // Generated from verified isolated actor IR, for scripts/build-actor-image.sh.
+            using System.Runtime.InteropServices;
+            namespace Atto.Generated;
+            public static unsafe class ActorImage
+            {
+                [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.DescribeSymbol}}")]
+                public static byte* Describe(long* length)
+                {
+                    var text = "{{ActorImageV1.Header}}\n{{plan.State}}\n{{plan.Defaults}}\n{{plan.Protocol}}\n{{plan.Control}}"u8;
+                    *length = text.Length;
+                    return text.Pointer;
+                }
+
+                [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.ReceiveSymbol}}")]
+                public static int Receive(AttoActorHost* host, void* turn, long* reply)
+                {
+                    return host->AddInt64(turn, {{Invariant(method.FieldIndex)}}, {{Invariant(method.Delta)}}L, reply);
+                }
+            }
+
+            """.Replace("\r\n", "\n", StringComparison.Ordinal);
+    }
+
+    private sealed record ActorPlan(string State, string Layout, string Protocol, string Control, string Defaults);
+
+    /// <summary>What both outputs state about this version, after every check on it.</summary>
+    private static ActorPlan Plan(VerifiedActorIncrement method, VerifiedActorIncrement? upgradeFrom)
+    {
+        if (upgradeFrom is not null && ActorUpgradeCheckV1.Refusals(upgradeFrom, method) is { Count: > 0 } refusals)
+            throw new FormatException(string.Join('\n', refusals));
+        if (method.ScalarMailParameter is not null)
+            throw new NotSupportedException("typed actor mail has no hosted dispatch payload yet");
+        var schema = method.Schema;
+        if (method.Delta != 1 || method.FieldIndex < 0 || method.FieldIndex >= schema.Fields.Count ||
+            schema.Fields[method.FieldIndex].Name != method.FieldName ||
+            schema.Fields[method.FieldIndex].Kind != ActorStateFieldKind.Int64)
+            throw new InvalidOperationException("Unverified actor increment IR");
+        return new ActorPlan(
+            ActorUpgradeCheckV1.StateDescriptor(schema),
+            ActorStateLayoutPlan.FromSchema(schema).LayoutIdentity,
+            $"atto.actor.protocol.v1|{schema.ActorName}|on_message()->int",
+            $"atto.actor.control.v1|parent=runtime-root|child={schema.ActorName}"
+                + "|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation",
+            string.Join(',', schema.Fields.Select(f => f.Kind == ActorStateFieldKind.Int64
+                ? Invariant(f.Int64Default) : f.BooleanDefault ? "true" : "false")));
     }
 
     private static bool IsLabel(string label) => label is { Length: >= 1 and <= 32 } &&
