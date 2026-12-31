@@ -31,8 +31,8 @@ A counter stops at its largest value instead of wrapping. A build has at most 65
 A source either gets every site or is refused; there is no partial map.
 
 - `E_COVERAGE_UNSUPPORTED`: the source uses something without sites yet. Today that is `match`,
-  `else if`, tasks, errors, cleanup, aggregates, refinement types, and functions too large to hold
-  their counters.
+  `if` used as a value, `trap!`, tasks, errors, cleanup, aggregates, refinement types, and functions
+  too large to hold their counters.
 - `E_COVERAGE_INVENTORY`: a compiler bug. Either a planned site was not emitted exactly once, or the
   module without its counters is not the ordinary module.
 
@@ -56,5 +56,5 @@ receipt, with a non-zero status. A process that is killed writes none.
 
 ## Level
 
-`oresnet --instrument-capabilities` reports coverage as L1 for ahead-of-time builds. L2 also needs the error and
-cleanup hooks.
+`oresnet --instrument-capabilities` reports coverage as L1 for ahead-of-time builds.
+L2 also needs the error and cleanup hooks.

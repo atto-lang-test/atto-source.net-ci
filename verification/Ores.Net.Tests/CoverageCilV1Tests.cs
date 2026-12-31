@@ -105,7 +105,7 @@ internal static class CoverageCilV1Tests
             "main/0/site/0 region 6:3 1",
             "main/0/site/1 region 7:3 1");
         // Refused, never approximated.
-        Refuse("fnc f(x: int): int { return match x { 1 => 2, _ => 3 }; }\npub fnc main(): int { return f(1); }\n", "match");
-        Refuse("pub fnc main(): int { val int x = if true { 1 } else { 2 }; return x; }\n", "'if'");
+        Refuse("fnc main(): int { return match 42 over on _ as int z -> z end; }\n", "match");
+        Refuse("fnc f(n: int): int { val int x = if n > 0 then 1 else 2 fi; return x; }\npub fnc main(): int { return f(1); }\n", "'if'");
     }
 }

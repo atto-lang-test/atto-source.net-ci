@@ -27,10 +27,10 @@ public static class CoverageCountersV1
     public static long Read(int site) => Math.Min(Volatile.Read(ref Counters[site]), uint.MaxValue);
 
     /// <summary>
-    /// Writes the receipt that atto-coverage reads: "ATTOCOV1", signal, entry status, entry result,
-    /// count, then the counters, all little-endian 64-bit. Never overwrites a file.
+    /// The receipt that atto-coverage reads: "ATTOCOV1", signal, entry status, entry result,
+    /// count, then the counters, all little-endian 64-bit.
     /// </summary>
-    public static void WriteReceipt(string path, int count, long status, long result)
+    public static byte[] Receipt(int count, long status, long result)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(count, MaxSites);
@@ -42,7 +42,6 @@ public static class CoverageCountersV1
         Put(3, result);
         Put(4, count);
         for (int i = 0; i < count; i++) Put(5 + i, Read(i));
-        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
-        file.Write(receipt);
+        return receipt;
     }
 }

@@ -14,5 +14,6 @@ if (args.Length != 0 || string.IsNullOrEmpty(receipt) || Path.Exists(receipt) ||
 }
 long result = 0;
 int exit = await RuntimeHost.ExecuteAsync(() => result = Oreslang.Generated.OresProgram.Run());
-CoverageCountersV1.WriteReceipt(receipt, sites, exit, result);
+await using var file = new FileStream(receipt, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+await file.WriteAsync(CoverageCountersV1.Receipt(sites, exit, result));
 return exit;
