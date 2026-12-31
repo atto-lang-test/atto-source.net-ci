@@ -280,16 +280,24 @@ public static partial class OresStructuredParser
                 if (!actor.Helpers.TryGetValue(member, out Method? helper) || inStateGuard)
                     throw Error("ACTOR", "unknown source actor receiver operation");
                 bool parks = parksForOutput.Contains(helper);
-                if ((helper.Suspend || parks) && ((!method.Suspend && !parksForOutput.Contains(method)) || localLoans.Count != 0 || callLoans.Count != 0))
+                if ((helper.Suspend || parks) && ((!method.Suspend && !parksForOutput.Contains(method)) || HasActiveLocalLoans || callLoans.Count != 0))
                     throw Error("EFFECT", "suspended actor member requires an admitted caller without live loans");
-                string helperArguments = Arguments(helper.Parameters);
+                string helperArguments = Arguments(helper.Parameters, out bool scopedLoan);
+                if ((helper.Suspend || parks) && scopedLoan)
+                    throw Error("BORROW", "suspending actor helper requires transferred or copied inputs");
                 string stateArgument = actor.State is not null ? "actorState, " : "";
                 string mail = CurrentActorMail().Code;
                 string call = $"{CallableCode(helper)}({stateArgument}{helperArguments}" +
                     (helperArguments.Length == 0 ? "" : ", ") + mail + ")";
                 // The helper belongs to this logical receive. A direct
                 // suspending member call resumes in the same invocation.
-                string code = helper.Suspend || parks ? $"await {mail}.Await({call})" : call;
+                // Only a direct scalar/void member return in this receive can
+                // reuse the helper's cooperative turn. Keep owned results,
+                // nested callers and ordinary task waits on the usual path.
+                bool direct = helper.Suspend && !parks && !actor.Unary && !method.ActorHook
+                    && !method.ActorHelper && (helper.Result == Int || helper.Result == Bool || helper.Result.Void);
+                string awaiter = direct ? "AwaitMember" : "Await";
+                string code = helper.Suspend || parks ? $"await {mail}.{awaiter}({call})" : call;
                 return new Value(helper.Result, helper.Result.Owned ? Access.Owned : Access.Value,
                     helper.Result.Void || !helper.Suspend && !parks ? code : $"({code})", Writable: helper.Result.Owned && !helper.Result.Shared);
             }
@@ -342,7 +350,7 @@ public static partial class OresStructuredParser
                 }
                 case "dispatch":
                 {
-                    string exchange = Arguments([new Parameter("exchange", HttpExchange, ParameterMode.MutBorrow)],
+                    string exchange = Arguments([new Parameter("exchange", HttpExchange, ParameterMode.TerminalExchange)],
                         receiver);
                     return new Value(Void, Access.Value, $"{receiver.Code}.Dispatch({exchange})");
                 }
@@ -582,7 +590,7 @@ public static partial class OresStructuredParser
             Expect("|"); Expect("->");
             StringBuilder priorOutput = output;
             int priorLoopFloor = loopBreakFloor;
-            loopBreakFloor = loopBreaks.Count;
+            loopBreakFloor = loops.Count;
             output = new StringBuilder();
             inStateGuard = true;
             guardResult = null;
@@ -638,7 +646,7 @@ public static partial class OresStructuredParser
             if (inStateGuard || actorTimerAwait || actorTerminalAwait ||
                 scopes.Count != 1 || httpActors[method!.ActorKey!].Unary)
                 throw Error("ACTOR", "timer suspension requires a straight-line owning HTTP receive frame");
-            if (localLoans.Count != 0 || callLoans.Count != 0)
+            if (HasActiveLocalLoans || callLoans.Count != 0)
                 throw Error("BORROW", "actor receive cannot suspend with active loans");
             Expect("await");
             Expect("sleep");
@@ -681,23 +689,78 @@ public static partial class OresStructuredParser
             Line(indentation, "return;");
         }
 
+        // The root retains its task scope until physical join. A direct
+        // scalar timer has no loan inputs. Other awaits may hold a borrowed
+        // provider/callee operand, so keep their existing admission rule.
+        // Expiration uses Binding.Live (including Restore/Join); removing
+        // entries from localLoans here would lose authority in sibling arms.
+        private void RetireReadLoansForAwait(Value future)
+        {
+            if (!HasActiveLocalLoans || method!.ActorKey is not null ||
+                callLoans.Count != 0 || inStateGuard || depth != 1 ||
+                nonRetiringFlowDepth != 0 ||
+                !(future.IndependentScalarTimer || future.Type.Name == "TaskFuture"))
+                return;
+            Loan[] active = ActiveLocalLoans.ToArray();
+            if (active.Any(loan => loan.Mutable || loan.Borrower is null)) return;
+            // Root-level aliases cannot be shadowed while in scope. Preserve
+            // a loan needed by a later direct reference rather than deferring
+            // the diagnostic until the stale alias is read. Branch-local
+            // lifetimes continue using checked branch rollback and join.
+            if (scopes.Count == 1 && active.FirstOrDefault(loan => RootLoanReferencedLater(loan.Borrower!)) is { } retained)
+            {
+                borrowObserver?.Suspend(Current.Offset);
+                throw Error("BORROW", "E_BORROW_ACROSS_SUSPENSION: local loan " + retained.Borrower!.Name + " remains live after await");
+            }
+            foreach (Loan loan in active)
+            {
+                borrowObserver?.EndLoan(loan, Current.Offset);
+                loan.Borrower!.Live = false;
+            }
+        }
+
+        private bool RootLoanReferencedLater(Binding borrower)
+        {
+            for (int at = index; at < method!.BodyEnd; at++)
+            {
+                if (tokens[at].Text != borrower.Name) continue;
+                string previous = at > 0 ? tokens[at - 1].Text : "";
+                if (previous is "." or "new") continue;
+                if (previous is ":" or "as" && at >= 3 && tokens[at - 3].Text is "val" or "let" or "const") continue;
+                if (previous is "val" or "let" or "const" && at + 1 < tokens.Count &&
+                    tokens[at + 1].Text != "=" && classes.ContainsKey(currentScope.Canonical(borrower.Name))) continue;
+                // A statically resolved callable with this spelling is not
+                // a read of the lexical alias.
+                if (at + 1 < tokens.Count && tokens[at + 1].Text == "(" &&
+                    functions.ContainsKey(currentScope.Canonical(borrower.Name))) continue;
+                return true;
+            }
+            return false;
+        }
+
         private Value AwaitValue(Value future)
         {
             if (inStateGuard) throw Error("STATE", "state guard may not suspend");
             if (!method!.Suspend || !future.Type.Future)
                 throw Error("EFFECT", "await requires a suspending callable and typed Future");
             NominalType result = future.Type.Argument!;
+            RetireReadLoansForAwait(future);
             if (future.Type.Name == "TaskFuture")
             {
-                if (method.ActorKey is not null || localLoans.Count != 0 || callLoans.Count != 0)
+                if (method.ActorKey is not null || HasActiveLocalLoans || callLoans.Count != 0)
+                {
+                    borrowObserver?.Suspend(Current.Offset);
                     throw Error("TASK", "task join requires a root task scope without active loans");
+                }
                 future = ConsumeIntrinsicReceiver(future);
+                borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
+                borrowObserver?.Suspend(Current.Offset);
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
                     $"(await {future.Code}.JoinAsync())", Writable: result.Owned);
             }
             if (InStageActor)
             {
-                if (localLoans.Count != 0 || callLoans.Count != 0)
+                if (HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("BORROW", "streaming actor await cannot preserve a scoped active loan");
                 future = ConsumeIntrinsicReceiver(future);
                 string task = result.Void ? future.Code : future.Code + ".TakeAsync()";
@@ -709,7 +772,7 @@ public static partial class OresStructuredParser
             {
                 if (httpActors[method.ActorKey].GeneralAsync)
                 {
-                    if (localLoans.Count != 0 || callLoans.Count != 0)
+                    if (HasActiveLocalLoans || callLoans.Count != 0)
                         throw Error("BORROW", "actor await cannot preserve a scoped active loan");
                     future = ConsumeIntrinsicReceiver(future);
                     string task = result.Void ? future.Code : future.Code + ".TakeAsync()";
@@ -728,7 +791,14 @@ public static partial class OresStructuredParser
                 future = ConsumeIntrinsicReceiver(future);
                 return new Value(Void, Access.Value, $"{mail.Code}.AwaitResponse({future.Code})");
             }
+            if (HasActiveLocalLoans || callLoans.Count != 0)
+            {
+                borrowObserver?.Suspend(Current.Offset);
+                throw Error("BORROW", "await cannot preserve a scoped active loan");
+            }
             future = ConsumeIntrinsicReceiver(future);
+            borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
+            borrowObserver?.Suspend(Current.Offset);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
                 result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);
         }
@@ -741,7 +811,11 @@ public static partial class OresStructuredParser
             Line(indentation, "try");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-            bool successReturns = Statements(indentation + 1, "}");
+            exceptionalFlows.Add(before);
+            borrowObserver?.TryStart(scopes.Count - 1);
+            bool successReturns;
+            try { successReturns = Statements(indentation + 1, "}"); }
+            finally { exceptionalFlows.RemoveAt(exceptionalFlows.Count - 1); }
             Expect("}");
             LeaveScope();
             Dictionary<Binding, BindingLiveness> afterSuccess = LiveBindings();
@@ -752,8 +826,13 @@ public static partial class OresStructuredParser
             Expect(")"); Expect("{");
             // A failing expression may already have consumed an owner.
             // Only owners live on both possible paths remain usable.
-            Join(before, afterSuccess);
-            Line(indentation, "catch (Exception)");
+            Restore(before);
+            var reportHandler = borrowObserver?.TryCatch();
+            // Guest ordinary throws include the CLR checked arithmetic
+            // exceptions emitted by this compiler. Panic, raise, scheduler
+            // cancellation and host faults must escape guest catch.
+            string caught = "guestCatch_" + Current.Offset.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Line(indentation, $"catch (Exception {caught}) when ({caught} is Ores.Net.Runtime.GuestThrowSignal or OverflowException or DivideByZeroException)");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
             bool catchReturns = Statements(indentation + 1, "}");
@@ -761,6 +840,8 @@ public static partial class OresStructuredParser
             LeaveScope();
             Line(indentation, "}");
             if (catchReturns) Restore(afterSuccess);
+            else if (!successReturns) Join(afterSuccess, LiveBindings());
+            borrowObserver?.TryEnd(reportHandler);
             return successReturns && catchReturns;
         }
     }

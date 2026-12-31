@@ -54,7 +54,7 @@ public static partial class OresStructuredParser
                 throw Error("EFFECT", "source file and database capabilities require root admission");
             if (module == FileModule && operation == "open_text_tail")
             {
-                if (!method.Suspend || localLoans.Count != 0 || callLoans.Count != 0)
+                if (!method.Suspend || HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("EFFECT", "tail snapshot requires a suspended caller with no active loans");
                 string args = Arguments([new Parameter("path", Text, ParameterMode.Value),
                     new Parameter("window", Int, ParameterMode.Value)]);
@@ -188,7 +188,7 @@ public static partial class OresStructuredParser
 
         private Value ReadSelectExpression()
         {
-            if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+            if (!method!.Suspend || method.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
                 throw Error("EFFECT", "selection requires an admitted suspended root without active loans");
             if (!Take("<"))
             {

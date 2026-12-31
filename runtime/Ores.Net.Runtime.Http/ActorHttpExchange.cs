@@ -73,6 +73,9 @@ public sealed class ActorHttpExchange
     public void SetResponseHeader(ActorContext actor, string name, string value) =>
         _lease.SetResponseHeader(actor, _generation, name, value);
 
+    internal void SetSourceResponseHeader(ActorContext actor, string name, string value) =>
+        _lease.SetResponseHeader(actor, _generation, name, value, sourceValidation: true);
+
     /// <summary>Starts native async response I/O; never blocks the actor carrier.</summary>
     public void Respond(ActorContext actor, int status, string contentType, string body) =>
         _lease.Respond(actor, _generation, status, contentType, body);
@@ -105,6 +108,8 @@ public sealed class ActorHttpExchange
         _lease.BindSourceTask(actor, _generation, task, mail);
     internal void ScheduleSourceAwait(ActorContext actor, Task task, Action<ActorContext> continuation) =>
         _lease.ScheduleSourceAwait(actor, _generation, task, continuation);
+    internal void ScheduleSourceCooperate(ActorContext actor, Action<ActorContext> continuation) =>
+        _lease.ScheduleSourceCooperate(actor, _generation, continuation);
     internal void ValidateSourceOwner(ActorContext actor) =>
         _lease.Read(actor, _generation, _ => true);
 }
@@ -130,6 +135,7 @@ internal sealed class HttpExchangeLease
     private ISourceReceiveControl? _sourceReceive;
     private readonly Dictionary<string, string> _responseHeaders = new(StringComparer.OrdinalIgnoreCase);
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _transportReady;
     private ActorRef _owner;
     private ulong _generation = 1;
     private bool _claimed;
@@ -145,10 +151,11 @@ internal sealed class HttpExchangeLease
     private ActorArenaHandle? _body;
 
     internal HttpExchangeLease(ActorRuntime runtime, HostContinuationScheduler scheduler, CarrierHttpConnection http, byte[] body, int maxResponseBytes,
-        CancellationToken cancellation, SourceHttpMetadata? sourceMetadata = null)
+        CancellationToken cancellation, TaskCompletionSource<bool> transportReady, SourceHttpMetadata? sourceMetadata = null)
     {
         _runtime = runtime; _scheduler = scheduler; _http = http; _transitBody = body;
         _maxResponseBytes = maxResponseBytes; _cancellation = cancellation; _sourceMetadata = sourceMetadata;
+        _transportReady = transportReady;
         RequestId = sourceMetadata?.RequestId ?? Guid.NewGuid().ToString("D");
         if (sourceMetadata is not null)
             foreach (var (name, value) in sourceMetadata.ResponseHeaders)
@@ -277,6 +284,17 @@ internal sealed class HttpExchangeLease
             control = _sourceReceive ?? throw new InvalidOperationException("Source logical receive is unbound");
         }
         control.ScheduleAwait(actor, task, continuation);
+    }
+
+    internal void ScheduleSourceCooperate(ActorContext actor, ulong generation, Action<ActorContext> continuation)
+    {
+        ISourceReceiveControl control;
+        lock (_gate)
+        {
+            RequireOwner(actor, generation);
+            control = _sourceReceive ?? throw new InvalidOperationException("Source logical receive is unbound");
+        }
+        control.ScheduleCooperate(actor, continuation);
     }
 
     internal CancellationToken SourceCancellation => _cancellation;
@@ -582,7 +600,7 @@ internal sealed class HttpExchangeLease
                     _completion.TrySetException(failure);
                     throw failure;
                 }
-                if (terminal) _completion.TrySetResult();
+                if (terminal) CompletePhysicalResponse();
             });
             _physicalOperation = physical;
             return physical;
@@ -604,23 +622,27 @@ internal sealed class HttpExchangeLease
         }
     }
 
-    internal void SetResponseHeader(ActorContext actor, ulong generation, string name, string value)
+    internal void SetResponseHeader(ActorContext actor, ulong generation, string name, string value,
+        bool sourceValidation = false)
     {
         lock (_gate)
         {
             RequireOwner(actor, generation);
             if (_pending) throw new InvalidOperationException("HTTP response already started");
-            ValidateResponseHeader(_responseHeaders, name, value);
+            ValidateResponseHeader(_responseHeaders, name, value, sourceValidation);
         }
     }
 
-    internal static void ValidateResponseHeader(Dictionary<string, string> headers, string name, string value)
+    internal static void ValidateResponseHeader(Dictionary<string, string> headers, string name, string value,
+        bool sourceValidation = false)
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(value);
         if (name.Length is < 1 or > 128 || name.Any(c => !IsHeaderNameCharacter(c)) ||
             TransportHeaders.Contains(name))
-            throw new ArgumentException("Invalid or transport-owned HTTP response header");
+            throw sourceValidation
+                ? GuestResults.Throw(new GuestError("HttpError", "Invalid or transport-owned HTTP response header"))
+                : new ArgumentException("Invalid or transport-owned HTTP response header");
 
         bool replaces = headers.TryGetValue(name, out string? previous);
         int oldSize = replaces ? name.Length + previous!.Length + 4 : 0;
@@ -628,9 +650,13 @@ internal sealed class HttpExchangeLease
         int remaining = MaxResponseHeaderBytes - responseHeaderBytes + oldSize;
         if ((!replaces && headers.Count == MaxResponseHeaders) ||
             value.Length > remaining - name.Length - 4)
-            throw new ArgumentOutOfRangeException(nameof(value), "HTTP response header budget exceeded");
+            throw sourceValidation
+                ? GuestResults.Throw(new GuestError("ResourceLimitError", "HTTP response header budget exceeded"))
+                : new ArgumentOutOfRangeException(nameof(value), "HTTP response header budget exceeded");
         if (value.Any(c => c is < ' ' or > '~'))
-            throw new ArgumentException("Invalid HTTP response header value", nameof(value));
+            throw sourceValidation
+                ? GuestResults.Throw(new GuestError("HttpError", "Invalid HTTP response header value"))
+                : new ArgumentException("Invalid HTTP response header value", nameof(value));
         headers[name] = value;
     }
 
@@ -656,9 +682,20 @@ internal sealed class HttpExchangeLease
         finally { pin.Dispose(); }
         // Publish only after the physical write and pin retirement, on the
         // same shared carrier scheduler that executes transport work.
-        if (failure is null) _completion.TrySetResult();
+        if (failure is null) CompletePhysicalResponse();
         else _completion.TrySetException(guestErrors && failure is IOException
             ? GuestResults.Throw(new GuestError("HttpError", failure.Message)) : failure);
+    }
+
+    private void CompletePhysicalResponse()
+    {
+        // Only the physical writer can publish successful completion. It has
+        // already finished writing and released its lifetime pin. Snapshot the
+        // same exchange's reuse decision before notifying the actor and session.
+        // If cancellation/failure won the completion race, DispatchAsync still
+        // owns the final error path and transport decision.
+        bool reusable = _http!.CanReuse;
+        if (_completion.TrySetResult()) _transportReady.TrySetResult(reusable);
     }
 
     internal async Task CloseAsync()

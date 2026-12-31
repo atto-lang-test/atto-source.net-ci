@@ -70,11 +70,14 @@ public static partial class OresStructuredParser
         private readonly SourceScope[] sourceScopes;
         private readonly Dictionary<string, SourceScope> sourceByIdentity;
         private readonly SourceScope entryScope;
+        private readonly bool requireExplicitSupervisor;
         private SourceScope currentScope;
         private List<Token> tokens;
 
         internal NominalSourceReader(IReadOnlyList<ResolvedSourceUnit> units)
         {
+            requireExplicitSupervisor = Ores.Net.Runtime.SourceWorkersPolicy.RequireExplicitSupervisor();
+            _ = Ores.Net.Runtime.SourceWorkersPolicy.ChildLimit();
             sourceScopes = units.Select((unit, ordinal) => new SourceScope(unit, ordinal)).ToArray();
             sourceByIdentity = sourceScopes.ToDictionary(scope => scope.Unit.Identity, StringComparer.Ordinal);
             entryScope = sourceScopes.Single(scope => scope.Unit.Entry);
@@ -89,7 +92,7 @@ public static partial class OresStructuredParser
             index = at;
         }
 
-        private sealed record NominalType(string Name, NominalType? Argument = null, NominalType? Error = null, int Arity = 0)
+        internal sealed record NominalType(string Name, NominalType? Argument = null, NominalType? Error = null, int Arity = 0)
         {
             internal bool Shared => Name == "Shared" && Argument is not null;
             internal bool Array => Name == "Array" && Argument is not null;
@@ -115,14 +118,17 @@ public static partial class OresStructuredParser
         private bool UsesSourceRuntime => usesHttp || usesProcessIo || usesLocalActors || usesTasks;
 
         private enum Access { Value, Place, Owned, Borrow }
-        private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake }
-        private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default);
-        private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode);
+        private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake, TerminalExchange }
+        private enum CallLabelKind { None, Ordinal, Declaration }
+        private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default,
+            bool FreshNominalDefault = false);
+        private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode, string? NamedLifetime = null);
         private sealed record Method(string Name, string Unit, string? Owner, bool Public, bool MutableReceiver, bool Routine,
             NominalType Result, IReadOnlyList<Parameter> Parameters, int BodyStart, int BodyEnd,
             bool Constructor = false, bool Static = false, bool ExpressionBody = false,
             bool Suspend = false, string? ActorKey = null, bool SignatureOnly = false,
-            bool ActorHook = false, bool StateRead = false, bool StateWrite = false, bool ActorHelper = false);
+            bool ActorHook = false, bool StateRead = false, bool StateWrite = false, bool ActorHelper = false,
+            LifetimeSelector? NamedLifetime = null, ReturnedFieldLoan? FieldLoan = null);
         private sealed class Class(string name, string unit, bool isPublic, bool interfaceType = false, bool actorState = false)
         {
             internal string Name { get; } = name;
@@ -136,11 +142,11 @@ public static partial class OresStructuredParser
             internal Dictionary<string, List<Method>> Methods { get; } = new(StringComparer.Ordinal);
         }
 
-        private sealed class Binding(string name, NominalType type, bool owns, bool mutable,
+        internal sealed class Binding(string name, NominalType type, bool owns, bool mutable,
             bool writable, Loan? loan = null, int ordinal = 0, bool responseFuture = false)
         {
             internal string Name { get; } = name;
-            internal string Code { get; } = BindingIdentifier(name) + "_" + ordinal.ToString(CultureInfo.InvariantCulture);
+            internal string Code { get; } = BindingIdentifier(name, ordinal);
             internal NominalType Type { get; } = type;
             internal bool Owns { get; } = owns;
             internal bool Mutable { get; } = mutable;
@@ -152,18 +158,37 @@ public static partial class OresStructuredParser
             internal HashSet<string> MovedProjections { get; } = new(StringComparer.Ordinal);
         }
 
-        private sealed record Loan(Binding Root, string Path, bool Mutable);
+        internal sealed class Loan(Binding root, string path, bool mutable, bool returnedRead = false)
+        {
+            internal Binding Root { get; } = root;
+            internal string Path { get; } = path;
+            internal bool Mutable { get; } = mutable;
+            internal bool ReturnedRead { get; } = returnedRead;
+            // Synthetic iteration and temporary call loans have no lexical
+            // borrower. Their authority cannot expire via local liveness.
+            internal Binding? Borrower { get; set; }
+            internal bool Active => Borrower?.Live != false;
+        }
 
         private sealed record Value(NominalType Type, Access Mode, string Code, Binding? Binding = null,
             bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
-            bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false);
+            bool ResponseFuture = false, string? MoveCode = null, bool BorrowedResponseFuture = false,
+            bool RequiresImmediateAwait = false, bool IndependentScalarTimer = false, int ReportOwner = 0,
+            bool ExplicitBorrow = false, bool ReturnedReadBorrow = false, bool ReadonlyIntermediate = false,
+            bool ExplicitOwnershipTransfer = false);
 
         private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
         private readonly List<Dictionary<string, Binding>> scopes = [];
         private readonly List<Loan> callLoans = [];
+        internal sealed record CallTemporary(Binding? BorrowedOwner, int TransferredOwner);
+        private readonly List<CallTemporary> callTemporaries = [];
         private readonly List<Loan> localLoans = [];
-        private readonly List<bool> loopBreaks = [];
+        private IEnumerable<Loan> ActiveLocalLoans => localLoans.Where(loan => loan.Active);
+        private bool HasActiveLocalLoans => ActiveLocalLoans.Any();
+        private int nonRetiringFlowDepth;
+        private readonly List<LoopFlow> loops = [];
+        private readonly List<Dictionary<Binding, BindingLiveness>> exceptionalFlows = [];
         private int loopBreakFloor;
         private NominalType? expectedExpression;
         private Binding? selfBinding;
@@ -184,6 +209,8 @@ public static partial class OresStructuredParser
         private static string FunctionIdentifier(string name) => "Call_" + name;
         private static string FieldIdentifier(string name) => "Field_" + name;
         private static string BindingIdentifier(string name) => "Local_" + name;
+        private static string BindingIdentifier(string name, int ordinal) =>
+            BindingIdentifier(name) + "_" + ordinal.ToString(CultureInfo.InvariantCulture);
 
         private bool Take(string text)
         {
@@ -299,6 +326,7 @@ public static partial class OresStructuredParser
 
         private string TypeCode(NominalType type) => type switch
         {
+            { Name: "@lifetime-type", Argument: null } => "__LifetimeType",
             { Name: "int", Argument: null } => "long",
             { Name: "bool", Argument: null } => "bool",
             { Name: "void", Argument: null } => "void",
@@ -502,11 +530,19 @@ public static partial class OresStructuredParser
                     bool mutableAccess = Take("mut");
                     NominalType type = ReadType();
                     string fieldName = Name();
-                    string? initial = Take("=") ? FieldDefault(type) : null;
+                    string? initial = null;
+                    bool nominalDefault = false;
+                    if (Take("="))
+                    {
+                        nominalDefault = Current.Text == "new" && !type.Array && !type.Scalar;
+                        initial = nominalDefault ? ReadNominalFieldDefault(type) : FieldDefault(type);
+                    }
                     Expect(";");
                     if (owner.Fields.Any(field => field.Name == fieldName) || owner.Methods.ContainsKey(fieldName))
                         throw Error("DUPLICATE", "field " + fieldName);
-                    owner.Fields.Add(new Field(fieldName, type, publicMember, mutableField, mutableAccess || mutableField && type.Owned, initial));
+                    // A rebindable field slot does not by itself grant writes
+                    // to the referenced object. Only explicit mut does so.
+                    owner.Fields.Add(new Field(fieldName, type, publicMember, mutableField, mutableAccess, initial, nominalDefault));
                     continue;
                 }
                 if (Current.Text == "constructor")
@@ -539,6 +575,9 @@ public static partial class OresStructuredParser
             string name;
             if (constructor) { Expect("constructor"); name = "constructor"; }
             else name = Name();
+            if (Current.Text == "<")
+                return ReadLifetimeSelector(name, owner, isPublic, routine, constructor, staticMethod, suspend,
+                    actorKey, signatureOnly);
             Expect("(");
             bool mutableReceiver = constructor;
             bool receiverOnly = false;
@@ -582,6 +621,14 @@ public static partial class OresStructuredParser
             if (!constructor && !(actorHook && name == "init" && Current.Text is "using" or "{"))
             {
                 if (!Take(":")) Expect("->");
+                if (Take("Borrow"))
+                {
+                    Expect("<");
+                    NominalType referent = ReadType();
+                    Expect(">");
+                    return ReadReturnedFieldLoan(name, referent, parameters, owner, isPublic, mutableReceiver,
+                        routine, constructor, staticMethod, suspend, actorKey, signatureOnly);
+                }
                 result = ReadType();
             }
             // A suspended invocation needs a retained exclusive-loan proof.
@@ -832,7 +879,7 @@ public static partial class OresStructuredParser
                     foreach (Method required in contract.Methods.Values.SelectMany(overloads => overloads))
                     {
                         if (!owner.Methods.TryGetValue(required.Name, out List<Method>? candidates) ||
-                            !candidates.Any(candidate => candidate.Public && !candidate.Static &&
+                            !candidates.Any(candidate => candidate.Public && !candidate.Static && candidate.FieldLoan is null &&
                                 candidate.Result == required.Result && candidate.MutableReceiver == required.MutableReceiver &&
                                 candidate.Parameters.Select(parameter => (parameter.Type, parameter.Mode))
                                     .SequenceEqual(required.Parameters.Select(parameter => (parameter.Type, parameter.Mode)))))
@@ -840,6 +887,7 @@ public static partial class OresStructuredParser
                     }
                 }
             }
+            ValidateNominalFieldDefaults();
             foreach (Method function in functions.Values)
             {
                 SwitchScope(sourceByIdentity[function.Unit]);
@@ -891,9 +939,11 @@ public static partial class OresStructuredParser
 
         private void ValidateSignature(Method declaration)
         {
-            ValidateType(declaration.Result, allowVoid: true);
+            if (declaration.Result != LifetimeTypeParameter) ValidateType(declaration.Result, allowVoid: true);
             foreach (Parameter parameter in declaration.Parameters)
-                ValidateType(parameter.Type);
+                if (parameter.Type != LifetimeTypeParameter) ValidateType(parameter.Type);
+            ValidateLifetimeSelector(declaration);
+            ValidateReturnedFieldLoan(declaration);
         }
 
         private bool Frozen(Class owner) =>
@@ -977,6 +1027,12 @@ public static partial class OresStructuredParser
                         string processEntry = entry.Result.Void
                             ? $"async () => {{ await {invocation}; return 0L; }}" : $"() => {invocation}";
                         Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")}{(usesNetwork ? ", tcpNetwork: true" : "")});");
+                    }
+                    else if (usesLocalActors)
+                    {
+                        string actorEntry = entry.Result.Void
+                            ? $"async () => {{ await {invocation}; return 0L; }}" : $"() => {invocation}";
+                        Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunActorProgramAsync({actorEntry});");
                     }
                     else if (entry.Result.Void)
                         Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync(() => {invocation}); return 0L; }}");
@@ -1261,12 +1317,20 @@ public static partial class OresStructuredParser
             actorTimerAwait = false;
             actorClaimUsed = false;
             SwitchScope(sourceByIdentity[declaration.Unit], declaration.BodyStart);
+            borrowObserver?.Begin(declaration.Name, Current.Offset, declaration.Owner is null && declaration.ActorKey is null &&
+                !declaration.Routine && (declaration.Result.Scalar || declaration.Result.Void || declaration.NamedLifetime is not null) &&
+                !declaration.Parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow ||
+                    declaration.Suspend && parameter.Mode == ParameterMode.Borrow));
             scopes.Clear();
             nextBinding = 0;
             localLoans.Clear();
+            returnedReadLastMention = null;
             callLoans.Clear();
-            loopBreaks.Clear();
+            callTemporaries.Clear();
+            loops.Clear();
+            exceptionalFlows.Clear();
             loopBreakFloor = 0;
+            nonRetiringFlowDepth = 0;
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
             selfBinding = declaration.Owner is null || declaration.Static ? null :
                 new Binding("self", new NominalType(declaration.Owner), false, false, declaration.MutableReceiver);
@@ -1280,7 +1344,8 @@ public static partial class OresStructuredParser
                     if (field.Default is not null) initializedFields.Add(field.Name);
             foreach (Parameter parameter in declaration.Parameters)
                 Bind(parameter.Name, parameter.Type, parameter.Mode == ParameterMode.Take, false,
-                    parameter.Mode is ParameterMode.Take or ParameterMode.MutBorrow && !parameter.Type.Shared);
+                    parameter.Mode is ParameterMode.Take or ParameterMode.MutBorrow && !parameter.Type.Shared,
+                    reportParameter: true);
             bool localActor = declaration.ActorKey is { } key && localActors.ContainsKey(key);
             Binding? hookMail = declaration.ActorHook || declaration.ActorHelper
                 ? Bind("_actor_mail", localActor ? LocalActorContextType : HttpMail, false, false) : null;
@@ -1310,22 +1375,36 @@ public static partial class OresStructuredParser
                 arguments += (arguments.Length == 0 ? "" : ", ") + $"{(localActor ? "SourceLocalActorContext" : "SourceHttpMail")} {hookMail.Code}";
             if (parks && declaration.ActorKey is null)
                 arguments += (arguments.Length == 0 ? "" : ", ") + "SourceHttpMail? __source_mail";
+            bool genericLifetime = declaration.NamedLifetime?.TypeParameter is not null;
+            string generic = genericLifetime ? "<__LifetimeType>" : "";
+            string constraint = genericLifetime ? " where __LifetimeType : class" : "";
             string declarationText = declaration.Constructor
                 ? $"{visibility} {TypeIdentifier(declaration.Owner!)}({arguments})"
-                : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}({arguments})";
+                : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}{generic}({arguments}){constraint}";
             Line(1, declarationText);
             Line(1, "{");
             if (declaration.Suspend && declaration.ActorKey is null && Enumerable.Range(declaration.BodyStart,
                 Math.Max(0, declaration.BodyEnd - declaration.BodyStart)).Any(at => tokens[at].Text == "task"))
                 Line(2, "await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();");
             bool returns;
-            if (declaration.ExpressionBody)
+            if (declaration.NamedLifetime is { } selector)
+            {
+                EmitLifetimeSelector(declaration, selector);
+                returns = true;
+            }
+            else if (declaration.FieldLoan is { } fieldLoan)
+            {
+                EmitReturnedFieldLoan(declaration, fieldLoan);
+                returns = true;
+            }
+            else if (declaration.ExpressionBody)
             {
                 Value result = Expression(expected: declaration.Result);
                 result = CheckArgument(result, declaration.Result,
                     declaration.Result.Scalar || declaration.Result.Void ? ParameterMode.Value : ParameterMode.ImplicitTake);
                 RequireLocalActorInitialization();
                 Line(2, declaration.Result.Void ? result.Code + ";" : $"return {result.Code};");
+                borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
                 returns = true;
             }
             else returns = Statements(2, "}");
@@ -1338,22 +1417,40 @@ public static partial class OresStructuredParser
             if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
                 throw Error("RETURN", "callable requires its declared terminal return");
             Line(1, "}");
+            if (!returns) borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
+            borrowObserver?.Accept(Current.Offset);
             method = null;
         }
 
         private Binding Bind(string name, NominalType type, bool owner, bool mutable,
-            bool writable = false, Loan? loan = null, bool responseFuture = false)
+            bool writable = false, Loan? loan = null, bool responseFuture = false,
+            int reportOwner = 0, bool reportParameter = false)
         {
             if (currentScope.Imports.ContainsKey(name) || scopes.Any(scope => scope.ContainsKey(name)))
                 throw Error("DUPLICATE", "shadowing/duplicate nominal local " + name);
             var binding = new Binding(name, type, owner, mutable, writable, loan, nextBinding++, responseFuture);
             scopes[^1].Add(name, binding);
-            if (loan is not null) localLoans.Add(loan);
+            if (loan is not null)
+            {
+                loan.Borrower = binding;
+                localLoans.Add(loan);
+            }
+            if (borrowObserver is { } observer)
+            {
+                if (!ReportTypeSupported(type)) observer.Unavailable("nominal value type outside the ownership report profile");
+                observer.Bind(binding, Current.Offset, reportOwner, reportParameter);
+            }
             return binding;
         }
 
+        private bool ReportTypeSupported(NominalType type) => type.Scalar || type == ErrorValue ||
+            type.Future && (type.Argument!.Scalar || type.Argument.Void) ||
+            classes.TryGetValue(type.Name, out Class? owner) && !owner.Interface && !owner.ActorState &&
+                owner.Fields.All(field => field.Type.Scalar) && owner.Methods.Count == 0 && owner.Constructors.Count == 0;
+
         private void LeaveScope()
         {
+            borrowObserver?.LeaveScope(scopes[^1].Values, Current.Offset);
             foreach (Binding binding in scopes[^1].Values)
             {
                 if (binding.Loan is not { } loan) continue;
@@ -1370,7 +1467,7 @@ public static partial class OresStructuredParser
             first.StartsWith(second + "[]", StringComparison.Ordinal);
 
         private bool HasConflictingLoan(Value value, bool mutable) => value.Binding is { } root &&
-            callLoans.Concat(localLoans).Any(loan =>
+            callLoans.Concat(ActiveLocalLoans).Any(loan =>
                 loan.Root == root && Overlaps(loan.Path, value.Path) && (mutable || loan.Mutable));
 
         private void RequireCompleteConstructor()
@@ -1381,6 +1478,7 @@ public static partial class OresStructuredParser
 
         private void EnsureReadable(Value value)
         {
+            if (value.Binding is { } observed) borrowObserver?.Read(observed, Current.Offset);
             if (value.Type == SelectResultType && value.Binding is { SelectedValueLive: false })
                 throw Error("MOVED", "selection result contains a moved value");
             if (value.Binding is { } owner && owner.MovedProjections.Any(path => Overlaps(path, value.Path)))
@@ -1393,6 +1491,7 @@ public static partial class OresStructuredParser
 
         private void EnsureWritable(Value value)
         {
+            borrowObserver?.Unavailable("write or exclusive loan requires a checked place report");
             if (!value.Writable)
                 throw Error("BORROW", "operation requires a writable referent");
             if (HasConflictingLoan(value, mutable: true))
@@ -1404,8 +1503,16 @@ public static partial class OresStructuredParser
             for (int i = scopes.Count - 1; i >= 0; i--)
                 if (scopes[i].TryGetValue(name, out Binding? binding))
                 {
+                    if (taskCaptureScope >= 0 && i < taskCaptureScope) borrowObserver?.ChildCapture();
                     if (!binding.Live && !(allowReinitialize && binding.Mutable && binding.Owns))
+                    {
+                        borrowObserver?.Read(binding, Current.Offset);
+                        if (binding.Loan is not null)
+                            throw Error("BORROW", "E_BORROW_ACROSS_SUSPENSION: local loan " + name + " expired at a prior await");
+                        if (binding.Type == Int || binding.Type == Bool)
+                            throw Error("DROPPED", "scalar " + name + " has already been dropped");
                         throw Error("MOVED", "owner " + name + " has already moved");
+                    }
                     if (taskCaptureScope >= 0 && i < taskCaptureScope && (!binding.Type.Copy || binding.Mutable))
                         return CaptureMovedTaskOwner(binding, i);
                     if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
@@ -1417,11 +1524,24 @@ public static partial class OresStructuredParser
             throw Error("NAME", "unknown binding " + name);
         }
 
-        private readonly record struct BindingLiveness(bool Live, bool SelectedValueLive, string[] MovedProjections);
+        private readonly record struct BindingLiveness(bool Live, bool SelectedValueLive, string[] MovedProjections)
+        {
+            internal static BindingLiveness Capture(Binding binding) =>
+                new(binding.Live, binding.SelectedValueLive, binding.MovedProjections.ToArray());
+
+            internal BindingLiveness Join(BindingLiveness other) => new(
+                Live && other.Live, SelectedValueLive && other.SelectedValueLive,
+                (MovedProjections ?? []).Union(other.MovedProjections ?? [], StringComparer.Ordinal).ToArray());
+        }
+
+        private sealed class LoopFlow(Dictionary<Binding, BindingLiveness> entry)
+        {
+            internal Dictionary<Binding, BindingLiveness> Entry { get; } = entry;
+            internal Dictionary<Binding, BindingLiveness>? Breaks { get; set; }
+        }
 
         private Dictionary<Binding, BindingLiveness> LiveBindings() =>
-            scopes.SelectMany(scope => scope.Values).ToDictionary(binding => binding,
-                binding => new BindingLiveness(binding.Live, binding.SelectedValueLive, binding.MovedProjections.ToArray()));
+            scopes.SelectMany(scope => scope.Values).ToDictionary(binding => binding, BindingLiveness.Capture);
 
         private static void Restore(Dictionary<Binding, BindingLiveness> state)
         {
@@ -1433,22 +1553,53 @@ public static partial class OresStructuredParser
             }
         }
 
-        private static void Join(Dictionary<Binding, BindingLiveness> previous, Dictionary<Binding, BindingLiveness> branch)
-        {
-            foreach (var (binding, live) in previous)
-            {
-                var other = branch.GetValueOrDefault(binding);
-                binding.Live = live.Live && other.Live;
-                binding.SelectedValueLive = live.SelectedValueLive && other.SelectedValueLive;
-                binding.MovedProjections.Clear();
-                binding.MovedProjections.UnionWith(live.MovedProjections ?? []);
-                binding.MovedProjections.UnionWith(other.MovedProjections ?? []);
-            }
-        }
+        private static void Join(Dictionary<Binding, BindingLiveness> previous, Dictionary<Binding, BindingLiveness> branch) =>
+            Restore(previous.ToDictionary(pair => pair.Key, pair => pair.Value.Join(branch.GetValueOrDefault(pair.Key))));
 
         private static bool RepeatingMove(Binding binding, BindingLiveness before) =>
             before.Live && !binding.Live || before.SelectedValueLive && !binding.SelectedValueLive ||
             binding.MovedProjections.Any(path => !(before.MovedProjections ?? []).Contains(path));
+
+        private void RequireLoopOwnersPreserved(Dictionary<Binding, BindingLiveness> entry)
+        {
+            foreach (var (binding, live) in entry)
+                if (RepeatingMove(binding, live))
+                    throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+        }
+
+        private void RecordLoopBreak(LoopFlow loop)
+        {
+            // A terminating branch is removed from the conditional's normal
+            // successor. Preserve its actual ownership state for the loop exit.
+            var previous = loop.Breaks;
+            loop.Breaks = loop.Entry.Keys.ToDictionary(binding => binding, binding =>
+                previous is null ? BindingLiveness.Capture(binding) :
+                    previous[binding].Join(BindingLiveness.Capture(binding)));
+        }
+
+        private void FinishLoop(LoopFlow loop, bool bodyTerminates, bool maySkip)
+        {
+            if (!bodyTerminates) RequireLoopOwnersPreserved(loop.Entry);
+            if (maySkip)
+            {
+                // A while/for can execute zero times; join its entry with every
+                // explicit break before admitting a subsequent owner read.
+                if (loop.Breaks is { } breaks) Join(loop.Entry, breaks);
+                else Restore(loop.Entry);
+            }
+            else if (loop.Breaks is { } breaks) Restore(breaks);
+        }
+
+        // An exception may leave immediately after a move, even where a branch
+        // subsequently returns or restores the owner. Keep its conservative
+        // state in every enclosing catch's entry snapshot.
+        private void RecordExceptionalMove(Binding binding, int movedOwner = 0)
+        {
+            foreach (var exceptional in exceptionalFlows)
+                if (exceptional.TryGetValue(binding, out var previous))
+                    exceptional[binding] = previous.Join(BindingLiveness.Capture(binding));
+            borrowObserver?.ExceptionalMove(scopes, callLoans, callTemporaries, movedOwner, Current.Offset);
+        }
 
         private bool Statements(int indentation, params string[] terminators)
         {
@@ -1458,6 +1609,7 @@ public static partial class OresStructuredParser
                 if (Current.Text.Length == 0) throw Error("SYNTAX", "unterminated statement block");
                 if (returns) throw Error("FLOW", "unreachable statement");
                 if (++emittedStatements > 32768) throw Error("LIMIT", "statement budget");
+                EndUnusedReturnedReadLoans();
                 if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
                     throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
                 if (method.ActorKey is not null && Current.Text == "self" &&
@@ -1507,6 +1659,7 @@ public static partial class OresStructuredParser
                         Expect(";");
                         Line(indentation, $"return {result.Code};");
                     }
+                    borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
                     returns = true;
                 }
                 else if (Take("if"))
@@ -1526,8 +1679,11 @@ public static partial class OresStructuredParser
                         continue;
                     }
                     Expect("match");
-                    bool nominalMail = InLocalActor && Current.Text == "<" && index + 5 < tokens.Count &&
-                        tokens[index + 4].Text == "." && tokens[index + 5].Text == "value";
+                    borrowObserver?.Unavailable("match ownership requires its typed arm graph");
+                    int subject = index + (Current.Text == "<" ? 3 : 0);
+                    bool nominalMail = InLocalActor && subject + 3 < tokens.Count &&
+                        tokens[subject + 1].Text == "." && tokens[subject + 2].Text == "value" &&
+                        tokens[subject + 3].Text == "over";
                     returns = nominalMail ? ReadLocalMailMatch(indentation) : ReadChannelWriteMatch(indentation);
                 }
                 else if (Current.Text == "val" && index + 1 < tokens.Count && tokens[index + 1].Text == "(")
@@ -1536,7 +1692,8 @@ public static partial class OresStructuredParser
                     Local(indentation);
                 else if (Take("writech"))
                 {
-                    if (!method.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+                    borrowObserver?.Unavailable("channel transfer graph requires its typed receipt");
+                    if (!method.Suspend || method.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
                         throw Error("EFFECT", "channel write requires a suspended task without active loans");
                     Value channel = Prefix();
                     if (!channel.Type.Channel) throw Error("TYPE", "writech requires a typed channel");
@@ -1554,14 +1711,17 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("for"))
                 {
+                    borrowObserver?.Unavailable("for-loop report requires update and condition edges");
                     if (method!.Constructor) RequireCompleteConstructor();
-                    ForStatement(indentation);
+                    nonRetiringFlowDepth++;
+                    try { ForStatement(indentation); }
+                    finally { nonRetiringFlowDepth--; }
                 }
                 else if (Take("rt"))
                 {
                     Expect("cooperate");
                     Take(";");
-                    if (!method.Suspend || localLoans.Count != 0 || callLoans.Count != 0 || inStateGuard)
+                    if (!method.Suspend || HasActiveLocalLoans || callLoans.Count != 0 || inStateGuard)
                         throw Error("EFFECT", "cooperation requires an admitted suspension frame without live loans");
                     if (method.ActorKey is null)
                         Line(indentation, "await SourceHttpEnvironment.CooperateAsync();");
@@ -1574,6 +1734,8 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("while"))
                 {
+                    borrowObserver?.Unavailable("while-loop report requires its condition edge");
+                    nonRetiringFlowDepth++;
                     Dictionary<Binding, BindingLiveness> before = LiveBindings();
                     Value condition = Expression();
                     RequireType(condition, Bool);
@@ -1581,18 +1743,20 @@ public static partial class OresStructuredParser
                     Line(indentation, $"while ({condition.Code})");
                     Line(indentation, "{");
                     scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-                    loopBreaks.Add(false);
-                    Statements(indentation + 1, "done");
-                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
+                    var loop = new LoopFlow(before);
+                    RequireLoopOwnersPreserved(before);
+                    loops.Add(loop);
+                    bool bodyTerminates = Statements(indentation + 1, "done");
+                    loops.RemoveAt(loops.Count - 1);
                     Expect("done");
                     LeaveScope();
                     Line(indentation, "}");
-                    foreach (var (binding, live) in before)
-                        if (RepeatingMove(binding, live))
-                            throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+                    FinishLoop(loop, bodyTerminates, maySkip: true);
+                    nonRetiringFlowDepth--;
                 }
                 else if (Take("loop"))
                 {
+                    nonRetiringFlowDepth++;
                     if (method!.ActorKey is not null && (InLocalActor || !httpActors[method.ActorKey].GeneralAsync))
                         throw Error("EFFECT", "actor loop requires a general actor receive frame");
                     if (method.Constructor) RequireCompleteConstructor();
@@ -1601,37 +1765,61 @@ public static partial class OresStructuredParser
                     Line(indentation, "while (true)");
                     Line(indentation, "{");
                     scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-                    loopBreaks.Add(false);
-                    Statements(indentation + 1, "}");
-                    bool hasBreak = loopBreaks[^1];
-                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
+                    var loop = new LoopFlow(before);
+                    borrowObserver?.LoopStart(scopes.Count - 1);
+                    loops.Add(loop);
+                    bool bodyTerminates = Statements(indentation + 1, "}");
+                    bool hasBreak = loop.Breaks is not null;
+                    loops.RemoveAt(loops.Count - 1);
                     Expect("}");
                     // Preserve checked trailing code in the historical loop profile,
                     // while a final non-breaking loop has no callable fallthrough.
                     returns = !hasBreak && terminators.Contains(Current.Text, StringComparer.Ordinal);
                     LeaveScope();
                     Line(indentation, "}");
-                    foreach (var (binding, live) in before)
-                        if (RepeatingMove(binding, live))
-                            throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+                    FinishLoop(loop, bodyTerminates, maySkip: false);
+                    borrowObserver?.LoopEnd();
+                    nonRetiringFlowDepth--;
                 }
                 else if (Take("break"))
                 {
-                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "break requires a local loop");
-                    loopBreaks[^1] = true;
+                    if (loops.Count <= loopBreakFloor) throw Error("FLOW", "break requires a local loop");
+                    RecordLoopBreak(loops[^1]);
+                    borrowObserver?.LoopExit(scopes, Current.Offset, breaks: true);
                     Expect(";");
                     Line(indentation, "break;");
                     returns = true;
                 }
                 else if (Take("continue"))
                 {
-                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "continue requires a local loop");
+                    if (loops.Count <= loopBreakFloor) throw Error("FLOW", "continue requires a local loop");
+                    RequireLoopOwnersPreserved(loops[^1].Entry);
+                    borrowObserver?.LoopExit(scopes, Current.Offset, breaks: false);
                     Expect(";");
                     Line(indentation, "continue;");
                     returns = true;
                 }
+                else if (Take("drop!"))
+                {
+                    if (method!.ActorKey is not null || inStateGuard || taskCaptureScope >= 0)
+                        throw Error("OWNERSHIP", "scalar drop requires an ordinary local binding outside actor or child-task capture");
+                    Binding binding = Lookup(Name());
+                    if (binding.Type != Int && binding.Type != Bool)
+                    {
+                        borrowObserver?.Unavailable("resource-owning drop requires a deterministic destructor path");
+                        throw Error("OWNERSHIP", "drop requires a resource-free scalar; owning resource cleanup is not admitted");
+                    }
+                    Expect(";");
+                    // Logical scalar release has no destructor. Erase the
+                    // local slot and invalidate it on every outgoing flow.
+                    borrowObserver?.DropScalar(binding, Current.Offset);
+                    binding.Live = false;
+                    RecordExceptionalMove(binding);
+                    Line(indentation, binding.Code + " = default;");
+                }
                 else if (Take("stop!") || Take("stop"))
                 {
+                    borrowObserver?.Unavailable("actor lifecycle ownership is outside the reported profile");
                     if (tokens[index - 1].Text == "stop") Expect("!");
                     Value actor = Expression();
                     if (!actor.Type.ActorReference) throw Error("ACTOR", "stop! requires a typed actor reference");
@@ -1641,8 +1829,9 @@ public static partial class OresStructuredParser
                 else if (Take("try"))
                 {
                     localActorInitConditionalDepth++;
+                    nonRetiringFlowDepth++;
                     try { returns = TryStatement(indentation); }
-                    finally { localActorInitConditionalDepth--; }
+                    finally { localActorInitConditionalDepth--; nonRetiringFlowDepth--; }
                 }
                 else if (Take("panic") || Take("panic!"))
                 {
@@ -1650,15 +1839,20 @@ public static partial class OresStructuredParser
                     Value message = Expression(expected: Text);
                     RequireType(message, Text);
                     Expect(")"); Expect(";");
-                    Line(indentation, $"throw new InvalidOperationException({message.Code});");
+                    Line(indentation, $"throw Ores.Net.Runtime.GuestResults.Panic(Ores.Net.Runtime.GuestResults.CreateError({message.Code}));");
+                    // Panic is terminal for this invocation, including inside
+                    // an ordinary try. Keep only the lexical cleanup exit.
+                    borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
                     returns = true;
                 }
                 else if (Take("throw!"))
                 {
                     Value error = Expression(expected: ErrorValue);
                     error = CheckArgument(error, ErrorValue, ParameterMode.ImplicitTake);
+                    borrowObserver?.DropTemporary(error.ReportOwner, Current.Offset);
                     Expect(";");
                     Line(indentation, $"throw Ores.Net.Runtime.GuestResults.Throw({error.Code});");
+                    borrowObserver?.Throw(scopes, ActiveLocalLoans, Current.Offset);
                     returns = true;
                 }
 
@@ -1705,6 +1899,7 @@ public static partial class OresStructuredParser
             bool braced = Take("{");
             if (!braced && !Take("do")) Expect("then");
             Dictionary<Binding, BindingLiveness> before = LiveBindings();
+            borrowObserver?.IfStart();
             Line(indentation, $"if ({condition.Code})");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
@@ -1715,6 +1910,7 @@ public static partial class OresStructuredParser
             Line(indentation, "}");
             if (braced) Expect("}");
             Restore(before);
+            borrowObserver?.IfElse();
             bool falseReturns = false;
             bool elif = !braced && Take("elif");
             if (elif)
@@ -1740,6 +1936,7 @@ public static partial class OresStructuredParser
             if (trueReturns) Restore(afterFalse);
             else if (falseReturns) Restore(afterTrue);
             else Join(afterTrue, afterFalse);
+            borrowObserver?.IfEnd();
             return trueReturns && falseReturns;
         }
 
@@ -1748,7 +1945,8 @@ public static partial class OresStructuredParser
         private string LocalDeclaration()
         {
             bool mutable = Take("let");
-            if (!mutable && !Take("val")) Expect("const");
+            bool val = !mutable && Take("val");
+            if (!mutable && !val) Expect("const");
             bool mutQualifier = Take("mut");
             NominalType? annotation = null;
             string name;
@@ -1777,8 +1975,12 @@ public static partial class OresStructuredParser
                 throw Error("OWNERSHIP", "owning local requires new, share! or take!; implicit alias denied");
             if (borrowed && value.Binding is null)
                 throw Error("BORROW", "loan from a temporary cannot escape its expression");
-            bool writable = !type.Shared && (owner || borrowed && value.Writable);
-            if (mutQualifier && !writable)
+            // Local binding capability table v2: let controls root replacement.
+            // val requests const mut. Neither ownership nor a new binding alone
+            // grants write access through const, plain let, or a read loan.
+            bool writable = (val || mutQualifier) && !type.Shared &&
+                (owner || borrowed && value.Writable);
+            if (mutQualifier && type.Owned && !writable)
                 throw Error("BORROW", "mutable local qualifier requires writable authority");
             Expect(";");
             if (borrowed)
@@ -1786,13 +1988,14 @@ public static partial class OresStructuredParser
                 if (writable) EnsureWritable(value);
                 else EnsureReadable(value);
             }
-            Loan? loan = borrowed && value.Binding is { } root ? new Loan(root, value.Path, writable) : null;
-            Binding binding = Bind(name, type, owner, mutable, writable, loan, value.ResponseFuture);
+            Loan? loan = borrowed && value.Binding is { } root ? ReturnedOrLexicalLoan(value, root, writable) : null;
+            Binding binding = Bind(name, type, owner, mutable, writable, loan, value.ResponseFuture, value.ReportOwner);
             return $"{TypeCode(type)} {binding.Code} = {value.Code}";
         }
 
         private string Assignment()
         {
+            borrowObserver?.Unavailable("assignment ownership graph requires explicit reinitialization");
             Value place;
             parsingAssignmentTarget = true;
             try
@@ -1805,6 +2008,9 @@ public static partial class OresStructuredParser
                     : Prefix();
             }
             finally { parsingAssignmentTarget = false; }
+            if (!place.Rebind && place.Path.Length != 0 &&
+                (place.ReadonlyIntermediate || place.Binding is { Owns: true, Writable: false }))
+                throw Error("MUTABILITY", "interior assignment requires writable referent authority");
             if (!place.Rebind)
                 throw Error("OWNERSHIP", "assignment requires a rebindable place");
             if (HasConflictingLoan(place, mutable: true))
@@ -1817,7 +2023,7 @@ public static partial class OresStructuredParser
             }
             if (!Take("<-")) Expect("=");
             Value value = Expression(expected: place.Type);
-            if (InLocalActorInit && inStateGuard && localActorInitConditionalDepth == 0 && loopBreaks.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
+            if (InLocalActorInit && inStateGuard && localActorInitConditionalDepth == 0 && loops.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
                 place.Path.StartsWith(".", StringComparison.Ordinal) && !place.Path[1..].Contains('.'))
                 localActorInitialized.Add(place.Path[1..]);
             value = CheckArgument(value, place.Type,
@@ -1875,35 +2081,40 @@ public static partial class OresStructuredParser
             }
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-            loopBreaks.Add(false);
-            Statements(indentation + 1, "}");
-            loopBreaks.RemoveAt(loopBreaks.Count - 1);
+            var loop = new LoopFlow(beforeLoop);
+            RequireLoopOwnersPreserved(beforeLoop);
+            loops.Add(loop);
+            bool bodyTerminates = Statements(indentation + 1, "}");
+            loops.RemoveAt(loops.Count - 1);
             Expect("}");
             LeaveScope();
             Line(indentation, "}");
             if (iterationLoan is not null) localLoans.Remove(iterationLoan);
-            foreach (var (binding, live) in beforeLoop)
-                if (RepeatingMove(binding, live))
-                    throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+            FinishLoop(loop, bodyTerminates, maySkip: true);
             LeaveScope();
         }
 
-        private Value Expression(int precedence = 0, NominalType? expected = null, ParameterMode? argumentMode = null)
+        private Value Expression(int precedence = 0, NominalType? expected = null, ParameterMode? argumentMode = null,
+            bool awaitOperand = false)
         {
             if (++depth > MaxDepth) throw Error("LIMIT", "expression nesting");
             NominalType? previousExpected = expectedExpression;
             expectedExpression = expected;
             try
             {
-                Value left = Prefix(argumentMode);
+                Value left = Prefix(argumentMode, awaitOperand);
                 EnsureReadable(left);
                 while (OperatorPriority(NominalOperator()) is int priority && priority > precedence)
                 {
                     string op = NominalOperator();
                     index += op is "<<<" or ">>>" ? 3 : 1;
                     Dictionary<Binding, BindingLiveness>? before = op is "&&" or "||" ? LiveBindings() : null;
+                    if (before is not null) borrowObserver?.IfStart();
                     Value right = Expression(priority);
-                    if (before is not null) Join(before, LiveBindings());
+                    if (before is not null)
+                    {
+                        Join(before, LiveBindings()); borrowObserver?.IfElse(); borrowObserver?.IfEnd();
+                    }
                     left = Binary(op, left, right);
                 }
                 if (precedence == 0)
@@ -1913,13 +2124,14 @@ public static partial class OresStructuredParser
                 }
                 if (precedence == 0 && Take("?"))
                 {
+                    borrowObserver?.Unavailable("conditional expression requires typed result ownership join");
                     RequireType(left, Bool);
                     Dictionary<Binding, BindingLiveness> before = LiveBindings();
-                    Value yes = Expression(expected: expected, argumentMode: argumentMode);
+                    Value yes = Expression(expected: expected, argumentMode: argumentMode, awaitOperand: awaitOperand);
                     Expect(":");
                     Dictionary<Binding, BindingLiveness> afterYes = LiveBindings();
                     Restore(before);
-                    Value no = Expression(expected: expected ?? yes.Type, argumentMode: argumentMode);
+                    Value no = Expression(expected: expected ?? yes.Type, argumentMode: argumentMode, awaitOperand: awaitOperand);
                     RequireType(no, yes.Type);
                     if (yes.Mode != no.Mode && yes.Type.Owned)
                         throw Error("OWNERSHIP", "conditional arms have differing ownership modes");
@@ -1930,7 +2142,11 @@ public static partial class OresStructuredParser
                     return new Value(yes.Type, yes.Mode, $"({left.Code} ? {yes.Code} : {no.Code})",
                         yes.Type.Owned && yes.Mode != Access.Owned ? yes.Binding : null,
                         yes.Writable && no.Writable, Path: yes.Path,
-                        BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture);
+                        BorrowedResponseFuture: yes.BorrowedResponseFuture || no.BorrowedResponseFuture,
+                        RequiresImmediateAwait: yes.RequiresImmediateAwait || no.RequiresImmediateAwait,
+                        ExplicitBorrow: yes.ExplicitBorrow && no.ExplicitBorrow,
+                        ReturnedReadBorrow: yes.ReturnedReadBorrow || no.ReturnedReadBorrow,
+                        ExplicitOwnershipTransfer: yes.ExplicitOwnershipTransfer || no.ExplicitOwnershipTransfer);
                 }
                 return left;
             }
@@ -1963,24 +2179,29 @@ public static partial class OresStructuredParser
             _ => null
         };
 
-        private Value Prefix(ParameterMode? argumentMode = null)
+        private Value Prefix(ParameterMode? argumentMode = null, bool awaitOperand = false)
         {
             if (Current.Text == "mut")
                 throw Error("BORROW", "E_CALLSITE_MUT_REQUIRES_BORROW: mut is a declaration qualifier; use borrow! at the callsite");
-            if (Take("trap!")) return ReadTrapExpression();
+            if (Take("trap!"))
+            {
+                borrowObserver?.Unavailable("trapped result requires checked success and exception edges");
+                return ReadTrapExpression();
+            }
             if (Take("try"))
             {
                 if (Take("writech")) return ReadImmediateChannelWrite();
                 Expect("readch");
                 if (Current.Text != "stdio") return ReadImmediateChannelRead();
-                if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+                if (!method!.Suspend || method.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("EFFECT", "immediate stdin read requires an admitted process continuation without active loans");
                 Expect("stdio"); Expect("."); Expect("in");
                 return new Value(new NominalType("Option", LineResultType), Access.Owned, "GuestProcessIo.TryReadLine()", Writable: true);
             }
             if (Take("readch"))
             {
-                if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+                borrowObserver?.Unavailable("channel read graph requires its typed receipt");
+                if (!method!.Suspend || method.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("EFFECT", "stdin read requires an admitted suspended root without active loans");
                 if (Take("stdio")) { Expect("."); Expect("in"); }
                 else if (Take("process")) { Expect("."); Expect("stdin"); }
@@ -1995,7 +2216,15 @@ public static partial class OresStructuredParser
                 return new Value(new NominalType("Result", new NominalType("Option", Text), IoErrorValue),
                     Access.Owned, "(await GuestProcessIo.ReadLineAsync())", Writable: true);
             }
-            if (Take("await")) return Take("select") ? ReadSelectExpression() : AwaitValue(Prefix());
+            if (Take("await"))
+            {
+                if (Take("select"))
+                {
+                    borrowObserver?.Unavailable("static select requires checked winning and losing receipt graphs");
+                    return ReadSelectExpression();
+                }
+                return AwaitValue(Prefix(awaitOperand: true));
+            }
             if (Take("!"))
             {
                 Value operand = Prefix();
@@ -2011,19 +2240,20 @@ public static partial class OresStructuredParser
             }
             if (Take("share!"))
             {
+                borrowObserver?.Unavailable("frozen shared identity requires its checked graph");
                 Value operand = Prefix();
                 if (operand.Type.Shared)
                 {
                     EnsureReadable(operand);
                     if (operand.Mode is Access.Value or Access.Owned)
                         throw Error("SHARE", "share! requires an existing shared handle");
-                    return new Value(operand.Type, Access.Owned, operand.Code);
+                    return new Value(operand.Type, Access.Owned, operand.Code, ExplicitOwnershipTransfer: true);
                 }
                 if (operand.Mode != Access.Owned || !classes.TryGetValue(operand.Type.Name, out Class? owner) ||
                     !Frozen(owner))
                     throw Error("SHARE", "share! requires a fresh recursively immutable nominal value");
                 var type = new NominalType("Shared", operand.Type);
-                return new Value(type, Access.Owned, $"new {TypeCode(type)}({operand.Code})");
+                return new Value(type, Access.Owned, $"new {TypeCode(type)}({operand.Code})", ExplicitOwnershipTransfer: true);
             }
             if (Take("take!"))
             {
@@ -2034,6 +2264,7 @@ public static partial class OresStructuredParser
                 Binding? binding = operand.Binding;
                 if (operand.MoveCode is { } move)
                 {
+                    borrowObserver?.Unavailable("partial move requires the projected ownership graph");
                     if (binding is null || !(binding.Owns || inStateGuard && binding.Writable || InStageActor && !inStateGuard && binding.Type.Name == "ActorMail" && operand.Path == ".value") || HasConflictingLoan(operand, mutable: true) ||
                         binding.MovedProjections.Any(path => Overlaps(path, operand.Path)))
                         throw Error("OWNERSHIP", "projection move requires its live unborrowed owner or exclusive state place");
@@ -2043,23 +2274,26 @@ public static partial class OresStructuredParser
                         binding.SelectedValueLive = false;
                     }
                     else binding.MovedProjections.Add(operand.Path);
-                    return new Value(operand.Type, Access.Owned, move, Writable: true);
+                    RecordExceptionalMove(binding);
+                    return new Value(operand.Type, Access.Owned, move, Writable: true, ExplicitOwnershipTransfer: true);
                 }
                 if (binding is null || !binding.Owns || operand.Mode != Access.Place)
                     throw Error("OWNERSHIP", "take! requires an owning local place");
                 EnsureReadable(operand);
+                int reportOwner = borrowObserver?.Move(binding, Current.Offset) ?? 0;
                 if (HasConflictingLoan(operand, mutable: true))
                     throw Error("BORROW", "cannot move an owner borrowed by an active loan");
                 binding.Live = false;
+                RecordExceptionalMove(binding, reportOwner);
                 return new Value(operand.Type, Access.Owned, $"OwnedMove.Take(ref {operand.Code})",
-                    Writable: !operand.Type.Shared);
+                    Writable: !operand.Type.Shared, ReportOwner: reportOwner, ExplicitOwnershipTransfer: true);
             }
             if (Take("borrow!"))
             {
                 // Lexical loans keep their explicit qualifier. At a call, the
                 // already resolved formal can also direct a plain borrow! to
                 // request exclusive authority from an existing writable place.
-                bool writable = Take("mut") || argumentMode == ParameterMode.MutBorrow;
+                bool writable = Take("mut") || argumentMode is ParameterMode.MutBorrow or ParameterMode.TerminalExchange;
                 Value operand;
                 if (!writable) guardReadBorrowDepth++;
                 try { operand = Prefix(); }
@@ -2069,10 +2303,11 @@ public static partial class OresStructuredParser
                 if (writable) EnsureWritable(operand);
                 if (!writable) EnsureReadable(operand);
                 return new Value(operand.Type, Access.Borrow, operand.Code, operand.Binding, writable,
-                    Path: operand.Path);
+                    Path: operand.Path, ExplicitBorrow: true, ReturnedReadBorrow: operand.ReturnedReadBorrow);
             }
             if (Current.Text is "copy!" or "copy!!")
             {
+                borrowObserver?.Unavailable("explicit copy requires a typed copy result event");
                 index++;
                 Value operand = Prefix();
                 if (!operand.Type.Copy)
@@ -2080,14 +2315,26 @@ public static partial class OresStructuredParser
                 EnsureReadable(operand);
                 return new Value(operand.Type, Access.Value, operand.Code);
             }
-            return Postfix(Primary(argumentMode));
+            Value checkedOperand = Postfix(Primary(argumentMode, awaitOperand));
+            if (checkedOperand.RequiresImmediateAwait && !awaitOperand)
+            {
+                borrowObserver?.Unavailable("retained borrowed call rejected by the immediate-await source contract");
+                throw Error("BORROW", "suspending call borrowing a parameter or receiver must be awaited immediately");
+            }
+            return checkedOperand;
         }
 
-        private Value Primary(ParameterMode? argumentMode = null)
+        private Value Primary(ParameterMode? argumentMode, bool awaitOperand)
         {
+            if (Current.Text is "Some" or "None" or "Ok" or "Err" or "spawn" or "emit" or "Channel" or "SelectPlan" or
+                "String" or "string" or "Bytes" or "network" or "Tuple" or "tuple" or "Array" or "http" or "stdio")
+                borrowObserver?.Unavailable("aggregate or hosted operation requires its complete checked ownership graph");
             if (Take("("))
             {
-                Value result = Expression(expected: expectedExpression, argumentMode: argumentMode);
+                // Only grouping preserves the direct await operand. Argument, trap,
+                // selection and other nested expressions check their own use.
+                Value result = Expression(expected: expectedExpression, argumentMode: argumentMode,
+                    awaitOperand: awaitOperand);
                 Expect(")");
                 return result with { Code = "(" + result.Code + ")" };
             }
@@ -2164,11 +2411,14 @@ public static partial class OresStructuredParser
             {
                 NominalType type = ReadType();
                 ValidateType(type);
+                if (borrowObserver is { } observer && !ReportTypeSupported(type))
+                    observer.Unavailable("constructor type outside the ownership report profile");
                 if (type == ErrorValue)
                 {
                     string message = Arguments([new Parameter("message", Text, ParameterMode.Value)]);
                     return new Value(ErrorValue, Access.Owned,
-                        $"Ores.Net.Runtime.GuestResults.CreateError({message})");
+                        $"Ores.Net.Runtime.GuestResults.CreateError({message})",
+                        ReportOwner: borrowObserver?.InitializeTemporary(type, Current.Offset) ?? 0);
                 }
                 if (type.Array)
                 {
@@ -2179,10 +2429,14 @@ public static partial class OresStructuredParser
                 if (!classes.TryGetValue(name, out Class? owner))
                     throw Error("TYPE", "unknown constructor " + name);
                 IReadOnlyList<Parameter> parameters;
+                CallLabelKind labels;
                 if (owner.Constructors.Count == 0)
+                {
                     parameters = owner.Fields.Where(field => field.Default is null)
                         .Select(field => new Parameter(field.Name, field.Type,
                             field.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)).ToArray();
+                    labels = CallLabelKind.Declaration;
+                }
                 else
                 {
                     int arity = CallArity();
@@ -2191,9 +2445,12 @@ public static partial class OresStructuredParser
                     if (!constructor.Public && method!.Owner != owner.Name)
                         throw Error("VISIBILITY", "private constructor");
                     parameters = constructor.Parameters;
+                    labels = constructor.Suspend || constructor.Routine || parksForOutput.Contains(constructor)
+                        ? CallLabelKind.None : CallLabelKind.Ordinal;
                 }
-                string arguments = Arguments(parameters);
-                return new Value(new NominalType(name), Access.Owned, $"new {TypeIdentifier(name)}({arguments})", Writable: true);
+                string arguments = Arguments(parameters, labels: labels);
+                return new Value(new NominalType(name), Access.Owned, $"new {TypeIdentifier(name)}({arguments})", Writable: true,
+                    ReportOwner: borrowObserver?.InitializeTemporary(type, Current.Offset) ?? 0);
             }
             if (Take("self"))
             {
@@ -2205,9 +2462,9 @@ public static partial class OresStructuredParser
                     method.MutableReceiver);
             }
             string identifier = Name();
-            if (identifier == "http" && !currentScope.Imports.ContainsKey(identifier))
+            if (identifier == "http" && Current.Text == "." && !currentScope.Imports.ContainsKey(identifier))
                 return HttpIntrinsic();
-            if (identifier == "process" && !currentScope.Imports.ContainsKey(identifier))
+            if (identifier == "process" && Current.Text == "." && !currentScope.Imports.ContainsKey(identifier))
             {
                 if (inStateGuard) throw Error("EFFECT", "process operation cannot enter a state guard");
                 Expect(".");
@@ -2217,7 +2474,9 @@ public static partial class OresStructuredParser
                     if (!method!.Suspend || method.ActorKey is not null)
                         throw Error("EFFECT", "process timer requires a source task");
                     string delay = Arguments([new Parameter("milliseconds", Int, ParameterMode.Value)]);
-                    return new Value(ResponseFuture, Access.Owned, $"SourceHttpEnvironment.SleepAsync({delay})");
+                    return new Value(ResponseFuture, Access.Owned, $"SourceHttpEnvironment.SleepAsync({delay})",
+                        IndependentScalarTimer: true,
+                        ReportOwner: borrowObserver?.InitializeTemporary(ResponseFuture, Current.Offset) ?? 0);
                 }
                 if (operation == "arg")
                 {
@@ -2245,7 +2504,7 @@ public static partial class OresStructuredParser
                 return new Value(Text, Access.Value,
                     scalar.Type == Text ? scalar.Code : $"GuestText.Format({scalar.Code})");
             }
-            if (identifier == "stdio" && !currentScope.Imports.ContainsKey(identifier))
+            if (identifier == "stdio" && Current.Text == "." && !currentScope.Imports.ContainsKey(identifier))
             {
                 if (inStateGuard) throw Error("EFFECT", "stdio cannot enter a state guard");
                 Expect(".");
@@ -2261,7 +2520,7 @@ public static partial class OresStructuredParser
                     throw Error("TYPE", "stdio display argument does not match its value type");
                 Expect(")");
                 if (!UsesSourceRuntime) return new Value(Void, Access.Value, $"GuestText.Print({value.Code})");
-                if (!parksForOutput.Contains(method!) || localLoans.Count != 0 || callLoans.Count != 0)
+                if (!parksForOutput.Contains(method!) || HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("EFFECT", "stdout parking requires an admitted continuation without live loans");
                 string mail = ContextMailCode();
                 string formatted = value.Type == Text ? value.Code : $"GuestText.Format({value.Code})";
@@ -2315,7 +2574,7 @@ public static partial class OresStructuredParser
                 return StaticCall(staticOwner, Name());
             }
             if (Current.Text == "(" && functions.TryGetValue(currentScope.Canonical(identifier), out Method? target))
-                return Call(target, "NominalProgram.", null);
+                return target.NamedLifetime is not null ? CallLifetimeProjection(target) : Call(target, "NominalProgram.", null);
             if (Current.Text == "(" && InLocalActor && localActors[method!.ActorKey!].Helpers.TryGetValue(identifier, out Method? localHelper))
                 return CallLocalActorHelper(localHelper);
             return BindingPlace(Lookup(identifier));
@@ -2385,6 +2644,8 @@ public static partial class OresStructuredParser
         {
             while (Current.Text is "." or "[")
             {
+                if (borrowObserver is { } observer && (receiver.ReportOwner != 0 || !ReportTypeSupported(receiver.Type)))
+                    observer.Unavailable("projection from a temporary or aggregate requires its typed place graph");
                 if (Take("["))
                 {
                     if (!receiver.Type.Array && !receiver.Type.Tuple)
@@ -2503,7 +2764,10 @@ public static partial class OresStructuredParser
                     receiver.Path + "." + field.Name,
                     MoveCode: field.Type.Owned && receiver.Path.Length == 0 &&
                         (receiver.Binding is { Owns: true } || inStateGuard && receiver.Binding is { Writable: true })
-                            ? $"OwnedMove.Take(ref {code}{FieldIdentifier(member)})" : null);
+                            ? $"OwnedMove.Take(ref {code}{FieldIdentifier(member)})" : null,
+                    ReturnedReadBorrow: receiver.ReturnedReadBorrow,
+                    ReadonlyIntermediate: field.Rebind && receiver.Path.Length != 0 && !receiver.Writable &&
+                        receiver.Binding is { Writable: true });
             }
             return receiver;
         }
@@ -2532,7 +2796,8 @@ public static partial class OresStructuredParser
             EnsureReadable(receiver);
             return new Value(element, element.Copy ? Access.Value : Access.Borrow,
                 $"{receiver.Code}.Get({indexCode})", receiver.Binding,
-                !element.Scalar && projection && receiver.Writable, Path: receiver.Path + "[]");
+                !element.Scalar && projection && receiver.Writable, Path: receiver.Path + "[]",
+                ReturnedReadBorrow: receiver.ReturnedReadBorrow);
         }
 
         private Value ArrayMember(Value receiver, string member)
@@ -2646,24 +2911,41 @@ public static partial class OresStructuredParser
 
         private Value Call(Method target, string receiver, Value? receiverValue)
         {
+            if (target.FieldLoan is { } fieldLoan)
+                return CallReturnedFieldLoan(target, fieldLoan, receiverValue);
+            if (target.NamedLifetime is not null)
+                throw Error("LIFETIME", "named borrow result requires an immediate immutable int field read");
             ValidateType(target.Result, allowVoid: true);
+            if (borrowObserver is { } observer && (target.Owner is not null || target.ActorKey is not null ||
+                target.Routine || target.Result.Owned || target.Parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow)))
+                observer.Unavailable("call graph outside the reported synchronous or owned-suspending scalar result profile");
             if (target.Routine && !method!.Routine)
                 throw Error("EFFECT", "fnc cannot call a blocking routine");
             List<string>? stageArguments = InStageActor && target.Suspend ? [] : null;
-            string arguments = Arguments(target.Parameters, receiverValue, target.MutableReceiver, stageArguments);
             bool parking = parksForOutput.Contains(target);
+            CallLabelKind labels = target.ActorKey is not null || target.Suspend || target.Routine || parking
+                ? CallLabelKind.None
+                : target.Owner is { } declaring && classes[declaring].Interface
+                    ? CallLabelKind.Declaration : CallLabelKind.Ordinal;
+            string arguments = Arguments(target.Parameters, out bool scopedLoan,
+                receiverValue, target.MutableReceiver, stageArguments,
+                retainsTemporaryLoan: target.Suspend || parking, requireReceiverProof: true, labels: labels);
             string mail = parking ? ContextMailCode() : "null";
             if (parking)
             {
-                if (inStateGuard || localLoans.Count != 0 || callLoans.Count != 0 ||
+                if (inStateGuard || HasActiveLocalLoans || callLoans.Count != 0 ||
                     !parksForOutput.Contains(method!))
                     throw Error("EFFECT", "transitive stdout parking requires a checked caller continuation");
                 arguments += (arguments.Length == 0 ? "" : ", ") + mail;
             }
+            // Cancelling an actor await can retire its observer before the underlying
+            // helper task ends. An immediate await alone cannot pin an actor loan.
+            if (target.Suspend && scopedLoan && method!.ActorKey is not null && !InStageActor)
+                throw Error("BORROW", "suspending actor call requires transferred or copied inputs");
             string code = receiver + CallableCode(target) + "(" + arguments + ")";
             if (stageArguments is not null)
             {
-                if (target.Result.Void || target.Owner is not null || parking || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0 ||
+                if (target.Result.Void || target.Owner is not null || parking || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0 ||
                     target.Parameters.Any(parameter => parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow))
                     throw Error("EFFECT", "stage suspended function requires transferred or copied arguments and a typed result");
                 string context = CurrentActorMail().Code;
@@ -2686,40 +2968,125 @@ public static partial class OresStructuredParser
             if (target.Suspend && !target.Result.Void) code = FutureExpression(target.Result, code);
             return new Value(result, result.Owned ? Access.Owned : Access.Value, code,
                 Writable: result.Owned && !result.Shared,
-                ResponseFuture: !target.Suspend && result.Future && result.Argument == Void);
+                ReportOwner: target.Suspend ? borrowObserver?.InitializeTemporary(result, Current.Offset) ?? 0 : 0,
+                ResponseFuture: !target.Suspend && result.Future && result.Argument == Void,
+                // Argument evaluation ends the temporary loans in Arguments().
+                // A suspending callee can still refer to these inputs. Direct await
+                // keeps the caller parked until the callee returns.
+                RequiresImmediateAwait: target.Suspend && scopedLoan);
         }
 
         private string FutureExpression(NominalType payload, string task) =>
             $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>.FromTask({task})";
 
-        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null)
+        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false,
+            CallLabelKind labels = CallLabelKind.None) =>
+            Arguments(formal, out _, receiver, mutableReceiver, labels: labels);
+
+        private string Arguments(IReadOnlyList<Parameter> formal, out bool scopedLoan,
+            Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null,
+            bool retainsTemporaryLoan = false, bool requireReceiverProof = false,
+            CallLabelKind labels = CallLabelKind.None)
         {
             Expect("(");
+            // A temporary loan owns its evaluated value on this call's CLR
+            // evaluation stack. No caller place aliases that owner.
+            scopedLoan = receiver is { Mode: not Access.Owned };
             var actual = new List<string>();
+            var supplied = new bool[formal.Count];
+            bool sawNamed = false;
             var loans = new List<Loan>();
-            void Borrow(Value? value, bool mutable)
+            int firstTemporary = callTemporaries.Count;
+            void Borrow(Value? value, bool mutable, bool explicitArgument = false)
             {
-                if (value?.Binding is not { } source) return;
+                if (value is null) return;
+                Binding? source = value.Binding;
+                if (source is null)
+                {
+                    if (!value.Type.Owned) return;
+                    if (!IsProvenBorrowTemporary(value))
+                    {
+                        if (explicitArgument)
+                            throw Error("BORROW", "E_BORROW_AMBIGUOUS: borrowed argument requires a proven live place or owned temporary");
+                        borrowObserver?.Unavailable("intrinsic receiver requires a checked lifetime graph");
+                        return;
+                    }
+                    // A fresh managed owner has no surviving source alias.
+                    // A lowered asynchronous callee retains its reference in
+                    // the compiler-owned CLR state machine until physical last
+                    // use, including cancellation/unwind. No external
+                    // resource or caller-owned loan may use this proof.
+                    if (retainsTemporaryLoan)
+                        borrowObserver?.Unavailable("owned temporary retained by a managed continuation requires its task-lifetime graph");
+                    source = new Binding("_call_temporary", value.Type, owns: true, mutable: false, writable: value.Writable);
+                    if (borrowObserver is { } observer)
+                    {
+                        if (!ReportTypeSupported(value.Type))
+                            observer.Unavailable("temporary owner type outside the ownership report profile");
+                        observer.Bind(source, Current.Offset, value.ReportOwner);
+                        callTemporaries.Add(new CallTemporary(source, 0));
+                    }
+                }
                 if (mutable) EnsureWritable(value);
                 else EnsureReadable(value);
                 var loan = new Loan(source, value.Path, mutable);
                 loans.Add(loan);
                 callLoans.Add(loan);
+                borrowObserver?.BeginLoan(loan, Current.Offset);
             }
-            Borrow(receiver, mutableReceiver);
             try
             {
+                Borrow(receiver, mutableReceiver, explicitArgument: requireReceiverProof);
                 if (!Take(")"))
                 {
                     do
                     {
                         if (actual.Count >= formal.Count) throw Error("CALL", "too many arguments");
-                        Parameter parameter = formal[actual.Count];
+                        int slot = actual.Count;
+                        bool named = index + 1 < tokens.Count &&
+                            tokens[index + 1].Text is ":" or "=" &&
+                            (char.IsAsciiLetter(Current.Text.FirstOrDefault()) || Current.Text.StartsWith('_'));
+                        if (named)
+                        {
+                            if (labels == CallLabelKind.None)
+                                throw Error("CALL", "named arguments require a checked ordinary synchronous callable");
+                            string name = Name();
+                            index++; // The exact ':' or '=' argument separator.
+                            sawNamed = true;
+                            slot = -1;
+                            for (int i = 0; i < formal.Count; i++)
+                                if (formal[i].Name == name) { slot = i; break; }
+                            if (slot < 0) throw Error("CALL", "unknown named argument " + name);
+                        }
+                        else if (sawNamed)
+                            throw Error("CALL", "positional argument cannot follow a named argument");
+                        Parameter parameter = formal[slot];
+                        if (supplied[slot]) throw Error("CALL", "duplicate argument " + parameter.Name);
+                        supplied[slot] = true;
                         Value value = Expression(expected: parameter.Type, argumentMode: parameter.Mode);
                         value = CheckArgument(value, parameter.Type, parameter.Mode);
-                        if (parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow)
-                            Borrow(value, parameter.Mode == ParameterMode.MutBorrow);
-                        actual.Add(value.Code);
+                        bool terminalTransfer = parameter.Mode == ParameterMode.TerminalExchange && value.Mode == Access.Owned;
+                        if (!terminalTransfer && parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow or ParameterMode.TerminalExchange)
+                        {
+                            scopedLoan |= value.Mode != Access.Owned;
+                            Borrow(value, parameter.Mode != ParameterMode.Borrow, explicitArgument: true);
+                        }
+                        if (value.ReportOwner != 0 &&
+                            (terminalTransfer || parameter.Mode is ParameterMode.Take or ParameterMode.ImplicitTake))
+                        {
+                            // Caller owns already evaluated operands until the
+                            // complete argument packet can be delivered.
+                            callTemporaries.Add(new CallTemporary(null, value.ReportOwner));
+                        }
+                        // C# evaluates named actuals once in their lexical order
+                        // while binding them to the statically selected formal slots.
+                        if (named)
+                        {
+                            string labelCode = labels == CallLabelKind.Declaration
+                                ? BindingIdentifier(parameter.Name) : BindingIdentifier(parameter.Name, slot);
+                            actual.Add(labelCode + ": " + value.Code);
+                        }
+                        else actual.Add(value.Code);
                     } while (Take(","));
                     Expect(")");
                 }
@@ -2729,7 +3096,13 @@ public static partial class OresStructuredParser
             }
             finally
             {
-                foreach (Loan loan in loans) callLoans.Remove(loan);
+                foreach (Loan loan in loans.AsEnumerable().Reverse())
+                {
+                    borrowObserver?.EndLoan(loan, Current.Offset);
+                    callLoans.Remove(loan);
+                }
+                borrowObserver?.ExitCallTemporaries(callTemporaries.Skip(firstTemporary), Current.Offset);
+                callTemporaries.RemoveRange(firstTemporary, callTemporaries.Count - firstTemporary);
             }
         }
 
@@ -2746,9 +3119,11 @@ public static partial class OresStructuredParser
             if (value.Mode != Access.Place || value.Binding is not { Owns: true } binding ||
                 HasConflictingLoan(value, mutable: true))
                 throw Error("OWNERSHIP", "consuming operation requires an unborrowed owning receiver");
+            int reportOwner = borrowObserver?.Move(binding, Current.Offset) ?? 0;
             binding.Live = false;
+            RecordExceptionalMove(binding, reportOwner);
             return new Value(value.Type, Access.Owned, $"OwnedMove.Take(ref {value.Code})",
-                Writable: !value.Type.Shared);
+                Writable: !value.Type.Shared, ReportOwner: reportOwner);
         }
 
         private Value CheckArgument(Value value, NominalType type, ParameterMode mode)
@@ -2757,7 +3132,26 @@ public static partial class OresStructuredParser
             RequireRetainableValue(value);
             if (mode is ParameterMode.Take or ParameterMode.ImplicitTake && value.Mode != Access.Owned)
                 throw Error("OWNERSHIP", "consuming position requires a fresh value, take! or share!");
-            if (mode == ParameterMode.MutBorrow) EnsureWritable(value);
+            if (mode == ParameterMode.Borrow && type.Owned)
+            {
+                if (value.ExplicitOwnershipTransfer)
+                    throw Error("BORROW", "ownership transfer cannot initialize a readonly loan formal");
+                if (value.Binding is null && !IsProvenBorrowTemporary(value))
+                    throw Error("BORROW", "E_BORROW_AMBIGUOUS: borrowed argument requires a proven live place or independently owned temporary");
+            }
+            // The compiler-owned dispatch sink transfers an explicitly owned
+            // exchange and also supports its existing exclusive terminal loan.
+            // Ordinary mutable formals never participate in this transfer mode.
+            if (mode == ParameterMode.TerminalExchange && value.Mode == Access.Owned) return value;
+            if (mode is ParameterMode.MutBorrow or ParameterMode.TerminalExchange)
+            {
+                // A writable formal can reborrow existing exclusive authority.
+                // A caller-owned place (including a projection) must explicitly
+                // establish its loan; a fresh temporary is not a proven place.
+                if (value.Binding is null || value.Binding.Owns && !value.ExplicitBorrow)
+                    throw Error("BORROW", "E_BORROW_MUT_REQUIRED: writable formal requires borrow! of an owning place");
+                EnsureWritable(value);
+            }
             return value;
         }
 

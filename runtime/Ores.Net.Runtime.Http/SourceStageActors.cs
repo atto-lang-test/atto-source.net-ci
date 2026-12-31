@@ -14,7 +14,6 @@ public sealed class SourceStageActorRef
 {
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
-    private readonly HostContinuationScheduler _scheduler;
     private readonly Func<SourceLocalActorContext, SourceStageBehavior> _factory;
     private readonly CancellationTokenSource _stopping = new();
     private readonly Guid _initial = Guid.NewGuid(), _stop = Guid.NewGuid();
@@ -29,29 +28,36 @@ public sealed class SourceStageActorRef
     internal Type Output { get; }
     internal Task Ready => _ready.Task;
 
-    internal sealed class Invocation(object value, CancellationTokenSource cancellation)
+    internal sealed class Invocation(SourceStageActorRef owner, object value, CancellationTokenSource cancellation)
     {
         internal Guid Initial { get; } = Guid.NewGuid();
+        internal readonly Dictionary<Guid, (OperationScheduler Scheduler, Task Task)> Operations = [];
+        private OperationScheduler? _scheduler;
+        internal int PendingOperations;
+        internal OperationScheduler Scheduler => _scheduler ??= new OperationScheduler(owner, this);
         internal object? Payload = value;
         internal CancellationTokenSource Cancellation { get; } = cancellation;
         internal TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal SourceStageMail? Mail;
         internal Task? Guest;
-        internal Guid ResumeToken;
-        internal Action<ActorContext>? Resume;
+        internal OperationScheduler? Awaiter;
         internal bool Delivered;
         internal Exception? AdmissionFailure;
     }
 
-    private SourceStageActorRef(ActorRuntime runtime, HostContinuationScheduler scheduler, Type input, Type output,
+    private SourceStageActorRef(ActorRuntime runtime, Type input, Type output,
         Func<SourceLocalActorContext, SourceStageBehavior> factory)
-    { _runtime = runtime; _scheduler = scheduler; Input = input; Output = output; _factory = factory; }
+    { _runtime = runtime; Input = input; Output = output; _factory = factory; }
 
     internal static SourceStageActorRef Spawn(ActorRuntime runtime, HostContinuationScheduler scheduler,
-        Type input, Type output, Func<SourceLocalActorContext, SourceStageBehavior> factory)
+        Type input, Type output, Func<SourceLocalActorContext, SourceStageBehavior> factory,
+        ActorRuntime.ActorWorkersSupervisor? workers = null)
     {
-        var stage = new SourceStageActorRef(runtime, scheduler, input, output, factory);
-        stage._actor = runtime.Spawn(ActorKind.Shared, stage.Dispatch);
+        var stage = new SourceStageActorRef(runtime, input, output, factory);
+        // DATA admission is the exact single _active invocation, independently
+        // of bounded runtime WAKE/STOP tokens that resume that same invocation.
+        stage._actor = workers is not null ? runtime.SpawnUnderWorkers(workers, ActorKind.Shared, stage.Dispatch)
+            : runtime.Spawn(ActorKind.Shared, stage.Dispatch);
         Task retirement = runtime.ObserveTermination(stage._actor);
         try
         {
@@ -87,7 +93,7 @@ public sealed class SourceStageActorRef
         {
             if (payload.GetType() != Input || _active is not null || _emit is null || _stopping.IsCancellationRequested)
                 throw new InvalidOperationException("Serial stage DATA admission failed");
-            invocation = new Invocation(payload, CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token));
+            invocation = new Invocation(this, payload, CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token));
             _active = invocation;
             try { _runtime.PostHostMessage(_actor, invocation.Initial.ToByteArray()); }
             catch { _active = null; invocation.Cancellation.Dispose(); throw; }
@@ -108,43 +114,87 @@ public sealed class SourceStageActorRef
         return output(value, invocation.Cancellation.Token);
     }
 
-    internal Task<T> StartOperation<T>(Invocation invocation, Func<Task<T>> operation) =>
-        Task.Factory.StartNew(async () =>
+    // A suspended source function is part of this receive, even when its
+    // arguments were transferred. Queue the initial call and every captured
+    // Task continuation through the owning mailbox. A timer or I/O publisher
+    // can only post a one-use token, never invoke guest code inline.
+    internal sealed class OperationScheduler(SourceStageActorRef stage, Invocation owner,
+        ActorArenaLifetimePin? pin = null, Action<ActorContext>? resume = null) : TaskScheduler
+    {
+        internal SocketReadinessReactor TimerReactor => stage._runtime.TimerReactor(ActorKind.Shared);
+
+        protected override void QueueTask(Task task)
         {
-            CancellationToken prior = SourceHttpEnvironment.TaskCancellation.Value;
-            SourceHttpEnvironment.TaskCancellation.Value = invocation.Cancellation.Token;
-            try { invocation.Cancellation.Token.ThrowIfCancellationRequested(); return await operation(); }
-            finally { SourceHttpEnvironment.TaskCancellation.Value = prior; }
-        }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, _scheduler).Unwrap();
+            Guid token = Guid.NewGuid();
+            try
+            {
+                lock (stage._gate)
+                {
+                    if (!ReferenceEquals(stage._active, owner) || owner.AdmissionFailure is not null)
+                        throw new InvalidOperationException("Stage operation is no longer active");
+                    owner.Operations.Add(token, (this, task));
+                    try { stage._runtime.PostHostMessage(stage._actor, token.ToByteArray()); }
+                    catch { owner.Operations.Remove(token); throw; }
+                }
+            }
+            catch (Exception failure) { stage.FailAdmission(owner, failure); throw; }
+            finally { pin?.Dispose(); }
+        }
+
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+        protected override IEnumerable<Task>? GetScheduledTasks() => null;
+
+        internal void RunTurn(ActorContext actor, Task task)
+        {
+            actor.ValidateActiveTurn();
+            if (actor.Self != stage._actor || !TryExecuteTask(task))
+                throw new InvalidOperationException("Stage operation lacks its owning turn");
+            if (resume is not null)
+            {
+                if (!ReferenceEquals(owner.Awaiter, this))
+                    throw new InvalidOperationException("Stage wake belongs to another suspension");
+                owner.Awaiter = null;
+                resume(actor);
+            }
+        }
+    }
+
+    internal Task<T> StartOperation<T>(Invocation invocation, Func<Task<T>> operation)
+    {
+        // Serialized by Dispatch. An early return may request cancellation,
+        // but cannot release the DATA credit before its helpers have unwound.
+        ++invocation.PendingOperations;
+        try
+        {
+            return Task.Factory.StartNew(async () =>
+            {
+                CancellationToken prior = SourceHttpEnvironment.TaskCancellation.Value;
+                SourceHttpEnvironment.TaskCancellation.Value = invocation.Cancellation.Token;
+                try { invocation.Cancellation.Token.ThrowIfCancellationRequested(); return await operation(); }
+                finally
+                {
+                    SourceHttpEnvironment.TaskCancellation.Value = prior;
+                    --invocation.PendingOperations;
+                }
+            }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, invocation.Scheduler).Unwrap();
+        }
+        catch { --invocation.PendingOperations; throw; }
+    }
 
     internal void Schedule(Invocation invocation, ActorContext actor, Task task, Action<ActorContext> continuation)
     {
         actor.ValidateActiveTurn();
-        Guid token = Guid.NewGuid();
-        lock (_gate)
-        {
-            if (!ReferenceEquals(_active, invocation) || actor.Self != _actor || invocation.Resume is not null)
-                throw new InvalidOperationException("Stage continuation admission is invalid");
-            invocation.Resume = continuation;
-            invocation.ResumeToken = token;
-        }
+        if (!ReferenceEquals(_active, invocation) || actor.Self != _actor || invocation.Awaiter is not null)
+            throw new InvalidOperationException("Stage continuation admission is invalid");
         ActorArenaLifetimePin pin = actor.PinLifetime();
         try
         {
-            _ = _scheduler.Run(async () =>
-            {
-                try
-                {
-                    try { await task; } catch (Exception) { /* The source awaiter observes the exact outcome. */ }
-                    lock (_gate)
-                    {
-                        if (!ReferenceEquals(_active, invocation) || invocation.ResumeToken != token) return;
-                        _runtime.PostHostMessage(_actor, token.ToByteArray());
-                    }
-                }
-                catch (Exception failure) { FailAdmission(invocation, failure); }
-                finally { pin.Dispose(); }
-            });
+            // A task completion only publishes a mailbox token. The original
+            // awaiter reads the result on the next authenticated stage turn.
+            var signal = new OperationScheduler(this, invocation, pin, continuation);
+            invocation.Awaiter = signal;
+            _ = task.ContinueWith(static completed => { _ = completed.Exception; },
+                CancellationToken.None, TaskContinuationOptions.DenyChildAttach, signal);
         }
         catch { pin.Dispose(); throw; }
     }
@@ -172,35 +222,54 @@ public sealed class SourceStageActorRef
             return;
         }
         Invocation invocation;
-        Action<ActorContext>? resume;
+        (OperationScheduler Scheduler, Task Task)? operation = null;
         lock (_gate)
         {
             if (_active is not { } admitted) return;
             invocation = admitted;
             if (token == invocation.Initial && !invocation.Delivered)
-            { invocation.Delivered = true; resume = null; }
-            else if (token == invocation.ResumeToken && invocation.Resume is { } pending)
-            { resume = pending; invocation.Resume = null; }
+                invocation.Delivered = true;
+            else if (invocation.Operations.Remove(token, out var admittedTask)) operation = admittedTask;
             else return;
         }
         try
         {
-            if (resume is null)
+            if (operation is { } pending)
+                pending.Scheduler.RunTurn(actor, pending.Task);
+            else
             {
                 var mail = new SourceStageMail(actor, this, invocation);
                 invocation.Mail = mail;
                 invocation.Guest = (_behavior ?? throw new InvalidOperationException("Stage is not ready")).RunReceive(mail);
             }
-            else resume(actor);
             invocation.Mail!.ValidateAwaitRegistration();
             if (invocation.Guest!.IsCompleted)
             {
+                if (invocation.PendingOperations != 0)
+                {
+                    invocation.Cancellation.Cancel();
+                    return;
+                }
                 Exception? failure = null;
                 try { GuestAwaitResults.ObserveCompleted(invocation.Guest); }
                 catch (Exception error) { failure = error; }
+                if (failure is GuestPanicSignal or GuestRaiseSignal)
+                    throw failure;
                 actor.StageHostReply(() => Settle(invocation, failure),
                     () => Settle(invocation, new InvalidOperationException("Stage receive failed validation")));
             }
+        }
+        catch (GuestSignal failure) when (failure is GuestPanicSignal or GuestRaiseSignal)
+        {
+            // A graph handles ordinary throws. An unhandled panic/raise is
+            // terminal for the actor itself and must reach its direct owner
+            // as FAULTED. The graph receives only a sanitized failure.
+            var graphFailure = new InvalidOperationException("Actor stage terminated after a panic");
+            actor.StageHostReply(() => Settle(invocation, graphFailure),
+                () => Settle(invocation, graphFailure));
+            invocation.Cancellation.Cancel();
+            _behavior?.TearDown?.Invoke(new SourceLocalActorContext(actor));
+            throw;
         }
         catch (Exception failure)
         {

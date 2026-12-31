@@ -10,6 +10,8 @@ on:
       - 'verification/Ores.Net.HttpGuest/**'
       - 'verification/verify-http-actors-native-aot.sh'
       - 'verification/verify-owned-nominal-native-aot.py'
+      - 'verification/verify-scheduler-receipt-native-aot.py'
+      - 'verification/fixtures/hosted-scheduler-receipt-v1/**'
       - 'compiler/Ores.Net.Compiler/**'
       - 'compiler/Ores.Net.Compiler.Core/**'
       - 'verification/Ores.Net.Tests/**'
@@ -65,7 +67,12 @@ jobs:
         run: |
           bash verification/verify-http-actors-native-aot.sh '${{ matrix.rid }}'
           python verification/verify-owned-nominal-native-aot.py '${{ matrix.rid }}'
+      - name: Execute split scheduler receipt and diagnostic failure guests
+        if: runner.os == 'Linux'
+        run: python verification/verify-scheduler-receipt-native-aot.py '${{ matrix.rid }}' --out artifacts/source-scheduler-receipt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: spin-http-host-${{ matrix.rid }}
-          path: artifacts/http-native/
+          path: |
+            artifacts/http-native/
+            artifacts/source-scheduler-receipt/

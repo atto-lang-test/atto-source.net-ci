@@ -327,7 +327,6 @@ public sealed class ActorHttpServer : IAsyncDisposable
         SourceHttpHandler? sourceHandler = null;
         Task rootTermination = Task.CompletedTask;
         Task responseContinuation = Task.CompletedTask;
-        Task transportObserver = Task.CompletedTask;
         lock (_retirementGate) _requestAdmissions.Add(http, null);
         try
         {
@@ -366,10 +365,10 @@ public sealed class ActorHttpServer : IAsyncDisposable
             ArgumentNullException.ThrowIfNull(endpoint.Handle);
             if (endpoint.Kind is not (ActorKind.Private or ActorKind.Shared))
                 throw new ArgumentException("HTTP route requires a shared or isolated actor");
-            lease = new HttpExchangeLease(_actors, _scheduler, http, body, _options.MaxResponseBytes, timeout.Token, metadata);
+            lease = new HttpExchangeLease(_actors, _scheduler, http, body, _options.MaxResponseBytes, timeout.Token,
+                transportReady, metadata);
             lock (_retirementGate) _requestAdmissions[http] = lease;
             body = null;
-            transportObserver = ObserveTransportAsync(lease, http, transportReady);
             if (sourceHandler?.PoolSize > 0)
             {
                 await sourceHandler.GetPool(_actors, _scheduler, this).DispatchAsync(lease, timeout.Token);
@@ -394,6 +393,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                         !mail.Span.SequenceEqual(responseTicket))
                         throw new InvalidOperationException("Invalid HTTP response continuation");
                     resumed = true;
+                    _actors.RecordHttpActorWake(context);
                     (incarnation ?? endpoint).AfterResponse!(context, _actors);
                     return;
                 }
@@ -445,32 +445,15 @@ public sealed class ActorHttpServer : IAsyncDisposable
             finally
             {
                 // Error paths have finished their final physical write by
-                // this point. Successful response observers can already have
+                // this point. The successful physical writer may already have
                 // released the socket for a new exchange. Keep this request's
                 // admission until both actor generations physically retire.
                 transportReady.TrySetResult(http.CanReuse);
-                await transportObserver;
                 await RetireAsync(sourceHandler is not null && (sourceHandler.PoolSize > 0 ||
                     sourceHandler.Endpoint.SourceGeneralAsync) ? null : lease, actor,
                     rootTermination, responseContinuation, timeout, http);
             }
         }
-    }
-
-    private static async Task ObserveTransportAsync(HttpExchangeLease lease, CarrierHttpConnection http,
-        TaskCompletionSource<bool> transportReady)
-    {
-        Task outcome = await Task.WhenAny(lease.Completion, transportReady.Task);
-        if (outcome != lease.Completion) return;
-        try { await lease.Completion; }
-        catch (Exception)
-        {
-            // Dispatch owns the final HTTP error write and transport fence.
-            return;
-        }
-        // Completion is published after the physical write has ended. The
-        // actor's logical execution/retirement may still retain its admission.
-        transportReady.TrySetResult(http.CanReuse);
     }
 
     private async Task EnqueueResponseContinuationAsync(HttpExchangeLease lease,
@@ -569,7 +552,15 @@ public sealed class ActorHttpServer : IAsyncDisposable
                 if (!await transportReady.Task || _stopping.IsCancellationRequested) return;
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
                 idle.CancelAfter(_options.RequestTimeout);
-                try { http = await http.NextRequestAsync(idle.Token); }
+                try
+                {
+                    // Keep idle persistent sockets outside the request
+                    // admission budget until their next bytes arrive.
+                    CarrierHttpConnection next = http.NextRequest();
+                    await next.FillAsync(idle.Token);
+                    idle.Token.ThrowIfCancellationRequested();
+                    http = next;
+                }
                 catch (IOException) { return; }
                 catch (OperationCanceledException) { return; }
                 admitted = await TryAdmissionAsync();

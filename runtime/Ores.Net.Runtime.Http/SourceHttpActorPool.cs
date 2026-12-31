@@ -5,6 +5,7 @@ internal interface ISourceReceiveControl
     void ScheduleTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation);
     void BindTask(Task task, SourceHttpMail mail);
     void ScheduleAwait(ActorContext actor, Task task, Action<ActorContext> continuation);
+    void ScheduleCooperate(ActorContext actor, Action<ActorContext> continuation);
 }
 
 /// <summary>
@@ -59,29 +60,31 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         public void ScheduleAwait(ActorContext actor, Task task, Action<ActorContext> continuation) =>
             pool.ScheduleAwait(this, actor, task, continuation);
 
+        public void ScheduleCooperate(ActorContext actor, Action<ActorContext> continuation) =>
+            pool.ScheduleCooperate(this, actor, continuation);
+
         public void ScheduleTimer(ActorContext actor, long milliseconds, Action<ActorContext> continuation) =>
             pool.ScheduleTimer(this, actor, milliseconds, continuation);
     }
 
-    private sealed class TimerSuspension(Action<ActorContext> continuation)
+    private sealed class TimerSuspension(Action<ActorContext> continuation, SocketReadinessReactor reactor)
     {
+        internal SocketReadinessReactor Reactor { get; } = reactor;
         internal Guid Token { get; } = Guid.NewGuid();
         internal Action<ActorContext> Continuation { get; } = continuation;
         internal SocketReadinessReactor.Watch? Watch;
         internal TaskCompletionSource Retired { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private sealed class AwaitSuspension(Task task, Action<ActorContext> continuation)
+    private sealed class AwaitSuspension(Action<ActorContext> continuation)
     {
         internal Guid Token { get; } = Guid.NewGuid();
-        internal Task Task { get; } = task;
         internal Action<ActorContext> Continuation { get; } = continuation;
         internal TaskCompletionSource Retired { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
-    private readonly SocketReadinessReactor _reactor;
     private readonly HostContinuationScheduler _scheduler;
     private readonly SourceHttpHandler _handler;
     private readonly bool _ephemeral;
@@ -98,7 +101,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         _runtime = runtime;
         _scheduler = scheduler;
         _ephemeral = ephemeral;
-        _reactor = runtime.SharedSocketReactor ??
+        _ = runtime.SharedSocketReactor ??
             throw new InvalidOperationException("Pooled source HTTP requires the shared scheduler reactor");
         _handler = handler;
         _size = size;
@@ -221,6 +224,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         Invocation invocation = delivery.Invocation;
         try
         {
+            if (delivery.Phase != Phase.Initial) _runtime.RecordHttpActorWake(context);
             switch (delivery.Phase)
             {
                 case Phase.Initial:
@@ -278,43 +282,83 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
                 new InvalidOperationException("Logical HTTP receive frame failed validation")));
     }
 
-    private void ScheduleAwait(Invocation invocation, ActorContext actor, Task task,
+    private AwaitSuspension RegisterAwait(Invocation invocation, ActorContext actor,
         Action<ActorContext> continuation)
     {
         actor.ValidateActiveTurn();
-        AwaitSuspension suspension;
         lock (_gate)
         {
             if (invocation.Revoked || invocation.Slot.Actor != actor.Self)
                 throw new InvalidOperationException("Await outside admitted source receive");
             invocation.Awaits.RemoveAll(prior => prior.Retired.Task.IsCompleted);
-            suspension = new AwaitSuspension(task, continuation);
+            var suspension = new AwaitSuspension(continuation);
             invocation.Awaits.Add(suspension);
+            return suspension;
         }
+    }
+
+    private void PublishAwait(Invocation invocation, AwaitSuspension suspension)
+    {
+        try
+        {
+            bool publish;
+            lock (_gate)
+            {
+                publish = !invocation.Revoked && !invocation.Lease.SourceCancellation.IsCancellationRequested;
+                if (publish) invocation.Slot.Tokens.Add(suspension.Token,
+                    new Delivery(invocation, Phase.Await, suspension));
+            }
+            if (publish) _runtime.PostHostMessage(invocation.Slot.Actor, suspension.Token.ToByteArray());
+        }
+        catch (Exception failure)
+        {
+            invocation.Lease.Fail(failure);
+            invocation.Finished.TrySetException(failure);
+        }
+        finally { suspension.Retired.TrySetResult(); }
+    }
+
+    private void ScheduleAwait(Invocation invocation, ActorContext actor, Task task,
+        Action<ActorContext> continuation)
+    {
+        AwaitSuspension suspension = RegisterAwait(invocation, actor, continuation);
         try
         {
             _ = _scheduler.Run(async () =>
             {
-                try
-                {
-                    try { await task.WaitAsync(invocation.Lease.SourceCancellation); }
-                    catch (Exception) { /* Resume delivers the actual typed terminal outcome. */ }
-                    bool publish;
-                    lock (_gate)
-                    {
-                        publish = !invocation.Revoked && !invocation.Lease.SourceCancellation.IsCancellationRequested;
-                        if (publish) invocation.Slot.Tokens.Add(suspension.Token,
-                            new Delivery(invocation, Phase.Await, suspension));
-                    }
-                    if (publish) _runtime.PostHostMessage(invocation.Slot.Actor, suspension.Token.ToByteArray());
-                }
-                catch (Exception failure)
-                {
-                    invocation.Lease.Fail(failure);
-                    invocation.Finished.TrySetException(failure);
-                }
-                finally { suspension.Retired.TrySetResult(); }
+                try { await task.WaitAsync(invocation.Lease.SourceCancellation); }
+                catch (Exception) { /* Resume delivers the actual typed terminal outcome. */ }
+                PublishAwait(invocation, suspension);
             });
+        }
+        catch
+        {
+            suspension.Retired.TrySetResult();
+            throw;
+        }
+    }
+
+    private void ScheduleCooperate(Invocation invocation, ActorContext actor,
+        Action<ActorContext> continuation)
+    {
+        AwaitSuspension suspension = RegisterAwait(invocation, actor, continuation);
+        try
+        {
+            // The current actor carrier publishes its own runnable token only
+            // after physical frame/arena exit has been validated. ActorRuntime
+            // then relinquishes the current dispatch before consuming new mail.
+            actor.StageHostCooperativeHandoff(
+                commit: () => PublishAwait(invocation, suspension),
+                discard: () =>
+                {
+                    try
+                    {
+                        var failure = new InvalidOperationException("Cooperative HTTP receive was retired");
+                        invocation.Lease.Fail(failure);
+                        invocation.Finished.TrySetException(failure);
+                    }
+                    finally { suspension.Retired.TrySetResult(); }
+                });
         }
         catch
         {
@@ -333,9 +377,9 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         {
             if (invocation.Revoked || invocation.Slot.Actor != actor.Self || invocation.Timer is not null)
                 throw new InvalidOperationException("Timer is outside the admitted single-suspension receive frame");
-            var timer = new TimerSuspension(continuation);
+            var timer = new TimerSuspension(continuation, _runtime.TimerReactor(actor.Kind));
             invocation.Timer = timer;
-            timer.Watch = _reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
+            timer.Watch = timer.Reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
                 outcome => PublishTimer(invocation, timer, outcome));
             if (timer.Watch is null)
             {
@@ -385,7 +429,7 @@ internal sealed class SourceHttpActorPool : IAsyncDisposable
         TimerSuspension? timer = invocation.Timer;
         if (timer?.Watch is { } watch)
         {
-            _reactor.Cancel(watch);
+            timer.Reactor.Cancel(watch);
             await timer.Retired.Task;
         }
         AwaitSuspension[] awaiters;

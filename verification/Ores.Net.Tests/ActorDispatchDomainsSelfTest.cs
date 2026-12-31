@@ -8,8 +8,11 @@ internal static class ActorDispatchDomainsSelfTest
     {
         RejectOversizedSchedulerConfiguration();
         IdleReactorCarrierReentersPollWithoutLaneDelay();
+        CoalescedWakeSurvivesDroppedDatagram();
         RealReadinessAndActorDataUseTheSameCarrier();
         RealTcpAcceptReadWriteUseTheSameCarrier();
+        SplitControlSharedAndIsolatedCarriers();
+        TopologyAvailabilityAndWakeOwnership();
         var options = new ActorDispatcherOptions
         {
             PrivateWorkers = 2,
@@ -105,6 +108,265 @@ internal static class ActorDispatchDomainsSelfTest
 
         Console.WriteLine(
             "PASS .NET three lazy actor dispatch domains with no per-actor pools");
+    }
+
+    private static void CoalescedWakeSurvivesDroppedDatagram()
+    {
+        using var reactor = new SocketReadinessReactor(8);
+        // Observe the actual private loopback datagrams in this host-only
+        // test. Pulling them without polling models a lost kernel wake.
+        var observation = new WakeSocketObservation(reactor);
+        for (int index = 0; index < 256; ++index) reactor.Wake();
+        Require(SpinWait.SpinUntil(observation.HasDatagram, TimeSpan.FromSeconds(2)),
+            "coalesced burst publishes a physical wake");
+        Require(observation.Drain() == 1, "one datagram per pending wake epoch");
+
+        int cancelled = 0;
+        var timer = reactor.TryTimer(TimeSpan.FromSeconds(5), outcome =>
+        {
+            Require(outcome == SocketReadiness.Cancelled, "dropped-wake cancellation disposition");
+            cancelled++;
+        });
+        Require(timer is not null && reactor.Cancel(timer), "cancel registration after dropped wake");
+        Require(!observation.HasDatagram(), "pending notification coalesced registration and cancellation");
+        reactor.Poll(true);
+        Require(cancelled == 1 && reactor.PendingCount == 0,
+            "dropped datagram cannot strand cancelled publication");
+
+        int ready = 0;
+        Require(reactor.TryTimer(TimeSpan.Zero, outcome =>
+        {
+            Require(outcome == SocketReadiness.Ready, "first timer's deadline won");
+            ready++;
+            // A wake during delivery is for the next snapshot, even when
+            // the datagram is consumed and a second notification coalesces.
+            reactor.Wake();
+            observation.Drain();
+            Require(reactor.TryTimer(TimeSpan.Zero, nested =>
+            {
+                Require(nested == SocketReadiness.Ready, "nested timer's deadline won");
+                ready++;
+            }) is not null, "admit timer while the prior poll delivers");
+        }) is not null, "first timer admitted");
+        reactor.Poll(false);
+        Require(ready == 1 && reactor.PendingCount == 1,
+            "new timer awaits the next poll snapshot");
+        reactor.Poll(true);
+        Require(ready == 2 && reactor.PendingCount == 0,
+            "wake during drain cannot lose the next timer deadline");
+
+        // Fill the real UDP receive queue with old signals. The kernel may
+        // drop a subsequent datagram without reporting an error to its sender.
+        observation.Flood();
+        reactor.Wake();
+        Require(observation.Drain() > 0, "wake socket held queued datagrams");
+        Require(reactor.TryTimer(TimeSpan.Zero, outcome =>
+        {
+            Require(outcome == SocketReadiness.Ready, "full wake socket timer disposition");
+            ready++;
+        }) is not null, "admit timer following full wake buffer");
+        reactor.Poll(true);
+        Require(ready == 3 && reactor.PendingCount == 0 && reactor.Failure is null,
+            "full wake socket cannot strand a ready timer");
+        reactor.Wake();
+        Require(SpinWait.SpinUntil(observation.HasDatagram, TimeSpan.FromSeconds(2)) &&
+            observation.Drain() == 1, "next wake epoch still publishes");
+        reactor.Poll(false);
+        Console.WriteLine("NET_COALESCED_SOCKET_WAKE_PASS burst=256 dropped=1 nested=1 full=1");
+    }
+
+    private sealed class WakeSocketObservation
+    {
+        private readonly Socket _reader;
+        private readonly Socket _writer;
+
+        internal WakeSocketObservation(SocketReadinessReactor reactor)
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            _reader = (Socket)typeof(SocketReadinessReactor).GetField("_wakeReader", flags)!.GetValue(reactor)!;
+            _writer = (Socket)typeof(SocketReadinessReactor).GetField("_wakeWriter", flags)!.GetValue(reactor)!;
+        }
+
+        internal bool HasDatagram() => _reader.Poll(0, SelectMode.SelectRead);
+
+        internal int Drain()
+        {
+            Span<byte> signal = stackalloc byte[1];
+            int count = 0;
+            while (HasDatagram())
+            {
+                int bytes = _reader.Receive(signal, SocketFlags.None, out SocketError error);
+                if (error == SocketError.WouldBlock) break;
+                Require(error == SocketError.Success && bytes == 1, "private wake datagram shape");
+                count++;
+                if (count > 2048) throw new InvalidOperationException("unexpected wake datagram flood");
+            }
+            return count;
+        }
+
+        internal void Flood()
+        {
+            _reader.ReceiveBufferSize = 1024;
+            ReadOnlySpan<byte> signal = stackalloc byte[] {1};
+            for (int index = 0; index < 1024; ++index)
+            {
+                _writer.Send(signal, SocketFlags.None, out SocketError error);
+                if (error is SocketError.WouldBlock or SocketError.NoBufferSpaceAvailable) break;
+                Require(error == SocketError.Success, "fill real loopback wake receive queue");
+            }
+        }
+    }
+
+    private static void SplitControlSharedAndIsolatedCarriers()
+    {
+        using var reactor = new SocketReadinessReactor(16);
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = 16,
+            Dispatcher = new ActorDispatcherOptions
+            {
+                ControlWorkers = 2, SharedWorkers = 3, PrivateWorkers = 4,
+                UntrustedWorkers = 1, QueueCapacityPerDomain = 32,
+                SharedReactor = reactor, CaptureTopology = true
+            }
+        });
+        using var root = runtime.CreateHostContinuationScheduler(16);
+        using var entered = new CountdownEvent(9);
+        using var release = new ManualResetEventSlim();
+        var names = new System.Collections.Concurrent.ConcurrentDictionary<int, string>();
+        void Hold(string prefix)
+        {
+            string name = Thread.CurrentThread.Name ?? "";
+            Require(name.StartsWith(prefix, StringComparison.Ordinal), "work migrated across execution domains");
+            Require(!Thread.CurrentThread.IsThreadPoolThread, "guest work entered the CLR threadpool");
+            Require(names.TryAdd(Environment.CurrentManagedThreadId, name), "physical carrier reused while held");
+            entered.Signal();
+            Require(release.Wait(TimeSpan.FromSeconds(10)), "split domain test release deadline");
+        }
+        var rootTasks = new List<Task>();
+        var actors = new List<ActorRef>();
+        try
+        {
+            for (int index = 0; index < 2; ++index)
+                rootTasks.Add(root.Run(() => { Hold("ores-net-control-"); return Task.CompletedTask; }));
+            for (int index = 0; index < 3; ++index)
+            {
+                ActorRef actor = runtime.Spawn(ActorKind.Shared, (_, _) => Hold("ores-net-shared-"));
+                actors.Add(actor);
+                runtime.Send(actor, ReadOnlySpan<byte>.Empty);
+            }
+            for (int index = 0; index < 4; ++index)
+            {
+                ActorRef actor = runtime.Spawn(ActorKind.Private, (_, _) => Hold("ores-net-private-"));
+                actors.Add(actor);
+                runtime.Send(actor, ReadOnlySpan<byte>.Empty);
+            }
+            Require(entered.Wait(TimeSpan.FromSeconds(5)), "all independently sized physical carriers entered");
+            ActorDispatchTopology active = runtime.CaptureDispatchTopology();
+            Require(active.Control?.Started == 2 && active.Control.Running == 2 &&
+                active.Shared.Started == 3 && active.Shared.Running == 3 &&
+                active.Isolated.Started == 4 && active.Isolated.Running == 4 &&
+                active.Untrusted.Started == 0 && names.Count == 9,
+                "2/3/4 independently active root/shared/private carriers");
+        }
+        finally { release.Set(); }
+        Require(Task.WaitAll(rootTasks.ToArray(), TimeSpan.FromSeconds(5)), "control turns retired");
+        foreach (ActorRef actor in actors) runtime.Stop(actor);
+        Require(SpinWait.SpinUntil(() => runtime.LiveActors == 0, TimeSpan.FromSeconds(5)), "actors physically retired");
+
+        var timer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int pollCarrier = 0, resumeCarrier = 0;
+        Task resumed = root.Run(async () =>
+        {
+            Require(reactor.TryTimer(TimeSpan.FromMilliseconds(10), outcome =>
+            {
+                Require(outcome == SocketReadiness.Ready, "control timer readiness");
+                pollCarrier = Environment.CurrentManagedThreadId;
+                timer.TrySetResult();
+            }) is not null, "control timer admitted");
+            await timer.Task;
+            resumeCarrier = Environment.CurrentManagedThreadId;
+            Require(Thread.CurrentThread.Name?.StartsWith("ores-net-control-", StringComparison.Ordinal) == true,
+                "root wake must resume on its own control domain");
+        });
+        Require(resumed.Wait(TimeSpan.FromSeconds(5)), "control timer continuation completed");
+        Require(names[pollCarrier].StartsWith("ores-net-control-", StringComparison.Ordinal) &&
+            names[resumeCarrier].StartsWith("ores-net-control-", StringComparison.Ordinal),
+            "poll and continuation run on existing control carriers");
+        Require(SpinWait.SpinUntil(() => reactor.PendingCount == 0, TimeSpan.FromSeconds(5)), "control reactor drained");
+        root.Dispose();
+        runtime.Dispose();
+        ActorDispatchTopology final = runtime.CaptureDispatchTopology();
+        Require(final.Control is { WorkItems: > 0, IoPolls: > 0, Running: 0, Queued: 0 } &&
+            final.Shared is { WorkItems: 3, IoPolls: 0, Running: 0, Queued: 0 } &&
+            final.Isolated is { WorkItems: 4, IoPolls: 0, Running: 0, Queued: 0 } &&
+            final.Control.ActorWorkItems == 0 && final.Shared.HostWorkItems == 0 &&
+            final.Isolated.HostWorkItems == 0 && runtime.StartedCarrierThreads == 9,
+            "disjoint physical execution accounting and joined lanes");
+        Console.WriteLine("PASS .NET split control/shared/coarse isolated physical carriers 2/3/4 and control-owned reactor");
+    }
+
+    private static void TopologyAvailabilityAndWakeOwnership()
+    {
+        foreach (bool capture in new[] { false, true })
+        {
+            using var domains = new ActorDispatchDomains(new ActorDispatcherOptions
+            {
+                ControlWorkers = 1, SharedWorkers = 1, PrivateWorkers = 1,
+                UntrustedWorkers = 1, CaptureTopology = capture
+            });
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            bool wrongDomainDenied = false;
+            bool wrongTimerDomainDenied = false;
+            try
+            {
+                Require(domains.TryDispatch(ActorKind.Shared, () =>
+                {
+                    domains.RecordHttpActorWake(ActorKind.Shared);
+                    _ = domains.TimerReactor(ActorKind.Shared);
+                    try { _ = domains.TimerReactor(ActorKind.Private); }
+                    catch (InvalidOperationException) { wrongTimerDomainDenied = true; }
+                    try { domains.RecordHttpActorWake(ActorKind.Private); }
+                    catch (InvalidOperationException) { wrongDomainDenied = true; }
+                    entered.Set();
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("held turn");
+                }), "shared turn admitted for public snapshot");
+                Require(entered.Wait(TimeSpan.FromSeconds(5)), "held shared turn started");
+                ActorDispatchTopology active = domains.CaptureTopology();
+                ActorPoolSnapshot shared = active.Shared;
+                Require(active.DetailedMetricsCaptured == capture && shared.DetailedMetricsCaptured == capture &&
+                    shared.Configured == 1 && shared.Started == 1 && shared.Running == 1 && shared.Queued == 0,
+                    "basic running and configured/started counts must be real even when detailed capture is off");
+                Require(shared.Carriers.Length == 1 && shared.Carriers[0].Id > 0, "actual carrier identity available");
+                Require(wrongDomainDenied, "wrong-domain HTTP wake is rejected independently of diagnostics");
+                Require(wrongTimerDomainDenied && shared.OwnedTimerReactor is { Pending: 0, Disposed: false, Failure: null } &&
+                    active.Isolated.OwnedTimerReactor is null && active.Control?.OwnedTimerReactor is null,
+                    "only the owning actor pool starts its timer reactor, independent of detailed capture");
+                if (!capture)
+                {
+                    Require(shared.PeakRunning is null && shared.IoPolls is null && shared.Rejected is null &&
+                        shared.HostWorkItems is null && shared.ActorWorkItems is null && shared.HttpActorWakeSegments is null &&
+                        shared.Carriers[0].WorkItems is null && shared.Carriers[0].IoPolls is null,
+                        "unmeasured detailed counts are unavailable, not measured zero");
+                }
+                else
+                    Require(shared.PeakRunning == 1 && shared.HttpActorWakeSegments == 1,
+                        "detailed held turn and HTTP-only wake are counted");
+            }
+            finally { release.Set(); }
+            domains.Dispose();
+            ActorPoolSnapshot final = domains.CaptureTopology().Shared;
+            Require(final.WorkItems == 1 && final.Faulted == 0 && final.Running == 0 && final.Queued == 0,
+                "basic completed and physical drain counts are available in both modes");
+            Require(final.OwnedTimerReactor is { Pending: 0, Disposed: true, Failure: null },
+                "pool-owned timer reactor physically retires after carrier join");
+            Require(capture
+                    ? final.ActorWorkItems == 1 && final.HostWorkItems == 0 && final.Carriers[0].WorkItems == 1
+                    : final.ActorWorkItems is null && final.Carriers[0].WorkItems is null,
+                "public detailed metrics exactly reflect capture availability after joining");
+        }
+        Console.WriteLine("NET_TOPOLOGY_AVAILABILITY_AND_HTTP_WAKE_OWNERSHIP_PASS capture=off,on");
     }
 
     private static void DisposalWaitsForEveryActiveDomain()
@@ -604,6 +866,41 @@ internal static class ActorDispatchDomainsSelfTest
             Require(acceptThread != 0 && acceptThread == readThread && readThread == actorThread &&
                     actorThread == writeThread && runtime.StartedCarrierThreads == 1,
                 "accept, read, actor DATA and write use one shared physical carrier");
+            byte[] immediate = [44];
+            Require(reactor.TryWriteOnCarrier(connection!, immediate, out int deniedCount) ==
+                    SocketReadiness.Retry && deniedCount == 0 && !client.Poll(0, SelectMode.SelectRead),
+                "non-carrier immediate probe cannot write to the socket");
+            using (var unrelated = new ActorDispatchDomains(new ActorDispatcherOptions
+            {
+                PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1, QueueCapacityPerDomain = 16
+            }))
+            using (var foreignHost = unrelated.CreateHostScheduler(4))
+            {
+                Task denied = foreignHost.Run(() =>
+                {
+                    Require(reactor.TryWriteOnCarrier(connection!, immediate, out int count) ==
+                            SocketReadiness.Retry && count == 0,
+                        "unrelated host carrier cannot write through this reactor");
+                    return Task.CompletedTask;
+                });
+                Require(denied.Wait(TimeSpan.FromSeconds(5)) && !client.Poll(0, SelectMode.SelectRead),
+                    "foreign carrier probe left peer untouched");
+            }
+            using (var host = runtime.CreateHostContinuationScheduler(4))
+            {
+                Task sent = host.Run(() =>
+                {
+                    Require(Environment.CurrentManagedThreadId == acceptThread,
+                        "immediate write executes on existing host carrier");
+                    Require(reactor.TryWriteOnCarrier(connection!, immediate, out int count) ==
+                            SocketReadiness.Ready && count == immediate.Length,
+                        "authorized immediate write returns the committed count");
+                    return Task.CompletedTask;
+                });
+                Require(sent.Wait(TimeSpan.FromSeconds(5)), "immediate carrier write retired");
+                Require(client.Receive(received) == 1 && received[0] == 44,
+                    "only authorized carrier published immediate bytes");
+            }
             Require(reactor.TryRead(connection!, input, TimeSpan.FromSeconds(2), (outcome, count) =>
             {
                 Require(outcome == SocketReadiness.Ready && count == 0, "TCP EOF is a successful read of zero bytes");

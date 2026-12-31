@@ -33,8 +33,23 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
     private readonly HashSet<Watch> _timers = [];
     private readonly Dictionary<PosixProcessDescriptor, Watch> _processDescriptors = [];
     private readonly Queue<(Watch Watch, SocketReadiness Outcome)> _ready = new();
+    // Scratch belongs exclusively to the carrier holding _polling. Retain
+    // capacity across readiness polls, but never retain a Watch or Socket
+    // reference beyond that poll (including failed or cancelled polls).
+    private readonly List<Watch> _pollSnapshot = [];
+    private readonly List<Watch> _pollProcessWatches = [];
+    private readonly List<Socket> _pollReads = [];
+    private readonly List<Socket> _pollWrites = [];
+    private readonly List<Socket> _pollErrors = [];
+    private readonly HashSet<Socket> _readable = [];
+    private readonly HashSet<Socket> _writable = [];
+    private readonly HashSet<Socket> _failed = [];
+    private readonly Dictionary<Watch, SocketReadiness> _processReadiness = [];
     private int _delivering;
     private int _polling;
+    // One pending notification is enough to interrupt a readiness snapshot.
+    // The consumer—not the UDP drain—acknowledges it at the next snapshot.
+    private int _wakePending;
     private bool _closed;
     private bool _disposed;
     private Exception? _failure;
@@ -115,7 +130,9 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
     }
 
     /// <summary>Admit a one-shot monotonic timer on the same poll lease
-    /// as socket readiness. The publisher may enqueue an authenticated
+    /// as socket readiness. Expiry publishes Ready. TimedOut is reserved
+    /// for socket watches whose readiness deadline elapsed.
+    /// The publisher may enqueue an authenticated
     /// continuation token, but never execute guest code inline.</summary>
     public Watch? TryTimer(TimeSpan delay, Action<SocketReadiness> publish)
     {
@@ -203,6 +220,34 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
                 int count = SendReady(socket, source.Span, out SocketError error);
                 return (count, error);
             }, publish));
+    }
+
+    /// <summary>One immediate bounded nonblocking write from the authorized
+    /// host continuation carrier. A retry leaves the caller's buffer and
+    /// registration ownership intact for the ordinary readiness path.</summary>
+    internal SocketReadiness TryWriteOnCarrier(Socket socket, ReadOnlySpan<byte> source, out int count)
+    {
+        count = 0;
+        ValidateDataLength(source.Length);
+        if (TaskScheduler.Current is not HostContinuationScheduler scheduler ||
+            !ReferenceEquals(scheduler.Reactor, this))
+            return SocketReadiness.Retry;
+        lock (_gate)
+        {
+            if (_closed) return SocketReadiness.Closed;
+            if (_failure is not null) return SocketReadiness.Failed;
+            if (_active.ContainsKey((socket, SelectMode.SelectWrite)))
+                throw new InvalidOperationException("Socket write already has a readiness owner");
+            try
+            {
+                int written = SendReady(socket, source, out SocketError error);
+                SocketReadiness disposition = Disposition(error);
+                if (disposition == SocketReadiness.Ready) count = written;
+                return disposition;
+            }
+            catch (ObjectDisposedException) { return SocketReadiness.Closed; }
+            catch (SocketException error) { return Disposition(error.SocketErrorCode); }
+        }
     }
 
     // The descriptor owner retains the buffer and mode until its one-shot
@@ -381,6 +426,10 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
 
     public void Wake()
     {
+        // A second notification does not need another datagram until the
+        // polling carrier has acknowledged the first. Keep the latch even
+        // if the nonblocking UDP send fails due to a full socket buffer.
+        if (Interlocked.CompareExchange(ref _wakePending, 1, 0) != 0) return;
         try
         {
             ReadOnlySpan<byte> signal = stackalloc byte[] { 1 };
@@ -400,12 +449,23 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
         if (Interlocked.CompareExchange(ref _polling, 1, 0) != 0)
             throw new InvalidOperationException("concurrent socket readiness poll");
         try { PollOwned(mayWait); }
-        finally { Volatile.Write(ref _polling, 0); }
+        finally
+        {
+            _pollSnapshot.Clear();
+            _pollProcessWatches.Clear();
+            _pollReads.Clear();
+            _pollWrites.Clear();
+            _pollErrors.Clear();
+            _readable.Clear();
+            _writable.Clear();
+            _failed.Clear();
+            _processReadiness.Clear();
+            Volatile.Write(ref _polling, 0);
+        }
     }
 
     private void PollOwned(bool mayWait)
     {
-        Watch[] snapshot;
         int wait;
         lock (_gate)
         {
@@ -418,72 +478,82 @@ public sealed class SocketReadinessReactor : SharedReactorPool.IReactor, IDispos
                 if (_ready.Count == 0)
                     throw new InvalidOperationException("Socket readiness service failed", failure);
             }
-            snapshot = _active.Values.Concat(_timers).Concat(_processDescriptors.Values).ToArray();
+            // An exchange acknowledges notifications preceding this snapshot.
+            // A producer racing after it starts a new epoch and sends again.
+            // Acknowledging at the socket drain could discard a notification
+            // issued while the current snapshot was being delivered. Even
+            // if the UDP datagram was dropped, an outstanding latch prevents
+            // this poll from parking; the bounded wait covers a drop while
+            // a poll is already parked.
+            bool notified = Interlocked.Exchange(ref _wakePending, 0) != 0;
+            _pollSnapshot.AddRange(_active.Values);
+            _pollSnapshot.AddRange(_timers);
+            _pollSnapshot.AddRange(_processDescriptors.Values);
+            _pollProcessWatches.AddRange(_processDescriptors.Values);
             // A closed but still live reactor can park on its wake descriptor
             // after retiring pending completions. It admits no new watches.
-            wait = mayWait && _ready.Count == 0 ? MaxPollMicroseconds : 0;
-            long now = Stopwatch.GetTimestamp();
-            foreach (Watch watch in snapshot)
+            wait = mayWait && !notified && _ready.Count == 0 ? MaxPollMicroseconds : 0;
+            if (wait > 0)
             {
-                double micros = Math.Max(0, (watch.Deadline - (double)now) * 1_000_000 / Stopwatch.Frequency);
-                wait = (int)Math.Min(wait, Math.Ceiling(micros));
+                long now = Stopwatch.GetTimestamp();
+                foreach (Watch watch in _pollSnapshot)
+                {
+                    double micros = Math.Max(0, (watch.Deadline - (double)now) * 1_000_000 / Stopwatch.Frequency);
+                    wait = (int)Math.Min(wait, Math.Ceiling(micros));
+                }
             }
         }
 
-        var reads = new List<Socket> { _wakeReader };
-        var writes = new List<Socket>();
-        var errors = new HashSet<Socket>();
-        foreach (Watch watch in snapshot)
+        _pollReads.Add(_wakeReader);
+        foreach (Watch watch in _pollSnapshot)
         {
             if (watch.Socket is { } socket)
             {
-                (watch.Direction == SelectMode.SelectRead ? reads : writes).Add(socket);
-                errors.Add(socket);
+                (watch.Direction == SelectMode.SelectRead ? _pollReads : _pollWrites).Add(socket);
+                if (_failed.Add(socket)) _pollErrors.Add(socket);
             }
         }
-        var errorList = errors.ToList();
+        _failed.Clear();
         try
         {
             // Process descriptors share the socket reactor's carrier lease.
-            var processReadiness = new Dictionary<Watch, SocketReadiness>();
-            foreach (Watch watch in snapshot)
+            foreach (Watch watch in _pollProcessWatches)
             {
-                if (watch.ProcessDescriptor is not { } descriptor) continue;
-                SocketReadiness outcome = descriptor.ProbeReadiness();
+                SocketReadiness outcome = watch.ProcessDescriptor!.ProbeReadiness();
                 if (outcome == SocketReadiness.Retry) continue;
-                processReadiness.Add(watch, outcome);
+                _processReadiness.Add(watch, outcome);
                 wait = 0;
             }
-            Socket.Select(reads, writes, errorList, wait);
-            foreach (Watch watch in snapshot)
+            Socket.Select(_pollReads, _pollWrites, _pollErrors, wait);
+            foreach (Watch watch in _pollProcessWatches)
             {
-                if (watch.ProcessDescriptor is not { } descriptor || processReadiness.ContainsKey(watch)) continue;
-                SocketReadiness outcome = descriptor.ProbeReadiness();
-                if (outcome != SocketReadiness.Retry) processReadiness.Add(watch, outcome);
+                if (_processReadiness.ContainsKey(watch)) continue;
+                SocketReadiness outcome = watch.ProcessDescriptor!.ProbeReadiness();
+                if (outcome != SocketReadiness.Retry) _processReadiness.Add(watch, outcome);
             }
-            if (reads.Remove(_wakeReader)) DrainWake();
+            if (_pollReads.Remove(_wakeReader)) DrainWake();
             long now = Stopwatch.GetTimestamp();
-            var readable = reads.ToHashSet();
-            var writable = writes.ToHashSet();
-            var failed = errorList.ToHashSet();
+            foreach (Socket socket in _pollReads) _readable.Add(socket);
+            foreach (Socket socket in _pollWrites) _writable.Add(socket);
+            foreach (Socket socket in _pollErrors) _failed.Add(socket);
             lock (_gate)
             {
                 // Socket registrations may have been cancelled/replaced while
                 // Select was parked; only the exact captured Watch can win.
-                foreach (Watch watch in snapshot)
+                foreach (Watch watch in _pollSnapshot)
                 {
                     if (watch.ProcessDescriptor is not null)
                     {
-                        if (processReadiness.TryGetValue(watch, out SocketReadiness outcome))
+                        if (_processReadiness.TryGetValue(watch, out SocketReadiness outcome))
                             CompleteLocked(watch, outcome);
                     }
                     else if (watch.Socket is not { } socket)
                     {
                         if (watch.Deadline <= now) CompleteLocked(watch, SocketReadiness.Ready);
                     }
-                    else if (failed.Contains(socket)) CompleteLocked(watch, SocketReadiness.Failed);
+                    else if (_failed.Contains(socket)) CompleteLocked(watch, SocketReadiness.Failed);
                     else if (watch.Deadline <= now) CompleteLocked(watch, SocketReadiness.TimedOut);
-                    else if ((watch.Direction == SelectMode.SelectRead ? readable : writable).Contains(socket))
+                    else if ((watch.Direction == SelectMode.SelectRead ? _readable : _writable).Contains(socket))
                         CompleteLocked(watch, SocketReadiness.Ready);
                 }
             }

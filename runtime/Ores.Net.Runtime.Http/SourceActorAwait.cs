@@ -7,23 +7,27 @@ namespace Ores.Net.Runtime.Http;
 /// an invocation-bound continuation with the owning actor scheduler.</summary>
 public readonly struct SourceActorAwait(SourceHttpMail mail, Task task)
 {
-    public Awaiter GetAwaiter() => new(mail, task);
+    internal bool Member { get; init; }
+    public Awaiter GetAwaiter() => new(mail, task) { Member = Member };
 
     public readonly struct Awaiter(SourceHttpMail mail, Task task) : ICriticalNotifyCompletion
     {
+        internal bool Member { get; init; }
         public bool IsCompleted => task.IsCompleted;
         public void GetResult() => GuestAwaitResults.ObserveCompleted(task);
-        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
-        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation, Member);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation, Member);
     }
 }
 
 public readonly struct SourceActorAwait<T>(SourceHttpMail mail, Task<T> task)
 {
-    public Awaiter GetAwaiter() => new(mail, task);
+    internal bool Member { get; init; }
+    public Awaiter GetAwaiter() => new(mail, task) { Member = Member };
 
     public readonly struct Awaiter(SourceHttpMail mail, Task<T> task) : ICriticalNotifyCompletion
     {
+        internal bool Member { get; init; }
         public bool IsCompleted => task.IsCompleted;
         public T GetResult()
         {
@@ -31,8 +35,8 @@ public readonly struct SourceActorAwait<T>(SourceHttpMail mail, Task<T> task)
             // success before accessing the typed CLR awaiter. It cannot park.
             return GuestAwaitResults.ReadCompleted(task);
         }
-        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
-        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation);
+        public void OnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation, Member);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(task, continuation, Member);
     }
 }
 
@@ -46,8 +50,8 @@ public readonly struct SourceActorCooperate(SourceHttpMail mail)
     {
         public bool IsCompleted => false;
         public void GetResult() { }
-        public void OnCompleted(Action continuation) => mail.ScheduleAwait(Task.CompletedTask, continuation);
-        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleAwait(Task.CompletedTask, continuation);
+        public void OnCompleted(Action continuation) => mail.ScheduleCooperate(continuation);
+        public void UnsafeOnCompleted(Action continuation) => mail.ScheduleCooperate(continuation);
     }
 }
 

@@ -38,6 +38,12 @@
       "output_sha256": "2cf3f9a2e9c611c533d2993af3e59f475c5a0cca105dd8a732a4e90c53a70d5b"
     },
     {
+      "source": "stdlib/alloc/string.atto",
+      "output": "stdlib/alloc/string.atto",
+      "source_sha256": "d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47",
+      "output_sha256": "d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47"
+    },
+    {
       "source": "stdlib/alloc/text_convert.atto",
       "output": "stdlib/alloc/text_convert.atto",
       "source_sha256": "19c93e09e8000ef3d245699072e293579a9c47b0f8857f34eaabbf6bd950767b",
@@ -227,6 +233,12 @@
       "output": "stdlib/std/json.atto",
       "source_sha256": "38d408feeb14461c449547880df8faa6ef059c4ce1ea9fcd81b611035c338d73",
       "output_sha256": "38d408feeb14461c449547880df8faa6ef059c4ce1ea9fcd81b611035c338d73"
+    },
+    {
+      "source": "stdlib/std/json_text_object.atto",
+      "output": "stdlib/std/json_text_object.atto",
+      "source_sha256": "e7a64d0e2f6acce55df7e35a19a569ee7711e408a0811e5b89517e6d381f5fee",
+      "output_sha256": "e7a64d0e2f6acce55df7e35a19a569ee7711e408a0811e5b89517e6d381f5fee"
     },
     {
       "source": "stdlib/std/metrics.atto",

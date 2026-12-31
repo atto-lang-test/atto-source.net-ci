@@ -50,13 +50,11 @@ internal sealed class CarrierHttpConnection : IDisposable
     // Each response-complete exchange retains immutable framing metadata
     // even if its actor has not retired. The next exchange gets a fresh
     // capability over the same carrier-owned socket and input buffer.
-    internal async Task<CarrierHttpConnection> NextRequestAsync(CancellationToken cancellation)
+    internal CarrierHttpConnection NextRequest()
     {
         if (!CanReuse || Interlocked.Exchange(ref _nextCreated, 1) != 0)
             throw new InvalidOperationException("HTTP exchange cannot be reused");
-        var next = new CarrierHttpConnection(_transport);
-        await next.FillAsync(cancellation);
-        return next;
+        return new CarrierHttpConnection(_transport);
     }
 
     internal Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -64,15 +62,7 @@ internal sealed class CarrierHttpConnection : IDisposable
     internal async Task<byte[]> ReadRequestAsync(int maximumBody, CancellationToken cancellation)
     {
         string request = await ReadLineAsync(MaxLineBytes, cancellation);
-        if (request.Length == 0) throw new HttpFramingException(400);
-        string[] parts = request.Split(' ');
-        if (parts.Length != 3 || parts[0].Length == 0 || !parts[0].All(IsToken) ||
-            parts[2] != "HTTP/1.1" || parts[1].Length == 0 || parts[1][0] != '/' ||
-            parts[1].Any(c => c <= ' ' || c >= 127 || c == '#'))
-            throw new HttpFramingException(400);
-        Method = parts[0];
-        Target = parts[1];
-        Path = Target.Split('?', 2)[0];
+        ParseRequestLine(request);
         _headerBytes = request.Length + 2;
         for (int count = 0;; count++)
         {
@@ -82,12 +72,12 @@ internal sealed class CarrierHttpConnection : IDisposable
             if (line.Length == 0) break;
             if (count >= MaxHeaderFields) throw new HttpFramingException(400);
             int delimiter = line.IndexOf(':');
-            if (delimiter <= 0 || !line[..delimiter].All(IsToken))
+            if (delimiter <= 0 || !ValidToken(line.AsSpan(0, delimiter)))
                 throw new HttpFramingException(400);
+            ReadOnlySpan<char> trimmed = line.AsSpan(delimiter + 1).Trim(" \t".AsSpan());
+            if (!ValidHeaderValue(trimmed)) throw new HttpFramingException(400);
             string name = line[..delimiter];
-            string value = line[(delimiter + 1)..].Trim(' ', '\t');
-            if (value.Any(c => c < ' ' && c != '\t' || c == 127))
-                throw new HttpFramingException(400);
+            string value = trimmed.ToString();
             if (Headers.TryGetValue(name, out string? previous))
             {
                 if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
@@ -107,7 +97,7 @@ internal sealed class CarrierHttpConnection : IDisposable
         int length = 0;
         if (hasLength)
         {
-            if (lengthText!.Length == 0 || !lengthText.All(char.IsAsciiDigit))
+            if (lengthText!.Length == 0 || !ValidDecimal(lengthText))
                 throw new HttpFramingException(400);
             if (!int.TryParse(lengthText, NumberStyles.None, CultureInfo.InvariantCulture, out length) ||
                 length > maximumBody)
@@ -119,12 +109,13 @@ internal sealed class CarrierHttpConnection : IDisposable
                 throw new HttpFramingException(417);
             await WriteAllAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), cancellation);
         }
-        byte[] body = chunked ? await ReadChunkedAsync(maximumBody, cancellation) : new byte[length];
+        byte[] body = chunked ? await ReadChunkedAsync(maximumBody, cancellation)
+            : length == 0 ? Array.Empty<byte>() : new byte[length];
         try
         {
-            if (!chunked) await ReadExactAsync(body, cancellation);
+            if (!chunked && body.Length != 0) await ReadExactAsync(body, cancellation);
             bool explicitClose = Headers.TryGetValue("Connection", out string? connection) &&
-                connection.Split(',').Any(part => part.Trim().Equals("close", StringComparison.OrdinalIgnoreCase));
+                ContainsClose(connection);
             // Pipelined extra bytes in this read are never replayed as an
             // independent request. The sequential keepalive contract begins
             // only after an unambiguous complete request and response.
@@ -175,8 +166,8 @@ internal sealed class CarrierHttpConnection : IDisposable
                             return body;
                         }
                         int colon = trailer.IndexOf(':');
-                        if (colon <= 0 || !trailer[..colon].All(IsToken) ||
-                            trailer[(colon + 1)..].Any(c => c < ' ' && c != '\t' || c == 127))
+                        if (colon <= 0 || !ValidToken(trailer.AsSpan(0, colon)) ||
+                            !ValidHeaderValue(trailer.AsSpan(colon + 1)))
                             throw new HttpFramingException(400);
                         string name = trailer[..colon];
                         if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
@@ -200,16 +191,50 @@ internal sealed class CarrierHttpConnection : IDisposable
         }
     }
 
-    private async Task<string> ReadLineAsync(int maximum, CancellationToken cancellation)
+    private ValueTask<string> ReadLineAsync(int maximum, CancellationToken cancellation)
+    {
+        // Sequential framing owns this buffer on the control carrier. A
+        // complete line is already present for typical persistent requests.
+        // Scan invalid delimiters before decoding; use Latin1 to preserve
+        // exactly the previous byte-to-char mapping. No retained span or
+        // completed Task/line builder is needed for the buffered case.
+        ReadOnlySpan<byte> buffered = _transport.Input.AsSpan(_transport.Begin, _transport.End - _transport.Begin);
+        int delimiter = buffered.IndexOfAny((byte)'\r', (byte)'\n', (byte)0);
+        if (delimiter >= 0)
+        {
+            if (delimiter > maximum || buffered[delimiter] != '\r') throw new HttpFramingException(400);
+            if (delimiter + 1 < buffered.Length)
+            {
+                if (buffered[delimiter + 1] != '\n') throw new HttpFramingException(400);
+                string line = delimiter == 0 ? string.Empty : Encoding.Latin1.GetString(buffered[..delimiter]);
+                _transport.Begin += delimiter + 2;
+                return ValueTask.FromResult(line);
+            }
+        }
+        else if (buffered.Length > maximum) throw new HttpFramingException(400);
+        // A split CR/LF or incomplete line uses the existing bounded read
+        // state machine, without consuming any prefix in the fast probe.
+        return new ValueTask<string>(ReadLineSlowAsync(maximum, cancellation));
+    }
+
+    private async Task<string> ReadLineSlowAsync(int maximum, CancellationToken cancellation)
     {
         var line = new StringBuilder();
         while (true)
         {
-            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            if (_transport.Begin == _transport.End)
+            {
+                await FillAsync(cancellation);
+                cancellation.ThrowIfCancellationRequested();
+            }
             byte next = _transport.Input[_transport.Begin++];
             if (next == '\r')
             {
-                if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+                if (_transport.Begin == _transport.End)
+                {
+                    await FillAsync(cancellation);
+                    cancellation.ThrowIfCancellationRequested();
+                }
                 if (_transport.Input[_transport.Begin++] != '\n') throw new HttpFramingException(400);
                 return line.ToString();
             }
@@ -223,7 +248,11 @@ internal sealed class CarrierHttpConnection : IDisposable
     {
         while (!target.IsEmpty)
         {
-            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            if (_transport.Begin == _transport.End)
+            {
+                await FillAsync(cancellation);
+                cancellation.ThrowIfCancellationRequested();
+            }
             int count = Math.Min(target.Length, _transport.End - _transport.Begin);
             _transport.Input.AsMemory(_transport.Begin, count).CopyTo(target);
             _transport.Begin += count;
@@ -231,11 +260,108 @@ internal sealed class CarrierHttpConnection : IDisposable
         }
     }
 
-    private async Task FillAsync(CancellationToken cancellation)
+    // The readiness publisher may commit private buffer bounds and publish
+    // completion, but cannot enter framing or guest code. The caller's
+    // ordinary asynchronous continuation remains on its host scheduler.
+    internal Task FillAsync(CancellationToken cancellation)
     {
-        _transport.End = await TransferAsync(_transport.Input, false, cancellation);
-        _transport.Begin = 0;
-        if (_transport.End == 0) throw new EndOfStreamException("HTTP peer closed during framing");
+        if (TaskScheduler.Current is not HostContinuationScheduler scheduler ||
+            !ReferenceEquals(scheduler.Reactor, _transport.Reactor))
+            throw new InvalidOperationException("HTTP refill requires its owning host carrier");
+        return new FillOperation(_transport, cancellation, scheduler).Start();
+    }
+
+    private sealed class FillOperation(Transport transport, CancellationToken cancellation,
+        HostContinuationScheduler scheduler)
+    {
+        private readonly object _gate = new();
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private SocketReadinessReactor.Watch? _watch;
+        private CancellationTokenRegistration _registration;
+
+        internal Task Start()
+        {
+            lock (_gate)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                Arm();
+                // A readiness publisher racing this registration cannot
+                // retire the operation before the exact watch is bound.
+                _registration = cancellation.UnsafeRegister(static state => ((FillOperation)state!).Cancel(), this);
+            }
+            return _completion.Task;
+        }
+
+        private void Cancel()
+        {
+            lock (_gate)
+            {
+                if (_watch is { } watch) transport.Reactor.Cancel(watch);
+            }
+        }
+
+        private void Arm() =>
+            _watch = transport.Reactor.TryRead(transport.Socket, transport.Input, Timeout.InfiniteTimeSpan, Publish)
+                ?? throw new IOException("HTTP readiness admission exhausted");
+
+        private void Publish(SocketReadiness state, int count)
+        {
+            Exception? failure = null;
+            lock (_gate)
+            {
+                _watch = null;
+                try
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (state == SocketReadiness.Retry)
+                    {
+                        // Rearm an advisory readiness miss on the same host
+                        // scheduler as before. The delivering watch still
+                        // occupies its reservation until this publisher exits.
+                        _ = scheduler.Run(RearmAsync);
+                        return;
+                    }
+                    if (state != SocketReadiness.Ready)
+                        throw new IOException($"HTTP socket readiness ended: {state}");
+                    transport.Begin = 0;
+                    transport.End = count;
+                    if (count == 0) throw new EndOfStreamException("HTTP peer closed during framing");
+                }
+                catch (Exception error) { failure = error; }
+            }
+            Complete(failure);
+        }
+
+        private Task RearmAsync()
+        {
+            Exception? failure;
+            lock (_gate)
+            {
+                try
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    Arm();
+                    return Task.CompletedTask;
+                }
+                catch (Exception error) { failure = error; }
+            }
+            Complete(failure);
+            return Task.CompletedTask;
+        }
+
+        private void Complete(Exception? failure)
+        {
+            // Cancellation can race the last publisher. Unregister without
+            // waiting on its callback; the callback can only cancel the
+            // exact watch under the gate, which is already cleared here.
+            _registration.Unregister();
+            if (failure is OperationCanceledException && cancellation.IsCancellationRequested)
+                _completion.TrySetCanceled(cancellation);
+            else if (failure is not null)
+                _completion.TrySetException(failure);
+            else
+                _completion.TrySetResult();
+        }
     }
 
     internal async Task WriteResponseAsync(int status, string contentType, ReadOnlyMemory<byte> body,
@@ -254,9 +380,29 @@ internal sealed class CarrierHttpConnection : IDisposable
         foreach (var (name, value) in headers)
             head.Append(name).Append(": ").Append(value).Append("\r\n");
         head.Append("\r\n");
-        await WriteAllAsync(Encoding.ASCII.GetBytes(head.ToString()), cancellation);
-        if (Method != "HEAD" && status is not (204 or 205 or 304))
-            await WriteAllAsync(body, cancellation);
+        string header = head.ToString();
+        bool sendBody = Method != "HEAD" && status is not (204 or 205 or 304);
+        // Small responses fit in one bounded transport segment. Keeping its
+        // buffer alive until the readiness publisher retires removes the
+        // extra header/body watch and continuation without changing framing.
+        int headerBytes = Encoding.ASCII.GetByteCount(header);
+        const int maxCombinedResponseBytes = 4096;
+        if (sendBody && !body.IsEmpty && body.Length <= maxCombinedResponseBytes - headerBytes)
+        {
+            byte[] combined = new byte[headerBytes + body.Length];
+            try
+            {
+                Encoding.ASCII.GetBytes(header.AsSpan(), combined);
+                body.Span.CopyTo(combined.AsSpan(headerBytes));
+                await WriteAllAsync(combined, cancellation, tryImmediate: true);
+            }
+            finally { CryptographicOperations.ZeroMemory(combined); }
+        }
+        else
+        {
+            await WriteAllAsync(Encoding.ASCII.GetBytes(header), cancellation);
+            if (sendBody) await WriteAllAsync(body, cancellation);
+        }
         _finished = true;
     }
 
@@ -294,29 +440,43 @@ internal sealed class CarrierHttpConnection : IDisposable
         _finished = true;
     }
 
-    private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
+    private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation, bool tryImmediate = false)
     {
+        // For a bounded fixed response, attempt one nonblocking write on
+        // the host carrier before parking. A partial write or WouldBlock
+        // keeps the remaining suffix on the ordinary one-shot readiness path.
+        if (tryImmediate && !bytes.IsEmpty)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            SocketReadiness outcome = _transport.Reactor.TryWriteOnCarrier(_transport.Socket, bytes.Span, out int count);
+            cancellation.ThrowIfCancellationRequested();
+            if (outcome == SocketReadiness.Ready)
+            {
+                if (count == 0) throw new IOException("HTTP peer stopped accepting response bytes");
+                bytes = bytes[count..];
+            }
+            else if (outcome != SocketReadiness.Retry)
+                throw new IOException($"HTTP socket readiness ended: {outcome}");
+        }
         while (!bytes.IsEmpty)
         {
-            int written = await TransferAsync(bytes[..Math.Min(bytes.Length, 65536)], true, cancellation);
+            int written = await TransferWriteAsync(bytes[..Math.Min(bytes.Length, 65536)], cancellation);
             if (written == 0) throw new IOException("HTTP peer stopped accepting response bytes");
             bytes = bytes[written..];
         }
     }
 
-    private async Task<int> TransferAsync(ReadOnlyMemory<byte> bytes, bool writing, CancellationToken cancellation)
+    private async Task<int> TransferWriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
     {
-        // The read path always owns the private _transport.Input buffer. The response
-        // path retains its owned payload until the final readiness publisher.
+        // The response path retains its owned payload until the final readiness publisher.
         while (true)
         {
             cancellation.ThrowIfCancellationRequested();
             var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             void Publish(SocketReadiness state, int count) => completion.TrySetResult((state, count));
-            SocketReadinessReactor.Watch? watch = writing
-                ? _transport.Reactor.TryWrite(_transport.Socket, bytes, Timeout.InfiniteTimeSpan, Publish)
-                : _transport.Reactor.TryRead(_transport.Socket, _transport.Input, Timeout.InfiniteTimeSpan, Publish);
+            SocketReadinessReactor.Watch? watch =
+                _transport.Reactor.TryWrite(_transport.Socket, bytes, Timeout.InfiniteTimeSpan, Publish);
             if (watch is null) throw new IOException("HTTP readiness admission exhausted");
             using var registration = cancellation.Register(() => _transport.Reactor.Cancel(watch));
             var result = await completion.Task;
@@ -324,6 +484,55 @@ internal sealed class CarrierHttpConnection : IDisposable
             if (result.State == SocketReadiness.Ready) return result.Count;
             if (result.State != SocketReadiness.Retry)
                 throw new IOException($"HTTP socket readiness ended: {result.State}");
+        }
+    }
+
+    private void ParseRequestLine(string request)
+    {
+        ReadOnlySpan<char> line = request.AsSpan();
+        int first = line.IndexOf(' ');
+        if (first <= 0 || !ValidToken(line[..first])) throw new HttpFramingException(400);
+        ReadOnlySpan<char> rest = line[(first + 1)..];
+        int second = rest.IndexOf(' ');
+        if (second <= 0 || !rest[(second + 1)..].SequenceEqual("HTTP/1.1"))
+            throw new HttpFramingException(400);
+        ReadOnlySpan<char> target = rest[..second];
+        if (target[0] != '/') throw new HttpFramingException(400);
+        foreach (char c in target)
+            if (c <= ' ' || c >= 127 || c == '#') throw new HttpFramingException(400);
+        Method = line[..first].ToString();
+        Target = target.ToString();
+        int query = Target.IndexOf('?');
+        Path = query < 0 ? Target : Target[..query];
+    }
+
+    private static bool ValidToken(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value) if (!IsToken(c)) return false;
+        return true;
+    }
+
+    private static bool ValidHeaderValue(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value) if ((c < ' ' && c != '\t') || c == 127) return false;
+        return true;
+    }
+
+    private static bool ValidDecimal(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value) if (!char.IsAsciiDigit(c)) return false;
+        return true;
+    }
+
+    private static bool ContainsClose(ReadOnlySpan<char> value)
+    {
+        while (true)
+        {
+            int separator = value.IndexOf(',');
+            ReadOnlySpan<char> token = separator < 0 ? value : value[..separator];
+            if (token.Trim().Equals("close", StringComparison.OrdinalIgnoreCase)) return true;
+            if (separator < 0) return false;
+            value = value[(separator + 1)..];
         }
     }
 

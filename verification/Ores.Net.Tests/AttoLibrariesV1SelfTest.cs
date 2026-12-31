@@ -51,7 +51,7 @@ internal static class AttoLibrariesV1SelfTest
         ["@atto.core/mem.atto"] = "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4",
         ["@atto.core/byte_budget.atto"] = "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876",
         ["@atto.core/borrow_ranges.atto"] = "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44",
-        ["@atto.core/arena_limits.atto"] = "dd7fddf0dfcf33f0c00221969271f55266593327afa126fc2e6042910e21ab36",
+        ["@atto.core/arena_limits.atto"] = "c472fde2c33e6abcd43d62709e1825bb1a1bb22ff13a2669413cf28b3252df5c",
         ["@atto.alloc/arena_lifecycle.atto"] = "6524664ceecad25ff5d61569ef207950b413be4f7712f59dc5e666faf79ce804",
         ["@atto.alloc/capacity_plan.atto"] = "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428",
         ["@atto.std/stream_watermarks.atto"] = "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41",

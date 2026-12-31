@@ -25,6 +25,7 @@ public static partial class OresStructuredParser
                 binding.MovedProjections.Count != 0 || taskOwnedCaptures is null)
                 throw Error("OWNERSHIP", "task capture requires a fixed copied value or explicit affine TCP move");
             binding.Live = false;
+            RecordExceptionalMove(binding);
             var captured = new Binding(binding.Name, binding.Type, owns: true, mutable: false,
                 writable: true, ordinal: nextBinding++);
             scopes[taskCaptureScope].Add(binding.Name, captured);
@@ -174,6 +175,52 @@ public static partial class OresStructuredParser
             return state;
         }
 
+        private void ReadWorkersSelection()
+        {
+            if (!Take("workers") || scopes.Any(scope => scope.ContainsKey("workers")) ||
+                currentScope.Imports.ContainsKey("workers") || classes.ContainsKey(currentScope.Canonical("workers")) ||
+                functions.ContainsKey(currentScope.Canonical("workers")) || localActors.ContainsKey(currentScope.Canonical("workers")))
+                throw Error("ACTOR", "E_SUPERVISOR_SELECTION: expected the unshadowed root workers supervisor");
+        }
+
+        private (bool Explicit, int MailboxCapacity) ReadSpawnOptions(bool stage)
+        {
+            bool selected = false, resources = false;
+            int mailboxCapacity = 0;
+            if (Take("under")) { ReadWorkersSelection(); selected = true; }
+            if (Take("with"))
+            {
+                Expect("{");
+                while (!Take("}"))
+                {
+                    if (Take("supervisor"))
+                    {
+                        if (selected) throw Error("ACTOR", "E_SUPERVISOR_SELECTION: duplicate supervisor selection");
+                        Expect("="); ReadWorkersSelection(); Expect(";"); selected = true;
+                    }
+                    else if (Take("resources"))
+                    {
+                        if (resources) throw Error("ACTOR", "E_SPAWN_POLICY: duplicate resources clause");
+                        resources = true;
+                        Expect("{"); Expect("mailbox_capacity"); Expect("=");
+                        if (!int.TryParse(Current.Text, System.Globalization.NumberStyles.None,
+                                System.Globalization.CultureInfo.InvariantCulture, out mailboxCapacity) ||
+                            mailboxCapacity < 1 || mailboxCapacity > (stage ? 1 : 64))
+                            throw Error("ACTOR", "E_SPAWN_POLICY: mailbox capacity is outside the bounded actor profile");
+                        index++; Expect(";"); Expect("}"); Take(";");
+                    }
+                    else throw Error("ACTOR", "E_SUPERVISOR_SELECTION: unknown spawn option");
+                }
+            }
+            if (Current.Text is "under" or "with")
+                throw Error("ACTOR", "E_SUPERVISOR_SELECTION: repeated spawn selection or options");
+            if (requireExplicitSupervisor && !selected)
+                throw Error("ACTOR", "E_SUPERVISOR_REQUIRED: explicit workers supervisor required");
+            if (stage && mailboxCapacity != 1)
+                throw Error("ACTOR", "E_SPAWN_POLICY: streaming stage requires mailbox_capacity = 1");
+            return (selected, mailboxCapacity);
+        }
+
         private Value ReadLocalSpawn()
         {
             if (!method!.Suspend || method.ActorKey is not null || inStateGuard)
@@ -182,12 +229,11 @@ public static partial class OresStructuredParser
             if (!localActors.TryGetValue(key, out LocalActor? actor) || actor.Unit != currentScope.Unit.Identity && !actor.Public)
                 throw Error("ACTOR", "unknown or private local actor " + key);
             string args = Arguments(actor.Init?.Parameters ?? []);
-            if (actor.StageInput is not null)
-            {
-                Expect("with"); Expect("{"); Expect("resources"); Expect("{");
-                Expect("mailbox_capacity"); Expect("="); Expect("1"); Expect(";"); Expect("}"); Expect("}");
-                return new Value(LocalActorReference(key), Access.Value, $"NominalProgram.{SpawnIdentifier(key)}({args})");
-            }
+            bool stage = actor.StageInput is not null;
+            var options = ReadSpawnOptions(stage);
+            if (options.Explicit || options.MailboxCapacity != 0)
+                args += (args.Length == 0 ? "" : ", ") + $"supervised: {(options.Explicit ? "true" : "false")}, mailboxCapacity: {options.MailboxCapacity}";
+            if (stage) return new Value(LocalActorReference(key), Access.Value, $"NominalProgram.{SpawnIdentifier(key)}({args})");
             return new Value(new NominalType("Future", LocalActorReference(key)), Access.Owned,
                 FutureExpression(LocalActorReference(key), $"NominalProgram.{SpawnIdentifier(key)}({args})"), Writable: true);
         }
@@ -198,6 +244,7 @@ public static partial class OresStructuredParser
             string[] parameters = (init?.Parameters ?? []).Select(parameter => BindingIdentifier(parameter.Name)).ToArray();
             string signature = string.Join(", ", (init?.Parameters ?? []).Select((parameter, i) =>
                 $"{TypeCode(parameter.Type)} {parameters[i]}"));
+            signature += (signature.Length == 0 ? "" : ", ") + "bool supervised = false, int mailboxCapacity = 0";
             string contracts = string.Join(", ", actor.Contracts.Select(pair =>
                 $"new SourceActorRequestContract(typeof({TypeCode(pair.Key)}), typeof({TypeCode(pair.Value)}))"));
             string kind = actor.Isolated ? "Private" : "Shared";
@@ -234,7 +281,7 @@ public static partial class OresStructuredParser
             string handler = actor.Unary ? $"mail => mail.ReturnUnary({invocation})" : $"mail => {invocation}";
             string teardown = actor.TearDown is null ? "null" : $"context => {CallableCode(actor.TearDown)}({state}context)";
             Line(3, $"return new {(stage ? "SourceStageBehavior" : "SourceLocalActorBehavior")}({handler}, {teardown});");
-            Line(2, "});");
+            Line(2, "}, supervised, mailboxCapacity);");
         }
 
         private bool IsLocalActorNativeType(NominalType type) => type.ActorReference || type == RequestErrorType ||
@@ -315,7 +362,7 @@ public static partial class OresStructuredParser
 
         private bool ReadLocalMailMatch(int indentation)
         {
-            Expect("<"); Expect("void"); Expect(">");
+            if (Take("<")) { Expect("void"); Expect(">"); }
             Binding mail = Lookup(Name()); Expect("."); Expect("value"); Expect("over");
             LocalActor actor = localActors[method!.ActorKey!];
             if (mail.Type.Name != "ActorMail" || mail.Type.Argument?.Name != "Union")
@@ -325,10 +372,14 @@ public static partial class OresStructuredParser
             var variants = new HashSet<NominalType>();
             bool allReturn = true;
             NominalType? prior = narrowedReply;
-            while (Take("is"))
+            while (Current.Text is "is" or "on")
             {
                 Restore(before);
-                NominalType request = ReadType(); Expect("as"); string binder = Name(); Expect("->"); Expect("{");
+                bool explicitPattern = Take("on");
+                Expect("is");
+                NominalType request = ReadType(); Expect("as");
+                if (explicitPattern) Expect("val");
+                string binder = Name(); Expect("->"); Expect("{");
                 if (!actor.Contracts.TryGetValue(request, out NominalType? reply) || !variants.Add(request))
                     throw Error("ACTOR", "invalid or duplicate nominal request arm");
                 string condition = $"{mail.Code}.Is<{TypeCode(request)}>()";
@@ -349,7 +400,7 @@ public static partial class OresStructuredParser
                 }
             }
             narrowedReply = prior;
-            Expect("end"); Expect(";");
+            Expect("end"); Take(";");
             if (variants.Count != actor.Contracts.Count) throw Error("ACTOR", "mailbox match must cover every nominal request");
             Line(indentation, "else throw new InvalidOperationException(\"Unknown nominal actor request\");");
             Restore(merged ?? before);
@@ -358,7 +409,7 @@ public static partial class OresStructuredParser
 
         private Value ReadSourceTask(bool discard = false)
         {
-            if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+            if (!method!.Suspend || method.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
                 throw Error("EFFECT", "structured task requires a root suspension scope without active loans");
             Expect("<"); NominalType payload = ReadType(); ValidateType(payload); Expect(">"); Expect("{");
             if (ContainsNioOwner(payload))
@@ -370,7 +421,7 @@ public static partial class OresStructuredParser
             var priorOwnedCaptures = taskOwnedCaptures;
             var ownedCaptures = new List<(Binding Original, Binding Child)>();
             int priorLoopFloor = loopBreakFloor;
-            loopBreakFloor = loopBreaks.Count;
+            loopBreakFloor = loops.Count;
             output = new StringBuilder();
             taskCaptureScope = scopes.Count;
             parentTaskCaptureScope = priorCapture;
@@ -379,6 +430,7 @@ public static partial class OresStructuredParser
             Method taskMethod = method;
             bool inheritedParking = parksForOutput.Contains(priorMethod) && parksForOutput.Add(taskMethod);
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            borrowObserver?.EnterChild();
             string body;
             try
             {
@@ -390,7 +442,7 @@ public static partial class OresStructuredParser
             finally
             {
                 if (inheritedParking) parksForOutput.Remove(taskMethod);
-                LeaveScope(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
+                LeaveScope(); borrowObserver?.LeaveChild(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
                 parentTaskCaptureScope = priorParentCapture; taskOwnedCaptures = priorOwnedCaptures;
                 loopBreakFloor = priorLoopFloor;
             }
@@ -416,7 +468,9 @@ public static partial class OresStructuredParser
                 code = $"GuestTcpTasks.Start<{tupleType}, {TypeCode(payload)}>({moved}, " +
                     $"values => new ISourceTcpMove[] {{ {handles} }}, async __owned => {{\n{locals}\n{scopedBody}}}{discardArgument})";
             }
-            return new Value(new NominalType("TaskFuture", payload), Access.Owned, code, Writable: true);
+            var resultType = new NominalType("TaskFuture", payload);
+            return new Value(resultType, Access.Owned, code, Writable: true,
+                ReportOwner: borrowObserver?.InitializeTemporary(resultType, Current.Offset) ?? 0);
         }
 
         private Value ReadTrapExpression()
@@ -425,8 +479,8 @@ public static partial class OresStructuredParser
             if (suspending && method!.ActorKey is { } actorKey && httpActors.TryGetValue(actorKey, out var actor) && actor.GeneralAsync)
             {
                 Expect("await");
-                Value future = Prefix();
-                if (inStateGuard || !method.Suspend || !future.Type.Future || localLoans.Count != 0 || callLoans.Count != 0)
+                Value future = Prefix(awaitOperand: true);
+                if (inStateGuard || !method.Suspend || !future.Type.Future || HasActiveLocalLoans || callLoans.Count != 0)
                     throw Error("TRAP", "actor trap await requires an admitted suspension without active loans");
                 NominalType payload = future.Type.Argument!;
                 future = ConsumeIntrinsicReceiver(future);
