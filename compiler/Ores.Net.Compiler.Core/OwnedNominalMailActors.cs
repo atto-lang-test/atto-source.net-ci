@@ -89,7 +89,7 @@ public static partial class OresStructuredParser
         }
 
         // mtd (Counter self) name(...), mtd (self: Counter) and mtd (mut self: Counter).
-        private void ReadAttachedActorMethod(bool suspend)
+        private void ReadAttachedActorMethod(bool suspend, bool isPublic)
         {
             Expect("(");
             bool mutable = Take("mut");
@@ -106,6 +106,11 @@ public static partial class OresStructuredParser
                 Expect("self");
             }
             Expect(")");
+            if (classes.TryGetValue(key, out Class? owner) && owner is { Interface: false, ActorState: false } && owner.Unit == currentScope.Unit.Identity)
+            {
+                AddMember(owner, ReadMethod(key, isPublic, suspend: suspend) with { MutableReceiver = mutable, PlainReceiver = false });
+                return;
+            }
             if (!mailActorKeys.Contains(key))
                 throw Error(forwardActors.ContainsKey(key) ? "UNLINKED" : "ACTOR", "method receiver is not a defined actor: " + actor);
             Method helper = ReadMethod(null, false, suspend: suspend, actorKey: key);
@@ -314,12 +319,18 @@ public static partial class OresStructuredParser
                 tokens[cursor + 1].Text is "+" or "-" && tokens[cursor + 2].Text == "=");
         }
 
+        // `match` takes an Option or Result it owns. One that is only borrowed stays
+        // where it is, and an arm then borrows the value inside it.
         private bool ReadResultMatch(Value outcome, int indentation)
         {
-            outcome = ConsumeIntrinsicReceiver(outcome);
+            bool option = outcome.Type.Option, borrowed = outcome.Mode != Access.Owned &&
+                (outcome.Mode != Access.Place || outcome.Binding is not { Owns: true } || outcome.Path.Length != 0);
+            if (borrowed) EnsureReadable(outcome);
+            else outcome = ConsumeIntrinsicReceiver(outcome);
             Expect("over");
             string result = "__result_match_" + nextBinding++;
             Line(indentation, $"var {result} = {outcome.Code};");
+            string first = option ? "Some" : "Ok", second = option ? "None" : "Err";
             var before = LiveBindings();
             Dictionary<Binding, BindingLiveness>? merged = null;
             var variants = new HashSet<string>(StringComparer.Ordinal);
@@ -327,22 +338,24 @@ public static partial class OresStructuredParser
             while (Take("on") || Take("is"))
             {
                 Restore(before);
-                if (!(Current.Text is "Ok" or "Err") || !variants.Add(Current.Text))
-                    throw Error("MATCH", "Result match requires one Ok and one Err arm");
-                bool ok = Current.Text == "Ok";
+                if (Current.Text != first && Current.Text != second || !variants.Add(Current.Text))
+                    throw Error("MATCH", $"{(option ? "Option" : "Result")} match requires one {first} and one {second} arm");
+                bool ok = Current.Text == first;
                 index++;
-                NominalType payload = ok ? outcome.Type.Argument! : outcome.Type.Error!;
+                NominalType payload = ok ? outcome.Type.Argument! : option ? Void : outcome.Type.Error!;
                 string? binder = null;
                 if (Take("(")) { if (!Take("_")) binder = Name(); Expect(")"); }
-                if (binder is not null && payload.Void) throw Error("MATCH", "a void Ok has no value to bind");
+                if (binder is not null && payload.Void) throw Error("MATCH", "this arm has no value to bind");
                 Expect("->"); Expect("{");
-                Line(indentation, $"{(variants.Count == 1 ? "if" : "else if")} ({result}.{(ok ? "IsOk" : "IsErr")}())");
+                Line(indentation, $"{(variants.Count == 1 ? "if" : "else if")} ({result}.Is{(ok ? first : second)}())");
                 Line(indentation, "{");
                 scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
                 if (binder is not null)
                 {
-                    Binding bound = Bind(binder, payload, owner: payload.Owned, mutable: false, writable: false);
-                    Line(indentation + 1, $"{TypeCode(payload)} {bound.Code} = {result}.{(ok ? "Unwrap" : "UnwrapErr")}();");
+                    Loan? loan = borrowed && payload.Owned && outcome.Binding is { } root ? ReturnedOrLexicalLoan(outcome, root, writable: false) : null;
+                    Binding bound = Bind(binder, payload, owner: payload.Owned && !borrowed, mutable: false, writable: false, loan: loan);
+                    string read = borrowed ? ok ? "Peek" : "PeekErr" : ok ? "Unwrap" : "UnwrapErr";
+                    Line(indentation + 1, $"{TypeCode(payload)} {bound.Code} = {result}.{read}();");
                 }
                 bool returns = Statements(indentation + 1, "}");
                 Expect("}"); LeaveScope(); Line(indentation, "}");
@@ -356,8 +369,8 @@ public static partial class OresStructuredParser
                 Take(",");
             }
             Expect("end"); Take(";");
-            if (variants.Count != 2) throw Error("MATCH", "Result match requires Ok and Err");
-            Line(indentation, "else throw new InvalidOperationException(\"Consumed Result\");");
+            if (variants.Count != 2) throw Error("MATCH", $"match requires {first} and {second}");
+            Line(indentation, "else throw new InvalidOperationException(\"Consumed value\");");
             Restore(merged ?? before);
             return allReturn;
         }

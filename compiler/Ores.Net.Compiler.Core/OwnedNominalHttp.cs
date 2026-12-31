@@ -46,23 +46,6 @@ public static partial class OresStructuredParser
             type == HttpExchange || type == HttpHandler || type == HttpServer || type == HttpMail ||
             type == UnaryHttpMail || type == HttpRequest || type == ActorSelf;
 
-        private void ReadInterface(bool isPublic)
-        {
-            string name = currentScope.Canonical(Name());
-            var owner = new Class(name, currentScope.Unit.Identity, isPublic, interfaceType: true);
-            if (!classes.TryAdd(name, owner)) throw Error("DUPLICATE", "interface " + name);
-            Expect("as");
-            while (!Take("end"))
-            {
-                Method member = ReadMethod(owner.Name, true, signatureOnly: true);
-                if (!owner.Methods.TryGetValue(member.Name, out List<Method>? overloads))
-                    owner.Methods.Add(member.Name, overloads = []);
-                if (overloads.Any(candidate => candidate.Parameters.Count == member.Parameters.Count))
-                    throw Error("OVERLOAD", "duplicate interface method arity");
-                overloads.Add(member);
-            }
-        }
-
         private void ReadHttpActor()
         {
             bool unary = Take("unary");
