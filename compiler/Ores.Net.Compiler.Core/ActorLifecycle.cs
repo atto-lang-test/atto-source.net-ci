@@ -67,7 +67,7 @@ public static partial class OresParser
         string Binding()
         {
             string name = r.Identifier();
-            if ((counter && name is "stop" or "state" or "critical") || name is "self" or "stdio" or "await" or "spawn" or "val" or "const" or "let"
+            if ((counter && name is "state" or "critical") || name is "self" or "stdio" or "await" or "spawn" or "val" or "const" or "let"
                 or "actor" or "serial" or "define" or "as" or "end" or "return" or "receive"
                 or "fnc" or "type" or "private" or "pub" or "async" or "routine" or "main" or "int" or "void" or "ActorMail"
                 or "workers" or "supervisor" or "under" or "with" or "cpu" or "gpu" or "quantum" or "true" or "false" or "null" or "handle_state" or "suspends" or "_")
@@ -161,7 +161,7 @@ public static partial class OresParser
                 amounts.Add(amount);
                 string result = ReadOutput(first);
                 Expect("stdio", ".", "stdout", ".", "write", "(", result, ".", "value", ")", ";");
-            } while (!r.TakeLifecycle("stop"));
+            } while (!r.TakeStop());
             Expect(first, ";", "await", first, ".", "get_done", "(", ")", ";", "return", ";", "}");
             r.Done();
             return $$"""

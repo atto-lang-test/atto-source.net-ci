@@ -19,8 +19,8 @@ pub fnc main(): int {
     let sink = spawn Sink();
     source pipe middle pipe sink;
     source.send(20);
-    stop source;
-    stop middle;
-    stop sink;
+    stop! source;
+    stop! middle;
+    stop! sink;
     return 0;
 }

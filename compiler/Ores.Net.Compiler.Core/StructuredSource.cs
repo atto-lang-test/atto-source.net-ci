@@ -2455,7 +2455,7 @@ public static partial class OresStructuredParser
                 or "then" or "elif" or "elseif" or "done" or "for" or "of" or "block"
                 or "switch" or "maybe" or "matches" or "over" or "default" or "recover"
                 or "defer" or "persistent" or "durable" or "shared" or "untrusted"
-                or "spawn" or "stop" or "rt" or "await" or "nb" or "cb" or "select"
+                or "spawn" or "rt" or "await" or "nb" or "cb" or "select"
                 or "readch" or "writech" or "eq" or "neq" or "null" or "void"
                 or "obj" or "arr" or "cpu" or "gpu" or "quantum")
                 throw Error("E_TYPE_NAME: reserved aggregate identifier");
