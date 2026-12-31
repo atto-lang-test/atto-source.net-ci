@@ -1173,6 +1173,7 @@ public static partial class OresStructuredParser
             if (usesHttp) EmitActorBindings();
             Line(0, "}");
             EmitFixedTuples();
+            EmitSavedFrames();
             return output.ToString();
         }
 
@@ -1215,7 +1216,7 @@ public static partial class OresStructuredParser
                         ? (int)value : throw new ArgumentOutOfRangeException(nameof(value));
                 }
 
-                internal sealed class GuestArray<T>
+                internal sealed partial class GuestArray<T>
                 {
                     private readonly List<T> items = new();
                     internal long Size => items.Count;
@@ -1241,7 +1242,7 @@ public static partial class OresStructuredParser
                     }
                 }
 
-                internal sealed class GuestOption<T>
+                internal sealed partial class GuestOption<T>
                 {
                     private bool present;
                     private T value;
@@ -1267,7 +1268,7 @@ public static partial class OresStructuredParser
 
                 internal readonly struct GuestUnit { }
 
-                internal sealed class GuestResult<T, E>
+                internal sealed partial class GuestResult<T, E>
                 {
                     private int tag;
                     private T value;
@@ -1377,8 +1378,9 @@ public static partial class OresStructuredParser
                 Line(0, "}");
                 return;
             }
-            string implements = owner.Interfaces.Count == 0 ? "" :
-                " : " + string.Join(", ", owner.Interfaces.Select(TypeCode));
+            bool stored = SavesActorFrames && Storable(owner);
+            string[] bases = [.. owner.Interfaces.Select(TypeCode), .. stored ? [$"ISourceFrameCells<{TypeIdentifier(owner.Name)}>"] : Array.Empty<string>()];
+            string implements = bases.Length == 0 ? "" : " : " + string.Join(", ", bases);
             Line(0, $"internal sealed class {TypeIdentifier(owner.Name)}{implements}");
             Line(0, "{");
             foreach (Field field in owner.Fields)
@@ -1414,6 +1416,7 @@ public static partial class OresStructuredParser
             }
             foreach (Method member in owner.Methods.Values.SelectMany(overloads => overloads))
                 EmitMethod(member);
+            if (stored) EmitClassCells(owner);
             Line(0, "}");
         }
 
@@ -1489,6 +1492,10 @@ public static partial class OresStructuredParser
             string declarationText = declaration.Constructor
                 ? $"{visibility} {TypeIdentifier(declaration.Owner!)}({arguments})"
                 : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}{generic}({arguments}){constraint}";
+            int bodyOutput = output.Length;
+            savedAwaits.Clear();
+            capturedLocals.Clear();
+            statementStart = index;
             Line(1, declarationText);
             Line(1, "{");
             if (MayRecurse(declaration))
@@ -1527,6 +1534,7 @@ public static partial class OresStructuredParser
             if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
                 throw Error("RETURN", "callable requires its declared terminal return");
             Line(1, "}");
+            CompleteSavedAwaits(bodyOutput);
             if (!returns) borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
             borrowObserver?.Accept(Current.Offset);
             method = null;
@@ -1613,7 +1621,11 @@ public static partial class OresStructuredParser
             for (int i = scopes.Count - 1; i >= 0; i--)
                 if (scopes[i].TryGetValue(name, out Binding? binding))
                 {
-                    if (taskCaptureScope >= 0 && i < taskCaptureScope) borrowObserver?.ChildCapture();
+                    if (taskCaptureScope >= 0 && i < taskCaptureScope)
+                    {
+                        borrowObserver?.ChildCapture();
+                        capturedLocals.Add(binding.Code);
+                    }
                     if (!binding.Live && !(allowReinitialize && binding.Mutable && binding.Owns))
                     {
                         borrowObserver?.Read(binding, Current.Offset);
@@ -1731,7 +1743,7 @@ public static partial class OresStructuredParser
                 if (returns) throw Error("FLOW", "unreachable statement");
                 if (++emittedStatements > 32768) throw Error("LIMIT", "statement budget");
                 EndUnusedReturnedReadLoans();
-                conditionalDepth = 0; hoistedEffects = evaluatedEffects; statementIndentation = indentation;
+                conditionalDepth = 0; hoistedEffects = evaluatedEffects; statementIndentation = indentation; statementStart = index;
                 if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
                     throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
                 if (method.ActorKey is not null && Current.Text == "self" &&
@@ -2222,6 +2234,7 @@ public static partial class OresStructuredParser
                 Expect("{");
                 var element = array.Type.Argument!;
                 Binding elementBinding = Bind(elementName, element, false, false);
+                loopElements.Add(elementBinding);
                 EnsureReadable(array);
                 if (array.Binding is { } owner)
                 {
@@ -2739,11 +2752,9 @@ public static partial class OresStructuredParser
                 if (operation is "err" or "meta")
                 {
                     if (method!.ActorKey is not null && !InMailActor) throw Error("EFFECT", "process diagnostic output requires the source root");
-                    return new Value(Void, Access.Value,
-                        $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.ErrorLineAsync({formatted}), null)");
+                    return new Value(Void, Access.Value, OutputAwait($"SourceHttpEnvironment.ErrorLineAsync({formatted})", "null"));
                 }
-                return new Value(Void, Access.Value,
-                    $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.PrintAsync({formatted}, {mail}), {mail})");
+                return new Value(Void, Access.Value, OutputAwait($"SourceHttpEnvironment.PrintAsync({formatted}, {mail})", mail));
             }
             if (currentScope.Imports.TryGetValue(identifier, out ResolvedSourceImport? imported))
             {
@@ -3192,7 +3203,7 @@ public static partial class OresStructuredParser
             }
             if (parking && !target.Suspend)
             {
-                code = $"await SourceHttpEnvironment.Await({code}, {mail})";
+                code = OutputAwait(code, mail);
                 if (!target.Result.Void) code = "(" + code + ")";
             }
             NominalType result = target.Suspend ? new NominalType("Future", target.Result) : target.Result;
