@@ -108,6 +108,9 @@ public sealed class SourceMailActorRef
     }
 
     internal long Id { get; private init; }
+    internal ActorRuntime.ActorWorkersSupervisor? Workers { get; private init; }
+    // The actor whose guest code is running on this carrier, if any.
+    internal static SourceMailActorRef? Current => (TaskScheduler.Current as Frame)?.Owner;
 
     // Stands in for an actor whose record was already released.
     internal static SourceMailActorRef Released()
@@ -122,13 +125,14 @@ public sealed class SourceMailActorRef
     internal static SourceMailActorRef Spawn(long id, ActorRuntime runtime, HostContinuationScheduler scheduler, ActorKind kind,
         string name, bool serial, SourceMailQuiescence quiescence, Action<string> report, Func<Func<Task>, Task> enter,
         Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory,
-        ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0)
+        ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0, bool nested = false)
     {
         var actor = new SourceMailActorRef(runtime, name, serial ? 1 : MaximumLiveReceives,
-            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory) { Id = id };
+            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory) { Id = id, Workers = workers };
         // The DATA bound is enforced here. The runtime mailbox stays wider so
         // full DATA can never refuse a resumption or a stop.
-        actor._actor = workers is not null ? runtime.SpawnUnderWorkers(workers, kind, actor.Dispatch)
+        actor._actor = nested ? runtime.SpawnFromTurn(workers, kind, actor.Dispatch)
+            : workers is not null ? runtime.SpawnUnderWorkers(workers, kind, actor.Dispatch)
             : runtime.Spawn(kind, actor.Dispatch);
         Task retirement = runtime.ObserveTermination(actor._actor);
         _ = scheduler.Run(() => actor.ObserveRetirementAsync(retirement));
@@ -456,6 +460,7 @@ public sealed class SourceMailActorRef
         internal Action<ActorContext>? Completed { get; } = completed;
         internal Task Entry { get; set; } = null!;
         internal Task? Body { get; set; }
+        internal SourceMailActorRef Owner => owner;
         internal bool Retired { get; set; }
 
         internal void Hold() { if (s_running == this) owner._holder = this; }

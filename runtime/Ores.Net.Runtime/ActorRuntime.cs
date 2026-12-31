@@ -701,6 +701,15 @@ public sealed class ActorRuntime : IDisposable
         return SpawnCore(kind, handler, null, workers: supervisor, mailboxMessages: mailboxMessages);
     }
 
+    /// <summary>Spawns for source code running on one of this runtime's own
+    /// physical turns. The caller supplies the parent's supervisor.</summary>
+    internal ActorRef SpawnFromTurn(ActorWorkersSupervisor? supervisor, ActorKind kind, ActorMessageHandler handler)
+    {
+        if (!ReferenceEquals(s_currentRuntime, this))
+            throw new System.Security.SecurityException("nested spawn requires a running actor turn");
+        return SpawnCore(kind, handler, null, workers: supervisor);
+    }
+
     internal ActorRef SpawnWithMailboxLimit(ActorKind kind, ActorMessageHandler handler, int mailboxMessages)
     {
         RequireHostPubSubAuthority("spawn source actor with mailbox resources");

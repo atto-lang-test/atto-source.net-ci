@@ -245,8 +245,6 @@ public static partial class OresStructuredParser
         private Value ReadMailSpawn(LocalActor actor, bool awaitOperand)
         {
             if (inStateGuard) throw Error("EFFECT", "actor spawn cannot run under a state guard");
-            // A nested child needs parent-owned supervision, which is not built.
-            if (method!.ActorKey is not null) throw Error("ACTOR", "spawn inside an actor requires a parent supervision scope");
             string args = Arguments(actor.Init?.Parameters ?? []);
             var options = ReadSpawnOptions(stage: false);
             if (options.Explicit || options.MailboxCapacity != 0)

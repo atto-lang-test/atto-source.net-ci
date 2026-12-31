@@ -477,16 +477,19 @@ public sealed class SourceHttpEnvironment
     public static CancellationToken CurrentSourceCancellation() => TaskCancellation.Value.CanBeCanceled
         ? TaskCancellation.Value : CurrentProcess()._rootCancellation.Token;
 
-    private ActorRuntime.ActorWorkersSupervisor? SelectWorkers(bool supervised, int mailboxCapacity, bool stage)
+    private ActorRuntime.ActorWorkersSupervisor? SelectWorkers(bool supervised, int mailboxCapacity, bool stage,
+        SourceMailActorRef? parent = null)
     {
-        ActorRuntime.RequireHostPubSubAuthority("select a source actor supervisor");
+        // A general actor may spawn from its own running turn. Its child
+        // inherits the parent's supervisor and never gains a wider one.
+        if (parent is null) ActorRuntime.RequireHostPubSubAuthority("select a source actor supervisor");
         CurrentSourceCancellation().ThrowIfCancellationRequested();
         if (Volatile.Read(ref _stopping) != 0) throw new OperationCanceledException("Source root stopped");
-        if (_requireExplicitSupervisor && !supervised)
+        if (_requireExplicitSupervisor && !supervised && parent?.Workers is null)
             throw GuestResults.Throw(new GuestError("SpawnError", "E_SUPERVISOR_REQUIRED: explicit workers selection required"));
         if (mailboxCapacity < 0 || mailboxCapacity > (stage ? 1 : 64))
             throw GuestResults.Throw(new GuestError("SpawnError", "E_SPAWN_POLICY: invalid mailbox narrowing"));
-        return supervised ? _workers : null;
+        return supervised ? _workers : parent?.Workers;
     }
 
     private bool RetiredChild(Task done)
@@ -538,7 +541,8 @@ public sealed class SourceHttpEnvironment
         Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0)
     {
         SourceHttpEnvironment environment = CurrentProcess();
-        ActorRuntime.ActorWorkersSupervisor? workers = environment.SelectWorkers(supervised, mailboxCapacity, stage: false);
+        SourceMailActorRef? parent = SourceMailActorRef.Current;
+        ActorRuntime.ActorWorkersSupervisor? workers = environment.SelectWorkers(supervised, mailboxCapacity, stage: false, parent);
         lock (environment._mailActors)
         {
             if (Volatile.Read(ref environment._stopping) != 0) throw new OperationCanceledException("Source root stopped");
@@ -548,7 +552,7 @@ public sealed class SourceHttpEnvironment
                 var actor = SourceMailActorRef.Spawn(++environment._nextMailActor, environment._runtime, environment._scheduler,
                     kind, name, serial, environment._mailQuiescence,
                     message => _ = environment._stderr?.WriteLineAsync(message, default),
-                    environment.InProcessContext, factory, workers, mailboxCapacity);
+                    environment.InProcessContext, factory, workers, mailboxCapacity, nested: parent is not null);
                 environment._mailActors.Add(actor);
                 return actor;
             }
@@ -687,9 +691,15 @@ public sealed class SourceHttpEnvironment
         foreach (ISourceChildTask task in tasks) task.Cancel();
         foreach (SourceStageActorRef stage in stages) stage.Stop();
         foreach (SourceLocalActorRef actor in actors) actor.Stop();
-        foreach (SourceMailActorRef actor in mailActors) actor.Stop();
         try
         {
+            // Reverse registration order: a child ends before the actor that
+            // spawned it. A failed actor still reports below.
+            foreach (SourceMailActorRef actor in mailActors.Reverse())
+            {
+                actor.Stop();
+                await Task.WhenAny(actor.GetDone());
+            }
             await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))
                 .Concat(mailActors.Select(actor => actor.GetDone())));
         }

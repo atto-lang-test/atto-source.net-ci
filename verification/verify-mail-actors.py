@@ -31,13 +31,15 @@ EXPECTED = {
     "restart-stored-state": (0, {"on_start", "101", "saw 1", "106", "saw 5", "tear_down",
                                  "CLOSED: actor Counter is stopping", "TERMINATED: actor Counter has ended"}),
     "serial-receives": (0, ["start 300", "end 300 done 1", "start 150", "end 150 done 2", "start 20", "end 20 done 3"]),
+    "spawn-inside-actor": (0, ["true"]),
+    "supervised-children": (0, ["360"] + ["leaf stops"] * 8 + ["root stops", "tally stops"]),
     "text-state": (0, ["ab", "abcdefghijklmnopqrstuvwxyz0123456789-é", "abcdefghijklmnopqrstuvwxyz0123456789-é"]),
 }
 REJECTED = {
     "actor-message-mismatch": "TYPE", "actor-ref-state-access": "PRIVATE", "bare-receive-type": "",
     "critical-read-mutation": "OWNERSHIP", "critical-state-escape": "STATE", "critical-suspension": "STATE",
     "direct-state-in-mtd": "SEALED", "direct-state-in-receive": "SEALED", "immutable-critical-write": "STATE",
-    "mtd-duplicate": "DUPLICATE", "nested-critical": "STATE", "spawn-inside-actor": "ACTOR",
+    "mtd-duplicate": "DUPLICATE", "nested-critical": "STATE",
     "state-never-initialized": "INIT", "state-without-using": "STATE", "unlinked-forward": "UNLINKED",
 }
 
