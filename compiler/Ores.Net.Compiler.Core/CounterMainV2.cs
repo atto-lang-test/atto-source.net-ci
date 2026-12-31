@@ -118,7 +118,15 @@ public static partial class OresParser
         internal CounterMainReader(List<Token> tokens, int budget = 2049)
         {
             if (tokens.Count > budget) throw new FormatException("E_ACTOR_LIFECYCLE: token budget");
-            foreach (var token in tokens) _tokens.Add(new MainToken(token.Text, token.Offset));
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                var token = tokens[i];
+                // The lexer has already required whitespace after `stop!`.
+                bool bang = token.Text == "stop" && i + 1 < tokens.Count &&
+                    tokens[i + 1].Text == "!" && tokens[i + 1].Offset == token.Offset + 4;
+                _tokens.Add(new MainToken(bang ? "stop!" : token.Text, token.Offset));
+                if (bang) i++;
+            }
         }
 
         internal CounterMainReader(string source)
@@ -211,6 +219,15 @@ public static partial class OresParser
             if (At.Text != token) return false;
             _index++;
             return true;
+        }
+
+        // Only `stop!` is reserved; a bare `stop` here can only be an actor's name.
+        internal bool TakeStop()
+        {
+            if (At.Text == "stop" && _index + 1 < _tokens.Count && _tokens[_index + 1].Text != ".")
+                throw new FormatException(
+                    $"E_STOP_REQUIRES_BANG: write 'stop! {_tokens[_index + 1].Text}' at offset {At.Offset}");
+            return TakeLifecycle("stop!");
         }
 
         internal void RejectUnloweredSpawnOptions()

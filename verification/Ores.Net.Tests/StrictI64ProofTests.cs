@@ -97,6 +97,28 @@ static class StrictI64ProofTests
         Reject(pre+"pub fnc main() -> int { let int n=0; while n<1 { break; } return 42/n; }","E_VERIFY_UNPROVEN");
         Reject(Main("42"),"E_VERIFY_UNSUPPORTED");
         Reject(pre+"type Narrow = i32 where self > 0; "+Main("42"),"E_VERIFY_UNSUPPORTED");
+        // Ordinary checked profile must infer immutable bindings too, not only strict proofs.
+        foreach (string body in new[] {
+            "pub fnc main() -> int { val a=42<Second>; return a/1<Second>; }",
+            "pub fnc main() -> int { val a=21; val b=a+a; return b; }",
+            "pub fnc main() -> int { val Bounded a=42; val b: Bounded=a; return b; }",
+        })
+            if (OresParser.TryLowerVerifiedRefinementModule(pre + body) is null)
+                throw new InvalidOperationException("Ordinary verified binding not lowered");
+        foreach (var (body, diagnostic) in new[] {
+            ("pub fnc main() -> int { val a=a; return 42; }", "E_REFINEMENT_NAME"),
+            ("pub fnc main() -> int { val a=b; val b=42; return a; }", "E_REFINEMENT_NAME"),
+            ("pub fnc main() -> int { val a=1; val a=2; return a; }", "E_REFINEMENT_DUPLICATE"),
+            ("pub fnc main() -> int { val a=42<Second>; return a; }", "E_UNIT_ERASURE"),
+            ("pub fnc main() -> int { val int a=42<Second>; return 42; }", "E_UNIT_DIMENSION"),
+            ("pub fnc main() -> int { val self=42; return self; }", "E_REFINEMENT_NAME"),
+        })
+        {
+            bool denied = false;
+            try { _ = OresParser.TryLowerVerifiedRefinementModule(pre + body); }
+            catch (FormatException error) when (error.Message.Contains(diagnostic + ":", StringComparison.Ordinal)) { denied = true; }
+            if (!denied) throw new InvalidOperationException("Expected " + diagnostic + " for " + body);
+        }
         Console.WriteLine("PASS strict signed-i64 source-to-CFG admission (not native guest execution)");
     }
 

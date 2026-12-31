@@ -2,18 +2,20 @@ using System.Globalization;
 
 namespace Ores.Net.Compiler;
 
-/// <summary>Closed one-await actor-method IR; not a general actor AST.</summary>
+/// <summary>Closed one- or two-await actor-method IR; not a general actor AST.</summary>
 public sealed class VerifiedActorAwait
 {
     internal VerifiedActorAwait(string actor, string field, long initial, string method,
         long? producerLeft = null, long? producerRight = null,
         long? secondLeft = null, long? secondRight = null, bool trapResult = false,
-        bool firstCapturesSaved = false, bool secondCapturesResult = false)
+        bool firstCapturesSaved = false, bool secondCapturesResult = false,
+        bool secondExternalFuture = false)
     {
         ActorName = actor; FieldName = field; InitialValue = initial; MethodName = method;
         ProducerLeft = producerLeft; ProducerRight = producerRight;
         SecondLeft = secondLeft; SecondRight = secondRight; TrapResult = trapResult;
         FirstCapturesSaved = firstCapturesSaved; SecondCapturesResult = secondCapturesResult;
+        SecondExternalFuture = secondExternalFuture;
     }
     public long? ProducerLeft { get; }
     public long? ProducerRight { get; }
@@ -22,6 +24,7 @@ public sealed class VerifiedActorAwait
     public bool TrapResult { get; }
     public bool FirstCapturesSaved { get; }
     public bool SecondCapturesResult { get; }
+    public bool SecondExternalFuture { get; }
     public string ActorName { get; }
     public string FieldName { get; }
     public long InitialValue { get; }
@@ -49,9 +52,14 @@ public static partial class OresParser
         string input = r.Id();
         bool hostFuture = r.Take(",");
         string future;
+        string? secondExternalFuture = null;
         if (hostFuture) {
             r.E("Future"); r.E("<"); r.E("int"); r.E(">");
             future = r.Id();
+            if (r.Take(",")) {
+                r.E("Future"); r.E("<"); r.E("int"); r.E(">");
+                secondExternalFuture = r.Id();
+            }
         } else future = "";
         r.E(")"); r.E(":"); r.E("int"); r.E("{");
         r.E("val"); r.E("int"); string saved = r.Id(); r.E("="); r.E(input); r.E(";");
@@ -70,7 +78,11 @@ public static partial class OresParser
         r.E("val"); r.E("int"); string result = r.Id(); r.E("="); r.E("await"); r.E(future); r.E(";");
         long? secondLeft = null, secondRight = null;
         string? secondFuture = null, secondResult = null;
-        if (!hostFuture && r.Take("val")) {
+        if (secondExternalFuture is not null) {
+            secondFuture = secondExternalFuture;
+            r.E("val"); r.E("int"); secondResult = r.Id(); r.E("=");
+            r.E("await"); r.E(secondFuture); r.E(";");
+        } else if (!hostFuture && r.Take("val")) {
             r.E("Future"); r.E("<"); r.E("int"); r.E(">");
             secondFuture = r.Id(); r.E("="); r.E("task"); r.E("<"); r.E("int"); r.E(">");
             r.E("{"); r.E("return");
@@ -102,7 +114,8 @@ public static partial class OresParser
             throw new FormatException("E_ACTOR_AWAIT: shadowed or reserved source identifier");
         return new VerifiedActorAwait(actor, field, initial, method, producerLeft, producerRight,
             secondLeft, secondRight, firstCapturesSaved: firstCapturesSaved,
-            secondCapturesResult: secondCapturesResult);
+            secondCapturesResult: secondCapturesResult,
+            secondExternalFuture: secondExternalFuture is not null);
     }
 
     // Separate closed expression-trap profile: a single Future<int> input or
@@ -151,6 +164,7 @@ public static class ActorAwaitSourceEmitter
         if (plan.TrapResult) return EmitTrapped(plan);
         string initial = plan.InitialValue == long.MinValue ? "long.MinValue" :
             plan.InitialValue.ToString(CultureInfo.InvariantCulture) + "L";
+        if (plan.SecondExternalFuture) return EmitTwoExternal(plan, initial);
         string emitted = $$"""
             // Verified one-await actor frame; static NativeAOT source.
             #nullable enable
@@ -250,6 +264,69 @@ public static class ActorAwaitSourceEmitter
                 "        long second = _pending.GetAwaiter().GetResult();\n" +
                 "        _pc = 3;\n" +
                 "        long delta = checked(checked(_saved + _first) + second);", StringComparison.Ordinal);
+    }
+
+    private static string EmitTwoExternal(VerifiedActorAwait plan, string initial)
+    {
+        return $$"""
+            // Verified two-external-await frame; scalar PC and live values in actor-native slots.
+            #nullable enable
+            using Ores.Net.Runtime;
+            using System.Threading.Tasks;
+            namespace Oreslang.Generated;
+            internal sealed class AwaitActor_{{plan.ActorName}}
+            {
+                internal const string Layout = "{{plan.ActorName}}|1:I";
+                internal static OresVmHost.ActorTicket Create(OresVmHost host,
+                    OresVmHost.IsolateHandle isolate, ulong id, bool serial)
+                {
+                    var actor = host.RegisterActor(isolate, id, serial);
+                    try {
+                        host.ConfigureNamedActorState(isolate, actor, "{{plan.ActorName}}", Layout,
+                            new[] { new OresVmHost.ActorStateField(OresVmHost.ActorStateScalarKind.Int64, {{initial}}) });
+                        return actor;
+                    } catch { host.RetireActor(isolate, actor); throw; }
+                }
+                private long _incoming;
+                private readonly Task<long> _firstPending, _secondPending;
+                private bool _started;
+                internal long? Result { get; private set; }
+                internal AwaitActor_{{plan.ActorName}}(long incoming, Task<long> first, Task<long> second)
+                {
+                    _incoming = incoming;
+                    _firstPending = first ?? throw new System.ArgumentNullException(nameof(first));
+                    _secondPending = second ?? throw new System.ArgumentNullException(nameof(second));
+                    if (ReferenceEquals(first, second))
+                        throw new System.ArgumentException("future owners must be distinct");
+                }
+                internal OresVmHost.ActorPumpStep Start_{{plan.MethodName}}(OresVmHost.ActorDispatchScope scope)
+                {
+                    if (_started) throw new System.InvalidOperationException("stale start");
+                    _started = true;
+                    scope.InitializeScalarContinuation(_incoming);
+                    _incoming = 0;
+                    return new OresVmHost.ActorPumpStep(_firstPending, ResumeFirst, ObserveFaultInSegment: true);
+                }
+                private OresVmHost.ActorPumpStep? ResumeFirst(OresVmHost.ActorDispatchScope scope)
+                {
+                    if (scope.ReadScalarContinuation(0) != 1 || !_firstPending.IsCompleted)
+                        throw new System.InvalidOperationException("stale or non-ready first resume");
+                    scope.WriteScalarContinuation(2, _firstPending.GetAwaiter().GetResult());
+                    scope.WriteScalarContinuation(0, 2);
+                    return new OresVmHost.ActorPumpStep(_secondPending, ResumeSecond, ObserveFaultInSegment: true);
+                }
+                private OresVmHost.ActorPumpStep? ResumeSecond(OresVmHost.ActorDispatchScope scope)
+                {
+                    if (scope.ReadScalarContinuation(0) != 2 || !_secondPending.IsCompleted)
+                        throw new System.InvalidOperationException("stale or non-ready second resume");
+                    long second = _secondPending.GetAwaiter().GetResult();
+                    long delta = checked(checked(scope.ReadScalarContinuation(1) + scope.ReadScalarContinuation(2)) + second);
+                    scope.WriteScalarContinuation(0, 3);
+                    Result = scope.AddInt64(0, delta);
+                    return null;
+                }
+            }
+            """.Replace("\r\n", "\n", StringComparison.Ordinal) + "\n";
     }
 
     private static string EmitTrapped(VerifiedActorAwait plan)

@@ -34,11 +34,14 @@ internal static class AttoHotDeployContractV1Tests
         CheckProvenance(dir);
         int buckets = CheckBuckets(dir);
         (int cases, int steps) = CheckLeases(dir);
+        int canaries = CheckCanaryDecisions(dir);
+        CheckCanaryStepsAndAdmission();
+        int receipts = CheckReceipts(dir);
         CheckCohortScenario();
         CheckEdges();
         CheckMigratingCandidate();
         CheckMigrationBudgetPassThrough();
-        Console.WriteLine($"ATTO_HOT_DEPLOY_CONTRACT_V1_PASS buckets={buckets} lease_cases={cases} lease_steps={steps}");
+        Console.WriteLine($"ATTO_HOT_DEPLOY_CONTRACT_V1_PASS buckets={buckets} lease_cases={cases} lease_steps={steps} canary_cases={canaries} receipt_cases={receipts}");
     }
 
     private static void CheckProvenance(string dir)
@@ -52,7 +55,7 @@ internal static class AttoHotDeployContractV1Tests
             Require(actual == m.Groups[1].Value, m.Groups[2].Value + " was edited; re-vendor from atto-common-source");
             checkedFiles++;
         }
-        Eq(2, checkedFiles, "provenance entries");
+        Eq(4, checkedFiles, "provenance entries");
     }
 
     private static int CheckBuckets(string dir)
@@ -70,6 +73,59 @@ internal static class AttoHotDeployContractV1Tests
         }
         Eq(32, rows, "bucket vector rows");
         return rows;
+    }
+
+    private static int CheckCanaryDecisions(string dir)
+    {
+        var byAction = new int[3];
+        foreach (string raw in File.ReadAllLines(Path.Combine(dir, "canary-vectors-v1.txt")))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            long[] f = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(long.Parse).ToArray();
+            Eq(f[7], AttoCanaryControlV1.Decide(f[0], f[1], f[2], f[3], f[4], f[5], f[6]), "canary " + line);
+            byAction[f[7]]++;
+        }
+        Eq(4608, byAction.Sum(), "canary vector rows");
+        Require(byAction.All(count => count > 0), "every canary action occurs");
+        return byAction.Sum();
+    }
+
+    private static int CheckReceipts(string dir)
+    {
+        var rows = new Dictionary<string, int>();
+        foreach (string raw in File.ReadAllLines(Path.Combine(dir, "receipt-vectors-v1.txt")))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            string[] words = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            long[] f = words.Skip(1).Select(long.Parse).ToArray();
+            long got = words[0] switch
+            {
+                "admit" => AttoDeployReceiptV1.Admit(f[0] != 0, f[1], f[2], f[3], f[4] != 0, f[5] != 0),
+                "issue" => AttoDeployReceiptV1.Issue(f[0]),
+                "slot" => AttoDeployReceiptV1.Slot(f[0], f[1]),
+                _ => throw new Exception("FAILED: unknown receipt rule " + line)
+            };
+            Eq(f[^1], got, "receipt " + line);
+            rows[words[0]] = rows.GetValueOrDefault(words[0]) + 1;
+        }
+        Eq(3, rows.Count, "receipt rules");
+        Eq(610, rows.Values.Sum(), "receipt vector rows");
+        return rows.Values.Sum();
+    }
+
+    private static void CheckCanaryStepsAndAdmission()
+    {
+        Require(AttoCanaryControlV1.StepValid(0, 1) && AttoCanaryControlV1.StepValid(9999, 10_000), "valid steps");
+        foreach (var (previous, next) in new[] { (0L, 0L), (500, 500), (500, 499), (500, 10_001), (-1, 5) })
+            Require(!AttoCanaryControlV1.StepValid(previous, next), $"invalid step {previous} -> {next}");
+        for (int bits = 0; bits < 16; bits++)
+        {
+            bool on = (bits & 1) != 0, fenced = (bits & 2) != 0, stopped = (bits & 4) != 0, failed = (bits & 8) != 0;
+            bool expected = stopped ? false : on ? !(fenced || failed) : true;
+            Require(expected == AttoCanaryControlV1.Admits(on, fenced, stopped, failed), "admission case " + bits);
+        }
     }
 
     private static (int, int) CheckLeases(string dir)

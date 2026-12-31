@@ -10,11 +10,13 @@ public sealed partial class OresVmHost
     public enum Phase { Created, Running, Quiescing, Stopped }
 
     // A NativeAOT host-owned dictionary is NOT a separate tenant CLR heap.
-    // Untrusted tenants get a NativeVmIsolate: validated Wasm on the shared
-    // native TenantVm core, in this same process (tenant isolation v2). It
-    // refuses admission until that core is wired in; it never falls back to
+    // Untrusted guests must use validated Wasm in a Wasmtime-owned tenant
+    // Store (WasmtimeSandbox). The legacy NativeVmIsolate value is retained
+    // for API compatibility but is NOT a route for untrusted tenants. Both
+    // modes refuse admission until the actual Wasmtime guest engine, quotas
+    // and teardown are wired and tested; neither ever falls back to
     // TrustedInProcess.
-    public enum IsolationMode { TrustedInProcess, NativeVmIsolate }
+    public enum IsolationMode { TrustedInProcess, NativeVmIsolate, WasmtimeSandbox }
 
     public sealed class IsolateHandle
     {
@@ -28,9 +30,10 @@ public sealed partial class OresVmHost
     public sealed class ActorTicket
     {
         internal ActorTicket(IsolateHandle isolate, ulong id, ulong epoch,
-            ActorMailbox mailbox, AttoActorStateHeap heap, int maxLiveReceives) {
+            ActorMailbox mailbox, AttoActorStateHeap heap, int maxLiveReceives, ActorKind kind) {
             Isolate = isolate; Id = id; Epoch = epoch; Mailbox = mailbox; Heap = heap;
             MaxLiveReceives = maxLiveReceives;
+            Kind = kind;
         }
         /// <summary>
         /// The one actor heap of this incarnation (atto-spec ch. 27 section 1):
@@ -38,6 +41,7 @@ public sealed partial class OresVmHost
         /// charged to the host's actor-heap budget, scrubbed at retirement.
         /// </summary>
         internal AttoActorStateHeap Heap { get; }
+        internal ScalarContinuationStack? ScalarFrames { get; set; }
         internal IsolateHandle Isolate { get; }
         public ulong Id { get; }
         internal ulong Epoch { get; }
@@ -56,6 +60,7 @@ public sealed partial class OresVmHost
         internal ActorTurnTicket? ActiveTurn { get; set; }
         internal readonly HashSet<ActorTurnTicket> LiveTurns = new();
         public int MaxLiveReceives { get; }
+        public ActorKind Kind { get; }
         internal TaskCompletionSource? TerminalReady { get; set; }
         internal ActorScheduler? PumpOwner { get; set; }
         internal int PumpCarrierThread { get; set; }
@@ -95,6 +100,7 @@ public sealed partial class OresVmHost
         // Set for the whole lifetime of a scheduler-managed suspendable turn.
         internal bool ManagedContinuation { get; set; }
         internal ActorContinuation? PendingContinuation { get; set; }
+        internal int ScalarFrameSlot { get; set; } = -1;
         internal ulong NextStateLoanGeneration { get; set; } = 1;
         internal int StateLoanDepth { get; set; }
         internal ActorStateLoan? ActiveStateLoan { get; set; }
@@ -129,7 +135,7 @@ public sealed partial class OresVmHost
         internal required IsolateHandle Handle { get; init; }
         internal required int ActorLimit { get; init; }
         internal required int PinLimit { get; init; }
-        internal required int ActorWorkerLimit { get; init; }
+        internal required ActorDispatcherOptions DispatcherOptions { get; init; }
         internal ActorDispatchDomains? PumpDomains;
         internal required DurableLockQueues Durable { get; init; }
         internal Phase Phase;
@@ -163,8 +169,8 @@ public sealed partial class OresVmHost
     private static readonly TimeSpan QueuedTurnRecheck = TimeSpan.FromMilliseconds(5);
     [ThreadStatic] private static bool _inGuestTurn;
 
-    // Aggregate budget for this host's actor heaps. Each heap charges its one
-    // slab page on first allocation, here and to ActorArenaBudget.Process.
+    // Aggregate native actor memory budget. Each state heap charges its slab
+    // page and each scalar continuation stack charges its bounded backing on first use.
     private readonly ActorArenaBudget _actorHeapBudget;
 
     private readonly ActorSpawnQuotaGate? _spawnQuota;
@@ -203,7 +209,7 @@ public sealed partial class OresVmHost
         _actorHeapBudget = new ActorArenaBudget(maxActorHeapBytes);
     }
 
-    /// <summary>Native actor-heap bytes currently charged to this host.</summary>
+    /// <summary>Native actor heap and continuation stack bytes charged to this host.</summary>
     public long ActorHeapReservedBytes => _actorHeapBudget.ReservedBytes;
 
     private TenantState Check(IsolateHandle handle)
@@ -242,10 +248,31 @@ public sealed partial class OresVmHost
     public IsolateHandle CreateIsolate(string tenantId, int maxActors, int maxResourcePins,
         IsolationMode isolation, long maxQueuedMailBytes, int maxActorWorkers, int maxQueuedMailRecords)
     {
-        if (maxQueuedMailRecords is < 1 or > DefaultHostMailRecords)
-            throw new ArgumentOutOfRangeException(nameof(maxQueuedMailRecords));
         if (maxActorWorkers is < 1 or > ActorDispatcherOptions.MaxWorkersPerDomain)
             throw new ArgumentOutOfRangeException(nameof(maxActorWorkers));
+        return CreateIsolate(tenantId, new ActorDispatcherOptions {
+            PrivateWorkers = maxActorWorkers, SharedWorkers = maxActorWorkers,
+            UntrustedWorkers = maxActorWorkers,
+            QueueCapacityPerDomain = Math.Clamp(maxActors, 1, ActorDispatcherOptions.MaxQueueCapacityPerDomain)
+        }, maxActors, maxResourcePins, isolation, maxQueuedMailBytes, maxQueuedMailRecords);
+    }
+
+    /// <summary>Configure independent worker domains of the trusted VM host.</summary>
+    public IsolateHandle CreateIsolate(string tenantId, ActorDispatcherOptions dispatcherOptions,
+        int maxActors = 64, int maxResourcePins = 1024,
+        IsolationMode isolation = IsolationMode.TrustedInProcess,
+        long maxQueuedMailBytes = 16L * 1024 * 1024, int maxQueuedMailRecords = DefaultTenantMailRecords)
+    {
+        ArgumentNullException.ThrowIfNull(dispatcherOptions);
+        dispatcherOptions.Validate();
+        if (maxQueuedMailRecords is < 1 or > DefaultHostMailRecords)
+            throw new ArgumentOutOfRangeException(nameof(maxQueuedMailRecords));
+        // The host MUST never silently downgrade untrusted Wasm to an ordinary
+        // CLR object graph or to the old native TenantVM spike. Native AOT of
+        // this host does not by itself sandbox guest code.
+        if (isolation == IsolationMode.WasmtimeSandbox)
+            throw new InvalidOperationException(
+                "Wasmtime tenant sandbox not wired into this Native AOT host; untrusted guest admission denied");
         if (isolation != IsolationMode.TrustedInProcess)
             throw new InvalidOperationException("native TenantVm isolate not wired into this host yet");
         // Dot-only IDs are future path/namespace control components, not
@@ -265,7 +292,7 @@ public sealed partial class OresVmHost
             var handle = new IsolateHandle(tenantId, _nextGeneration++);
             _tenants.Add(tenantId, new TenantState {
                 Handle = handle, ActorLimit = maxActors, PinLimit = maxResourcePins,
-                ActorWorkerLimit = maxActorWorkers,
+                DispatcherOptions = dispatcherOptions,
                 MailLimit = maxQueuedMailBytes, MailRecordLimit = maxQueuedMailRecords,
                 Durable = new DurableLockQueues(handle.Generation)
             });
@@ -286,8 +313,14 @@ public sealed partial class OresVmHost
         RegisterActor(handle, id, serial: false);
 
     public ActorTicket RegisterActor(IsolateHandle handle, ulong id, bool serial,
-        int maxLiveReceives = 32)
+        int maxLiveReceives = 32) => RegisterActor(handle, id, ActorKind.Private, serial, maxLiveReceives);
+
+    /// <summary>Bind a trusted actor incarnation to its immutable carrier domain.</summary>
+    public ActorTicket RegisterActor(IsolateHandle handle, ulong id, ActorKind kind,
+        bool serial = false, int maxLiveReceives = 32)
     {
+        if (kind is not ActorKind.Private and not ActorKind.Shared)
+            throw new InvalidOperationException("trusted VM admits only shared and private actors");
         if (maxLiveReceives is < 1 or > 1024)
             throw new ArgumentOutOfRangeException(nameof(maxLiveReceives));
         lock (_gate) {
@@ -312,7 +345,7 @@ public sealed partial class OresVmHost
                 init = _spawnQuota?.BeginInit(permit);
                 heap = new AttoActorStateHeap(_actorHeapBudget);
                 mailbox = new ActorMailbox(id, messages, bytes);
-                var actor = new ActorTicket(handle, id, epoch, mailbox, heap, receives)
+                var actor = new ActorTicket(handle, id, epoch, mailbox, heap, receives, kind)
                     { SpawnPermit = permit };
                 if (init is { } lease) {
                     bool ready = _spawnQuota!.CompleteInit(lease, true);
@@ -396,9 +429,9 @@ public sealed partial class OresVmHost
     }
 
     // Centralize all ordinary dispatch dequeue paths so no consumer forgets the refund.
-    private bool TryTakeOrdinaryDispatch(TenantState s, ActorTicket actor)
+    private bool TryTakeOrdinaryDispatch(TenantState s, ActorTicket actor, out long mail)
     {
-        if (!actor.Mailbox.TryReceiveEmptyDispatch()) return false;
+        if (!actor.Mailbox.TryReceiveEmptyDispatch(out mail)) return false;
         ReleaseMailRecord(s, actor);
         return true;
     }
@@ -648,6 +681,11 @@ public sealed partial class OresVmHost
             if (!fence.RetirementReady)
                 throw new InvalidOperationException("selection execution has not physically retired");
         }
+        if (turn.ScalarFrameSlot >= 0)
+        {
+            actor.ScalarFrames!.Release(turn.ScalarFrameSlot);
+            turn.ScalarFrameSlot = -1;
+        }
         if (!actor.LiveTurns.Remove(turn))
             throw new InvalidOperationException("stale logical retirement");
         if (ReferenceEquals(actor.ActiveTurn, turn)) actor.ActiveTurn = null;
@@ -762,6 +800,8 @@ public sealed partial class OresVmHost
             actor.StateKinds = null;
             actor.StateBlock = null;
             actor.StateLayoutIdentity = null;
+            actor.ScalarFrames?.Dispose();
+            actor.ScalarFrames = null;
             actor.Heap.Retire();
             s.PinsByActor.Remove(actor);
             s.Actors.Remove(actor.Id);

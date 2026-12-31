@@ -752,6 +752,20 @@ public sealed class SourceHttpEnvironment
     public static long UnixMilliseconds() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     public static string UniqueId() => Guid.NewGuid().ToString("D");
 
+    // A source-level cooperative checkpoint suspends even when no I/O
+    // precedes it. Task.Yield captures the authenticated root TaskScheduler,
+    // which requeues the continuation on an existing shared carrier.
+    public static async Task CooperateAsync()
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        if (!ReferenceEquals(TaskScheduler.Current, environment._scheduler))
+            throw new InvalidOperationException("Cooperation requires the owning root scheduler");
+        CancellationToken cancellation = CurrentSourceCancellation();
+        cancellation.ThrowIfCancellationRequested();
+        await Task.Yield();
+        cancellation.ThrowIfCancellationRequested();
+    }
+
     public static async Task SleepAsync(long milliseconds)
     {
         if (milliseconds is < 0 or > 86_400_000)

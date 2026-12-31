@@ -21,6 +21,14 @@ public static class AttoDeployRouteV1
     public const int ResourceLimit = 8;
     /// <summary>Schema-changing candidate has no reverse migrator (v1): promote-all or abort-before-routing.</summary>
     public const int RollbackUnavailable = 9;
+    /// <summary>The member may not take new work: stopped, or on a fenced or failed candidate.</summary>
+    public const int NoEligibleRoute = 10;
+    /// <summary>The operation ID already belongs to a different request.</summary>
+    public const int OperationConflict = 11;
+    /// <summary>The operation ID was used up and its receipt is gone; it will not run.</summary>
+    public const int ReceiptExpired = 12;
+    /// <summary>No record of the operation here, e.g. its ID predates a restart. Inspect before resending.</summary>
+    public const int OutcomeUnknown = 13;
 
     public const int Buckets = 10_000;
 
@@ -158,6 +166,7 @@ public sealed class AttoCohortRoutingV1
     private long _candidate;
     private long _bps;
     private bool _migrates;
+    private bool _returns;
     private long _migrationBudget = long.MaxValue; // staged-byte reservation per member; MaxValue = none
     private long _epoch = 1;
 
@@ -172,6 +181,8 @@ public sealed class AttoCohortRoutingV1
     public long Stable { get { lock (_gate) return _stable; } }
     public long Candidate { get { lock (_gate) return _candidate; } }
     public bool CandidateMigrates { get { lock (_gate) return _migrates; } }
+    /// <summary>The staged schema change has a written way back to the stable image.</summary>
+    public bool CandidateReturns { get { lock (_gate) return _returns; } }
 
     /// <summary>Per-member staged-byte budget a routed migrating member passes to
     /// <c>OresVmHost.MigrateActorStateV1(..., budgetBytes)</c> (atto-cbc21 HU14; LLVM
@@ -205,13 +216,15 @@ public sealed class AttoCohortRoutingV1
             if (image < 1 || image == _stable || !compatible) return AttoDeployRouteV1.Incompatible;
             _candidate = image;
             _migrates = false;
+            _returns = false;
             return AttoDeployRouteV1.Ok;
         }
     }
 
     /// <summary>Stage a candidate whose state schema differs; <paramref name="derivable"/> is the caller's
-    /// verified derived-migration result. Promote-all or abort-before-routing (status 9).</summary>
-    public int StageMigrating(long image, bool compatible, bool derivable)
+    /// verified migration result. Promote-all or abort-before-routing (status 9), unless the change
+    /// <paramref name="returns"/>: members can migrate back.</summary>
+    public int StageMigrating(long image, bool compatible, bool derivable, bool returns = false)
     {
         lock (_gate)
         {
@@ -219,6 +232,7 @@ public sealed class AttoCohortRoutingV1
             if (image < 1 || image == _stable || !compatible || !derivable) return AttoDeployRouteV1.Incompatible;
             _candidate = image;
             _migrates = true;
+            _returns = returns;
             return AttoDeployRouteV1.Ok;
         }
     }
@@ -232,7 +246,7 @@ public sealed class AttoCohortRoutingV1
             if (bps > 0 && _candidate == 0) return AttoDeployRouteV1.NoCandidate;
             long next = AttoDeployRouteV1.GenerationNext(_epoch);
             if (next < 0) return AttoDeployRouteV1.ResourceLimit;
-            if (_migrates && ((bps != 0 && bps != AttoDeployRouteV1.Buckets) || bps < _bps))
+            if (_migrates && !_returns && ((bps != 0 && bps != AttoDeployRouteV1.Buckets) || bps < _bps))
                 return AttoDeployRouteV1.RollbackUnavailable;
             _bps = bps;
             _epoch = next;
@@ -251,7 +265,7 @@ public sealed class AttoCohortRoutingV1
             if (next < 0) return AttoDeployRouteV1.ResourceLimit;
             _stable = _candidate;
             _candidate = 0;
-            _migrates = false;
+            _migrates = _returns = false;
             _bps = 0;
             _epoch = next;
             return AttoDeployRouteV1.Ok;
@@ -268,7 +282,7 @@ public sealed class AttoCohortRoutingV1
             long next = AttoDeployRouteV1.GenerationNext(_epoch);
             if (next < 0) return AttoDeployRouteV1.ResourceLimit;
             _candidate = 0;
-            _migrates = false;
+            _migrates = _returns = false;
             _epoch = next;
             return AttoDeployRouteV1.Ok;
         }

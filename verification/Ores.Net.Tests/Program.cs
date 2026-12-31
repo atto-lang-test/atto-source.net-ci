@@ -48,6 +48,13 @@ if (args is ["--temporal-rank-mut"])
     return;
 }
 
+if (args is ["--integer-div-trunc"])
+{
+    IntegerDivTruncTests.Run();
+    Console.WriteLine("NET_INTEGER_DIV_TRUNC_PASS");
+    return;
+}
+
 if (args is ["--strict-i64"])
 {
     StrictI64ProofTests.Run();
@@ -208,6 +215,8 @@ SuiteLedger.Run("PinnedScalarCilArtifactSelfTest.Run", () => PinnedScalarCilArti
 SuiteLedger.Run("CilArtifactPublicationSelfTest.Run", () => CilArtifactPublicationSelfTest.Run());
 SuiteLedger.Run("AttachedStructTargetTests.Run", () => AttachedStructTargetTests.Run());
 SuiteLedger.Run("DisjointFieldPlaceAdmissionTests.Run", () => DisjointFieldPlaceAdmissionTests.Run()); // reject-only; never guest parity
+SuiteLedger.Run("WasmtimeTenantAdmissionTests.Run", () => WasmtimeTenantAdmissionTests.Run()); // fail-closed untrusted guest admission (no Wasmtime execution claimed)
+SuiteLedger.Run("WasmtimeGuestManifestV1Tests.Run", () => WasmtimeGuestManifestV1Tests.Run()); // design-only guest ABI v1 capability manifest rules
 SuiteLedger.Run("ReadonlyShapeProjectionV1Tests.Run", () => ReadonlyShapeProjectionV1Tests.Run());
 SuiteLedger.Run("NativeSourceIdentityV1SelfTest.Run", () => NativeSourceIdentityV1SelfTest.Run());
 SuiteLedger.Run("ActorTypedReplySlotsSelfTest.Run", () => ActorTypedReplySlotsSelfTest.Run()); // NativeAOT-safe host ledger, NOT guest request() lowering
@@ -885,6 +894,10 @@ foreach (var source in new[] {
 foreach (var source in new[] {
     "define model PriceEstimate() as AddTax(10) end",
     "define model x as Identity() end",
+    // Acceptance snippet from the define-model rollout (atto-common-source
+    // model-graph fixtures/accept_classifier.ores): must fail closed the
+    // same way — nominal ModelGraphs are not yet assumed executable here.
+    "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end",
     "define pub model PriceEstimate() as AddTax(10) end",
     "pub define model PriceEstimate() as AddTax(10) end",
     "define /* comment */ model PriceEstimate() as AddTax(10) end"
@@ -912,6 +925,13 @@ SuiteLedger.Run("VmActorHeapModelTests.Run", () => VmActorHeapModelTests.Run());
 SuiteLedger.Run("AttoActorStateHeapTests.Run", () => AttoActorStateHeapTests.Run()); // atto-spec ch. 27 actor state on the 32-bit slab heap
 SuiteLedger.Run("AttoActorStateUpgradeV1Tests.Run", () => AttoActorStateUpgradeV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor state adopt/migrate (CBC21 HU-M)
 SuiteLedger.Run("ActorCodeRouteV1Tests.Run", () => ActorCodeRouteV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor code route: in-place generated-code switch
+SuiteLedger.Run("ActorGenerationSourceEmitterTests.Run", () => ActorGenerationSourceEmitterTests.Run()); // hot upgrade between .atto versions linked ahead of time
+SuiteLedger.Run("ActorScalarSourceTests.Run", () => ActorScalarSourceTests.Run()); // migration blocks on the .atto files every backend shares
+SuiteLedger.Run("ActorUpgradeCheckV1Tests.Run", () => ActorUpgradeCheckV1Tests.Run()); // build-time upgrade verdict equals the live one (atto-cbc21 HU02)
+SuiteLedger.Run("ActorSealedStateTests.Run", () => ActorSealedStateTests.Run()); // every actor uses handle_state, serial ones included
+SuiteLedger.Run("AttoKeyedActorShardsV1Tests.Run", () => AttoKeyedActorShardsV1Tests.Run()); // one actor per key; shards move with state and unread mail
+SuiteLedger.Run("AttoActorCanaryV1Tests.Run", () => AttoActorCanaryV1Tests.Run()); // automatic canary controller over the cohort
+SuiteLedger.Run("AttoDeployReceiptsV1Tests.Run", () => AttoDeployReceiptsV1Tests.Run()); // operation IDs and receipts over the cohort
 SuiteLedger.Run("AttoActorCohortV1Tests.Run", () => AttoActorCohortV1Tests.Run()); // same-process canary, rollback, fault and restart over ActorCodeRouteV1
 SuiteLedger.Run("ShiftOperatorTests.Run", () => ShiftOperatorTests.Run()); // atto-spec bitwise-and-stream-operators-v1 shifts on the real CLR
 SuiteLedger.Run("DeclaredActorCounterV2Tests.Run", () => DeclaredActorCounterV2Tests.Run());
@@ -956,6 +976,7 @@ SuiteLedger.Run("StrictI64ProofTests.Run", () => StrictI64ProofTests.Run());
 SuiteLedger.Run("Signed64CandidateParityTests.Run", () => Signed64CandidateParityTests.Run()); // ten source-identical i64 candidates 40-49: typed IR + emitted CIL, not NativeAOT
 SuiteLedger.Run("StrictSigned64ArithmeticSelfTest.Run", () => StrictSigned64ArithmeticSelfTest.Run()); // host reference semantics vs shared Java contract vectors
 SuiteLedger.Run("StrictSigned64GuestRemTests.Run", () => StrictSigned64GuestRemTests.Run()); // Integer.rem/mod/pow verified IR + runtime MemberRef CIL, not NativeAOT
+SuiteLedger.Run("IntegerDivTruncTests.Run", () => IntegerDivTruncTests.Run()); // structured source + verified CFG, not NativeAOT
 SuiteLedger.Run("ActorHierarchyMlAdmissionTests.Run", () => ActorHierarchyMlAdmissionTests.Run());
 SuiteLedger.Run("AsyncInteropFailClosedTests.Run", () => AsyncInteropFailClosedTests.Run());
 SuiteLedger.Run("EtsPgFailClosedTests.Run", () => EtsPgFailClosedTests.Run());
@@ -1776,6 +1797,7 @@ SuiteLedger.Run("OwnedNominalLocalAuthorityTests.Run", () => OwnedNominalLocalAu
 SuiteLedger.Run("OwnedNominalLifetimeTests.Run", () => OwnedNominalLifetimeTests.Run());
 SuiteLedger.Run("OwnedNominalBorrowReportTests.Run", () => OwnedNominalBorrowReportTests.Run());
 SuiteLedger.Run("OwnedNominalTcpSourceTests.Run", () => OwnedNominalTcpSourceTests.Run());
+SuiteLedger.Run("OwnedNominalTaskCooperationTests.Run", () => OwnedNominalTaskCooperationTests.Run());
 SuiteLedger.Run("SupervisorStopLedgerSelfTest.Run", () => SupervisorStopLedgerSelfTest.Run());
 // The canonical Atto telemetry syntax is not an ordinary CIL call.
 // Both public frontends must reject it *specifically* until exception-safe
@@ -1803,6 +1825,7 @@ SuiteLedger.Run("NominalEnumFunctionV2GuestTests.Run", () => NominalEnumFunction
 SuiteLedger.Run("ExplicitReturnFlowTests.Run", () => ExplicitReturnFlowTests.Run()); // nonvoid explicit + void fallthrough CIL proof
 SuiteLedger.Run("StaticFactsV0Tests.Run", () => StaticFactsV0Tests.Run());
 SuiteLedger.Run("ToolHooksCapabilitiesV1Tests.Run", () => ToolHooksCapabilitiesV1Tests.Run());
+SuiteLedger.Run("CoverageCilV1Tests.Run", () => CoverageCilV1Tests.Run());
 SuiteLedger.Run("ValueBoundaryTests.Run", () => ValueBoundaryTests.Run());
 SuiteLedger.Run("CpuGpuExecutionGraphTests.Run", () => CpuGpuExecutionGraphTests.Run());
 SuiteLedger.Run("AttoStdlibShardRouteGuestTests.Run", () => AttoStdlibShardRouteGuestTests.Run()); // shared stdlib/core/shard_route.atto compiled to CIL

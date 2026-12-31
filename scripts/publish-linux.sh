@@ -10,6 +10,11 @@ for tool in dotnet file readelf realpath; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+# Preserve the explicitly named canonical or legacy source profile.
+case "$1" in
+  *.atto|*.ores) ;;
+  *) echo 'native AOT source must use .atto or .ores' >&2; exit 2 ;;
+esac
 source_file="$(realpath -- "$1")"
 [[ -f "$source_file" ]] || { echo "missing source: $source_file" >&2; exit 2; }
 output_root='artifacts/apps'

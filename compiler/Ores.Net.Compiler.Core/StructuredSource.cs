@@ -269,7 +269,7 @@ public static partial class OresStructuredParser
                     "panic" or "panic!" or "raise" or "raise!" or "match" or "if" or "ifnot" or "unless" or "while" ||
                     (previous == "sync" && token.Text == "task") ||
                     (beforePrevious == "fnc" && token.Text == "<") ||
-                    (beforePrevious == "Integer" && previous == "." && token.Text is "rem" or "mod"))
+                    (beforePrevious == "Integer" && previous == "." && token.Text is "rem" or "mod" or "div_trunc"))
                     return true;
                 beforePrevious = previous;
                 previous = token.Text;
@@ -1572,6 +1572,8 @@ public static partial class OresStructuredParser
         // Closed source-local single-int generic identity specialization.
         private readonly Dictionary<string, string> scalarGenericParameters = new(StringComparer.Ordinal);
         private string? declaredModule;
+        // "end" for `define module M as ... end`, "}" for `define module M { ... }`.
+        private string moduleEnd = "end";
         private bool namespaceHeader;
         private int index, statements, loopDepth;
         private IrValueType activeReturnType = IrValueType.I64;
@@ -1837,7 +1839,7 @@ public static partial class OresStructuredParser
                     if (kind is not ("fnc" or "module"))
                         throw Error("Linked source supports fnc, module and authenticated Core wildcard imports");
                     index++;
-                    name = Name();
+                    name = kind == "module" ? ModuleName() : Name();
                 }
                 string exportedName = name;
                 if (kind != "builtin_namespace" && Take("as")) name = Name();
@@ -1956,22 +1958,62 @@ public static partial class OresStructuredParser
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredFunction>(exports));
         }
 
+        // A parameter or local named like the first component of a used module
+        // path could also own the path, so neither reading may win silently
+        // (atto-spec dotted module names, rule 5). A callable that does not use
+        // the path keeps the name free.
+        private void RejectAmbiguousModulePaths(IReadOnlyList<SourceImport> imports)
+        {
+            var modules = imports.Where(import => import.Kind == "module")
+                .Select(import => import.Binding).ToHashSet(StringComparer.Ordinal);
+            if (!modules.Any(name => name.Contains('.'))) return;
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var uses = new List<Token>();
+            for (int at = index; at < tokens.Count; at++)
+            {
+                string text = tokens[at].Text, next = Text(at + 1);
+                if (text == "define" || (text is "fnc" or "routine" && next != "(")) Finish();
+                if (!PortableUnicodeIdentifier.IsName(text) || (at > 0 && tokens[at - 1].Text == ".")) continue;
+                int count = Components(at);
+                while (count > 1 && !(modules.Contains(Path(at, count)) && Text(at + 2 * count - 1) == ".")) count--;
+                if (count > 1) uses.Add(tokens[at]);
+                // A call and a one-component module qualifier declare nothing.
+                else if (next != "(" && !(next == "." && modules.Contains(text))) names.Add(text);
+            }
+            Finish();
+
+            string Text(int at) => at < tokens.Count ? tokens[at].Text : "";
+            string Path(int at, int count) => string.Join('.', Enumerable.Range(0, count).Select(i => tokens[at + 2 * i].Text));
+            int Components(int at)
+            {
+                int count = 1;
+                while (count < 8 && Text(at + 2 * count - 1) == "." && PortableUnicodeIdentifier.IsName(Text(at + 2 * count))) count++;
+                return count;
+            }
+            void Finish()
+            {
+                foreach (var use in uses)
+                    if (names.Contains(use.Text))
+                        throw new FormatException($"E_MODULE_PATH_AMBIGUOUS: '{use.Text}' starts a dotted module name and is also a name in this scope; rename it or import the module with 'as' at offset {use.Offset}");
+                names.Clear();
+                uses.Clear();
+            }
+        }
+
         internal StructuredLinkedUnit ReadLinkedUnit()
         {
-            _ = ReadImports();
+            RejectAmbiguousModulePaths(ReadImports());
             if (Current.Text == "define" && index + 2 < tokens.Count &&
                 tokens[index + 1].Text == "pub" && tokens[index + 2].Text == "module")
             {
                 index += 3;
-                declaredModule = Name();
-                Expect("as");
+                ReadModuleHeader();
             }
             else if (Current.Text == "pub" && index + 2 < tokens.Count &&
                      tokens[index + 1].Text == "define" && tokens[index + 2].Text == "module")
             {
                 index += 3;
-                declaredModule = Name();
-                Expect("as");
+                ReadModuleHeader();
             }
             else if (Current.Text == "define" && index + 1 < tokens.Count &&
                      tokens[index + 1].Text == "module")
@@ -1979,17 +2021,33 @@ public static partial class OresStructuredParser
                 if (linking!.ExpectedPackageNamespace is not null)
                     throw Error("E_PACKAGE_NAMESPACE: package module must be public");
                 index += 2;
-                declaredModule = Name();
-                Expect("as");
+                ReadModuleHeader();
             }
             var program = ReadDeclarations(linking!.Entry);
             return new StructuredLinkedUnit(program, declaredModule,
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredFunction>(exports));
         }
 
+        private void ReadModuleHeader()
+        {
+            declaredModule = ModuleName();
+            if (Take("{")) moduleEnd = "}";
+            else Expect("as");
+        }
+
+        // One flat logical name such as foo.bar.baz (atto-spec import-selectors-v1).
+        // It is not nested in foo.bar, and no prefix has to exist.
+        private string ModuleName()
+        {
+            string path = Name();
+            for (int count = 1; Take("."); path += "." + Name())
+                if (++count > 8) throw Error("Module name exceeds eight components");
+            return path;
+        }
+
         private StructuredProgram Finish(string name, IReadOnlyList<StructuredStmt> body)
         {
-            if (declaredModule is not null && !namespaceHeader) Expect("end");
+            if (declaredModule is not null && !namespaceHeader) Expect(moduleEnd);
             if (Current.Text.Length != 0) throw Error("Unexpected trailing token");
             return new StructuredProgram(name, body,
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredFunction>(
@@ -2070,7 +2128,7 @@ public static partial class OresStructuredParser
             // recursion, mutual recursion and forward references fail closed.
             while (true)
             {
-                if (!entry && (Current.Text.Length == 0 || Current.Text == "end"))
+                if (!entry && (Current.Text.Length == 0 || Current.Text == moduleEnd))
                     return Finish("library", Array.Empty<StructuredStmt>());
                 bool defined = false, exposed = false;
                 while (Current.Text is "define" or "pub")
@@ -2543,7 +2601,7 @@ public static partial class OresStructuredParser
                 or "then" or "elif" or "elseif" or "done" or "for" or "of" or "block"
                 or "switch" or "maybe" or "matches" or "over" or "default" or "recover"
                 or "defer" or "persistent" or "durable" or "shared" or "untrusted"
-                or "spawn" or "stop" or "rt" or "await" or "nb" or "cb" or "select"
+                or "spawn" or "rt" or "await" or "nb" or "cb" or "select"
                 or "readch" or "writech" or "eq" or "neq" or "null" or "void"
                 or "obj" or "arr" or "cpu" or "gpu" or "quantum")
                 throw Error("E_TYPE_NAME: reserved aggregate identifier");
@@ -4655,12 +4713,13 @@ public static partial class OresStructuredParser
                 return TaggedPostfix(new StructuredGuestError(offset, message), depth);
             }
             if (Current.Text == "Integer" && index + 2 < tokens.Count &&
-                tokens[index + 1].Text == "." && tokens[index + 2].Text is "rem" or "mod" or "bitXor")
+                tokens[index + 1].Text == "." && tokens[index + 2].Text is "rem" or "mod" or "div_trunc" or "bitXor")
             {
                 var operation = tokens[index + 2].Text switch
                 {
                     "rem" => StructuredOperator.Remainder,
                     "mod" => StructuredOperator.Modulo,
+                    "div_trunc" => StructuredOperator.Divide,
                     _ => StructuredOperator.BitXor
                 };
                 index += 3;

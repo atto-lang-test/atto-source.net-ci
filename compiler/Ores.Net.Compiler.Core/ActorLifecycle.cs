@@ -21,6 +21,16 @@ public static partial class OresParser
         }
         """;
 
+    /// <summary>Every actor, serial ones included, reaches its state through handle_state.</summary>
+    private static void RefuseDirectState(IReadOnlyList<Token> tokens, string actor, string field)
+    {
+        for (int i = 0; i + 3 < tokens.Count; i++)
+            if (tokens[i].Text == "self" && tokens[i + 1].Text == "." &&
+                tokens[i + 2].Text == field && tokens[i + 3].Text != "(")
+                throw new FormatException($"E_SEALED: state '{field}' of actor '{actor}' cannot be read or written " +
+                    $"directly at {tokens[i].Offset}; use handle_state(critical-write |s| -> {{ s.{field} = ...; }})");
+    }
+
     // The stateless profile uses one runtime
     // turn per child. Serial counters keep a single supervised actor across turns.
     public static string? TryEmitActorLifecycle(string source)
@@ -39,7 +49,10 @@ public static partial class OresParser
         var tokens = Tokenize(source, allowSupervisorClause: true);
         bool serial = tokens.Count > 1 && tokens[1].Text == "serial";
         int i = serial ? 2 : 1;
-        bool counter = tokens.Count > i + 3 && tokens[i + 3].Text == "state" &&
+        // handle_state guards a plain field as it guards one in state { ... }.
+        // Ordinary actors with plain fields belong to the general frontend.
+        bool plain = serial && tokens.Count > i + 3 && tokens[i + 3].Text == "let";
+        bool counter = tokens.Count > i + 3 && (plain || tokens[i + 3].Text == "state") &&
             tokens.Any(token => token.Text == "ActorMail");
         if (tokens.Count < i + 7 || tokens[0].Text != "define" ||
             tokens[i].Text != "actor" || tokens[i + 2].Text != "as" ||
@@ -54,7 +67,7 @@ public static partial class OresParser
         string Binding()
         {
             string name = r.Identifier();
-            if ((counter && name is "stop" or "state" or "critical") || name is "self" or "stdio" or "await" or "spawn" or "val" or "const" or "let"
+            if ((counter && name is "state" or "critical") || name is "self" or "stdio" or "await" or "spawn" or "val" or "const" or "let"
                 or "actor" or "serial" or "define" or "as" or "end" or "return" or "receive"
                 or "fnc" or "type" or "private" or "pub" or "async" or "routine" or "main" or "int" or "void" or "ActorMail"
                 or "workers" or "supervisor" or "under" or "with" or "cpu" or "gpu" or "quantum" or "true" or "false" or "null" or "handle_state" or "suspends" or "_")
@@ -77,15 +90,22 @@ public static partial class OresParser
         if (counter)
         {
             if (!serial) throw new FormatException("E_SERIAL_REQUIRED");
-            Expect("state", "{", "let", "int");
+            if (!plain) Expect("state", "{");
+            Expect("let", "int");
             string field = Binding();
-            Expect(":");
+            RefuseDirectState(tokens, actor, field);
+            Expect(plain ? "=" : ":");
             initial = Nonnegative();
-            Expect(";", "}", "receive", "(", "ActorMail", "<", "int", ">");
+            Expect(";");
+            if (!plain) Expect("}");
+            Expect("receive", "(", "ActorMail", "<", "int", ">");
             string mail = Binding();
             Expect(")", ":", "void", "{", "val");
             string total = Binding();
-            Expect("=", "handle_state", "(");
+            Expect("=");
+            // self.handle_state(...) and a bare handle_state(...) are one intrinsic.
+            if (r.TakeLifecycle("self")) Expect(".");
+            Expect("handle_state", "(");
             r.ExpectCriticalWrite();
             Expect("|");
             string scope = Binding();
@@ -144,7 +164,7 @@ public static partial class OresParser
                 amounts.Add(amount);
                 string result = ReadOutput(first);
                 Expect("stdio", ".", "stdout", ".", "write", "(", result, ".", "value", ")", ";");
-            } while (!r.TakeLifecycle("stop"));
+            } while (!r.TakeStop());
             Expect(first, ";", "await", first, ".", "get_done", "(", ")", ";", "return", ";", "}");
             r.Done();
             return $$"""

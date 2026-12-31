@@ -129,7 +129,12 @@ internal sealed record ArmLet(string Name, Expression Init, Expression Body) : E
 internal sealed record BooleanNot(Expression Value) : Expression;
 internal sealed record Sequence(List<Expression> Items) : Expression;
 internal sealed record Arg(string Name) : Expression;
-internal sealed record Binary(string Op, Expression Left, Expression Right) : Expression;
+internal sealed record Binary(string Op, Expression Left, Expression Right) : Expression
+{
+    // Integer.div_trunc is its own operator: a float-returning helper turns an
+    // outer "/" into binary64 division, and the named form must never do that.
+    internal const string DivTrunc = "div_trunc";
+}
 internal sealed record Call(string Name, List<Expression> Args, bool Intrinsic = false, bool RecordApply = false) : Expression;
 // Only a direct call operand can carry this label; it is never a value expression.
 internal sealed record NamedActual(string Name, Expression Value) : Expression;
@@ -767,6 +772,12 @@ internal sealed partial class Parser
                     throw new CompilerError("E_LITERAL", "64-bit signed literal overflow");
                 left = new Literal(value);
             }
+            else if (Eat("Integer"))
+            {
+                Require("."); Require(Binary.DivTrunc); Require("(");
+                var dividend = Expr(0, depth + 1); Require(",");
+                left = new Binary(Binary.DivTrunc, dividend, Expr(0, depth + 1)); Require(")");
+            }
             else
             {
                 string name = Identifier();
@@ -897,8 +908,64 @@ internal sealed partial class Parser
     // source-synthesized helper as if it were a user callable.
     internal List<Function> ParseIndexDeclarations() => ParseCore(true);
 
+    // A fresh local with no escaping references or observable allocation.
+    // Reduce only after checking the entire getter and its only call.
+    private List<Function> ParseGroupedGetter()
+    {
+        string Member()
+        {
+            string id = Name();
+            if (id is "self" or "impl" or "mtd" or "new" or "end" or "as" or "class"
+                or "struct" or "init" or "constructor" or "main" or "private" or "_")
+                throw new CompilerError("E_IMPL_NAME", id);
+            return id;
+        }
+        bool value = Eat("define");
+        if (value) Require("struct");
+        else { Require("declare"); Require("class"); }
+        string owner = Peek;
+        if (owner.Length is 0 or > 64 || !char.IsAsciiLetterUpper(owner[0])
+            || owner is "Int" or "Bool" or "String" or "ActorRef" or "Array" or "Option" or "Result")
+            throw new CompilerError("E_IMPL_OWNER", owner);
+        _position++;
+        string field = "";
+        if (value) {
+            Require("as"); Require("pub"); field = Member();
+            Require(":"); Require("int"); Require(";"); Require("end");
+        } else Require(";");
+        Require("impl"); Require(owner); Require("as"); Require("pub"); Require("mtd");
+        string method = Member();
+        if (field == method) throw new CompilerError("E_IMPL_DUPLICATE", method);
+        Require("("); Require(")"); Require(":"); Require("int"); Require("{"); Require("return");
+        long Scalar()
+        {
+            if (!long.TryParse(Peek, NumberStyles.None, CultureInfo.InvariantCulture, out long n))
+                throw new CompilerError("E_IMPL_INTEGER", "expected nonnegative i64");
+            _position++;
+            return n;
+        }
+        long scalar = 0;
+        if (value) { Require("self"); Require("."); Require(field); }
+        else scalar = Scalar();
+        Require(";"); Require("}"); Require("end");
+        Require("pub"); Require("fnc"); Require("main"); Require("("); Require(")");
+        Require(":"); Require("int"); Require("{"); Require("val");
+        string local = Member();
+        Require("=");
+        if (value) {
+            Require(owner); Require("{"); Require(field); Require(":"); scalar = Scalar(); Require("}");
+        } else { Require("new"); Require(owner); Require("("); Require(")"); }
+        Require(";"); Require("return"); Require(local); Require("."); Require(method);
+        Require("("); Require(")"); Require(";"); Require("}"); Require("<eof>");
+        return new Parser("pub fnc main(): int { return " +
+            scalar.ToString(CultureInfo.InvariantCulture) + "; }").Parse();
+    }
+
     private List<Function> ParseCore(bool indexDeclarations)
     {
+        if (!indexDeclarations && _tokens.Count > 2 && _tokens.Contains("impl") &&
+            ((Peek == "declare" && _tokens[1] == "class") || (Peek == "define" && _tokens[1] == "struct")))
+            return ParseGroupedGetter();
         _matcherProfile = _tokens.Count >= 3 && _tokens[0] == "const" && _tokens[1] == "Pattern";
         if (_matcherProfile)
         {
@@ -1876,7 +1943,7 @@ internal sealed partial class Parser
         depth <= 32 && (e switch
         {
             Literal => true,
-            Binary b when b.Op is "+" or "-" or "*" or "/" =>
+            Binary b when b.Op is "+" or "-" or "*" or "/" or Binary.DivTrunc =>
                 ClosedLoopValue(b.Left, depth + 1) && ClosedLoopValue(b.Right, depth + 1),
             _ => false
         });
@@ -1974,6 +2041,12 @@ internal sealed partial class Parser
         }
         else if (Peek is "true" or "false")
             throw new CompilerError("E_TYPE", "boolean literal outside direct scalar CIL profile");
+        else if (Eat("Integer"))
+        {
+            Require("."); Require(Binary.DivTrunc); Require("(");
+            var dividend = ParseExpr(0, depth + 1); Require(",");
+            left = new Binary(Binary.DivTrunc, dividend, ParseExpr(0, depth + 1)); Require(")");
+        }
         else
         {
             var name = Name();
@@ -2493,7 +2566,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     if (lhs != CheckedType.Int || rhs != CheckedType.Int)
                         throw new CompilerError("E_TYPE",
                             "integer operator requires two signed int64 operands");
-                    if (b.Op == "/" && !(positive != null && b.Right is Arg divisor &&
+                    if (b.Op is "/" or Binary.DivTrunc && !(positive != null && b.Right is Arg divisor &&
                         divisor.Name == positive && !bound.Contains(divisor.Name)))
                         CheckIntegerDivision(b);
                     return b.Op is ">" or ">=" or "<" or "<=" or "eq" or "==" or "neq" or "!=" ? CheckedType.Bool : CheckedType.Int;
@@ -2541,7 +2614,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         {
                             Literal => true,
                             Arg a => loopState.Contains(a.Name),
-                            Binary b when b.Op is "+" or "-" or "*" or "/" or ">" or ">=" or "eq" or "==" =>
+                            Binary b when b.Op is "+" or "-" or "*" or "/" or Binary.DivTrunc or ">" or ">=" or "eq" or "==" =>
                                 Scoped(b.Left, d + 1) && Scoped(b.Right, d + 1),
                             _ => false
                         });
@@ -3126,7 +3199,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     il.MarkLabel(logicalJoin);
                     return;
                 }
-                if (b.Op == "/" && !(positive != null && b.Right is Arg divisor &&
+                if (b.Op is "/" or Binary.DivTrunc && !(positive != null && b.Right is Arg divisor &&
                     divisor.Name == positive && !bindings.ContainsKey(divisor.Name)))
                     CheckIntegerDivision(b);
                 Generate(b.Left, f, il, bindings, matchDepth, callDepth);
@@ -3143,7 +3216,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     "+" => ILOpCode.Add_ovf,
                     "-" => ILOpCode.Sub_ovf,
                     "*" => ILOpCode.Mul_ovf,
-                    "/" => ILOpCode.Div,
+                    "/" or Binary.DivTrunc => ILOpCode.Div,
                     ">" => ILOpCode.Cgt,
                     "<" => ILOpCode.Clt,
                     "eq" or "==" => ILOpCode.Ceq,
@@ -3289,7 +3362,7 @@ internal static class Program
             Console.Write($"atto-compiler-facts-v1\nbackend=net\nversion={version}\ncompiler_host_arch={arch}\ncompiler_host_os={os}\noutput_family=cil-subset\nsource_commit=unverified\nartifact_sha256=unverified\nruntime_abi=unverified\nmemory_abi=unverified\nmemory_enforcement=unverified\nguest_aot=unverified\nguest_zero_gc=unverified\ncompiler_execution=not-authorized\n");
             return 0;
         }
-        if (args.Length > 0 && args[0] is "--checked-i32-cil-v1" or "--static-checked-i32-cil-v1")
+        if (args.Length > 0 && args[0] is "--checked-i32-cil-v1" or "--static-checked-i32-cil-v1" or "--static-checked-i32-scale-cil-v1")
             return CheckedI32Compiler.Run(args);
         if (args.Length > 0 && (args[0] == "--sequence-cil-v1" || args[0] == "--sequence-heap32-cil-v1")) return SequenceCompiler.Run(args);
         if (args.Length > 0 && args[0] == "--index-facts-v1")

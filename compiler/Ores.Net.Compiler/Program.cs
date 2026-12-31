@@ -71,6 +71,33 @@ if (args.Length > 0 && args[0] == "--instrument-capabilities")
     return 0;
 }
 
+// Ahead-of-time coverage: counters in the CIL and an atto-coverage v1 map.
+if (args.Length > 0 && args[0] == "compile-coverage-v1")
+{
+    try
+    {
+        if (args.Length != 7 || args[3] != "--map" || args[5] != "--out" || Path.GetExtension(args[1]) != ".atto" ||
+            Path.GetFileName(args[6]) != "OresGenerated.dll")
+            throw new ArgumentException("usage: oresnet compile-coverage-v1 SOURCE.atto LOGICAL_UNIT --map MAP.json --out path/OresGenerated.dll");
+        // A failed or repeated build must not leave a map beside another build's guest.
+        if (Path.Exists(args[4]) || Path.Exists(args[6]))
+            throw new ArgumentException("compile-coverage-v1 does not overwrite its map or its output");
+        string self = Path.Combine(AppContext.BaseDirectory, "Ores.Net.Compiler.Core.dll");
+        if (!File.Exists(self)) self = Environment.ProcessPath ?? throw new IOException("the compiler cannot find its own binary");
+        string compiler = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(self))).ToLowerInvariant();
+        var (assembly, map) = CoverageCilV1.Compile(ReadBoundedSource(args[1], rejectBom: true), args[2], compiler);
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[6]))!);
+        using (var output = new FileStream(args[6], FileMode.CreateNew)) output.Write(assembly);
+        using (var output = new FileStream(args[4], FileMode.CreateNew)) output.Write(new UTF8Encoding(false).GetBytes(map));
+        return 0;
+    }
+    catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Console.Error.WriteLine("oresnet: " + ex.Message);
+        return 1;
+    }
+}
+
 // Canonical compiler-checked declaration projection; no guest execution.
 if (args.Length > 0 && args[0] == "--index-cfg-v1")
 {
@@ -263,6 +290,12 @@ bool scalarCodec = args.Length == 4 && args[0] == "emit-durable-scalar-codec-v1"
 bool validDurableCounter = scalarCodec || (args.Length == 4 && args[0] == "emit-durable-counter-v1" && args[2] == "--out");
 bool validEmitActorAwait = args.Length == 4 && args[0] == "emit-actor-await-csharp" && args[2] == "--out";
 bool validEmitActorSource = args.Length == 4 && args[0] == "emit-actor-csharp" && args[2] == "--out";
+// One prelinked version of an actor for in-place hot upgrade.
+// With --upgrade-from, only if a live actor of the older version can become this one.
+bool validEmitActorImage = (args.Length == 4 || (args.Length == 6 && args[4] == "--upgrade-from")) &&
+    args[0] == "emit-actor-image-csharp" && args[2] == "--out";
+bool validEmitActorGeneration = (args.Length == 6 || (args.Length == 8 && args[6] == "--upgrade-from")) &&
+    args[0] == "emit-actor-generation-csharp" && args[2] == "--label" && args[4] == "--out";
 bool validEmitHttpActors = args.Length == 4 && args[0] == "emit-http-actors-csharp" && args[2] == "--out";
 bool validEmitOwnedNominal = args.Length == 4 && args[0] == "emit-owned-nominal-csharp" && args[2] == "--out";
 // This separate mode only binds the verified external receive slice of the
@@ -281,7 +314,7 @@ bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-
 if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValue ||
         (!validCheck && !validCompile) || !string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))) ||
     (mathI64Granted && !validCheck && !validCompile) ||
-    (!validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
+    (!validEmitActorImage && !validEmitActorGeneration && !validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
      !validStaticFacts && !validTaskCheck && !validTaskCompile && !validChannelTaskCheck && !validChannelTaskCompile &&
      !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !moduleCommand))
 {
@@ -294,7 +327,7 @@ if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValu
     Console.Error.WriteLine("       oresnet check-udp-task-i64 input.atto | oresnet compile-udp-task-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-async-iterator-i64 input.atto | oresnet compile-async-iterator-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-critical-task-i64 input.atto | oresnet compile-critical-task-i64 input.atto --out path/OresGenerated.dll");
-    Console.Error.WriteLine("usage: oresnet check-channel-task-i64 FILE.atto | oresnet compile-channel-task-i64 FILE.atto --out path/OresGenerated.dll | oresnet check-enum-v1 FILE.atto | oresnet compile-enum-v1 FILE.atto --out path/OresGenerated.dll | oresnet check input.atto|input.ores | oresnet run-async input.ores | oresnet compile input.atto|input.ores --out path/OresGenerated.dll | oresnet check-task-i64 input.ores | oresnet compile-task-i64 input.ores --out path/OresGenerated.dll | oresnet check-structured input.atto|input.ores | oresnet compile-structured input.atto|input.ores --out path/OresGenerated.dll | oresnet emit-csharp input.atto|input.ores --out path/OresProgram.cs | oresnet emit-fsharp input.atto|input.ores --out path/OresProgram.fs | oresnet static-facts input.atto|input.ores | oresnet static-facts-structured input.atto|input.ores | oresnet plan-actor-pipe input.atto (typed plan only, not executable actors) | oresnet emit-actor-csharp Counter.atto --out path/Actor_Counter.g.cs | oresnet emit-external-counter-csharp ROOT --out path/DeclaredActor_Counter.g.cs | oresnet emit-counter-main-csharp ROOT --out path/GeneratedCounterMainV2.g.cs | oresnet check-declared-receive-syntax receive.atto (syntax only, NOT guest execution)");
+    Console.Error.WriteLine("usage: oresnet check-channel-task-i64 FILE.atto | oresnet compile-channel-task-i64 FILE.atto --out path/OresGenerated.dll | oresnet check-enum-v1 FILE.atto | oresnet compile-enum-v1 FILE.atto --out path/OresGenerated.dll | oresnet check input.atto|input.ores | oresnet run-async input.ores | oresnet compile input.atto|input.ores --out path/OresGenerated.dll | oresnet check-task-i64 input.ores | oresnet compile-task-i64 input.ores --out path/OresGenerated.dll | oresnet check-structured input.atto|input.ores | oresnet compile-structured input.atto|input.ores --out path/OresGenerated.dll | oresnet emit-csharp input.atto|input.ores --out path/OresProgram.cs | oresnet emit-fsharp input.atto|input.ores --out path/OresProgram.fs | oresnet static-facts input.atto|input.ores | oresnet static-facts-structured input.atto|input.ores | oresnet plan-actor-pipe input.atto (typed plan only, not executable actors) | oresnet emit-actor-csharp Counter.atto --out path/Actor_Counter.g.cs | oresnet emit-actor-generation-csharp Counter.atto --label V1 --out path/Counter_V1.g.cs [--upgrade-from OLDER.atto] | oresnet emit-actor-image-csharp Counter.atto --out path/Actor.cs [--upgrade-from OLDER.atto] | oresnet emit-external-counter-csharp ROOT --out path/DeclaredActor_Counter.g.cs | oresnet emit-counter-main-csharp ROOT --out path/GeneratedCounterMainV2.g.cs | oresnet check-declared-receive-syntax receive.atto (syntax only, NOT guest execution)");
     return 2;
 }
 
@@ -582,7 +615,37 @@ try
             throw new ArgumentException("Actor await output requires a .cs file");
         var plan = OresParser.InspectActorAwait(source);
         WriteAtomicSource(args[3], ActorAwaitSourceEmitter.EmitCSharp(plan));
-        Console.WriteLine("Emitted experimental verified one-await actor C#");
+        Console.WriteLine("Emitted experimental verified actor-await C#");
+        return 0;
+    }
+    if (validEmitActorGeneration)
+    {
+        if (!string.Equals(Path.GetExtension(args[5]), ".cs", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Actor generation output requires a .cs file");
+        if (args.Length == 8 && !string.Equals(Path.GetExtension(args[7]), ".atto", StringComparison.Ordinal))
+            throw new ArgumentException("--upgrade-from requires an .atto source");
+        var older = args.Length == 8 ? ReadBoundedSource(args[7]) : null;
+        WriteAtomicSource(args[5], OresParser.IsScalarActor(source)
+            ? ActorGenerationSourceEmitter.EmitCSharp(OresParser.InspectScalarActor(source), args[3],
+                older is null ? null : OresParser.InspectScalarActor(older))
+            : ActorGenerationSourceEmitter.EmitCSharp(OresParser.InspectSynchronousActorIncrement(source), args[3],
+                older is null ? null : OresParser.InspectSynchronousActorIncrement(older)));
+        Console.WriteLine($"Emitted prelinked actor generation C#: {Path.GetFullPath(args[5])}");
+        return 0;
+    }
+    if (validEmitActorImage)
+    {
+        if (!string.Equals(Path.GetExtension(args[3]), ".cs", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Actor image output requires a .cs file");
+        if (args.Length == 6 && !string.Equals(Path.GetExtension(args[5]), ".atto", StringComparison.Ordinal))
+            throw new ArgumentException("--upgrade-from requires an .atto source");
+        var older = args.Length == 6 ? ReadBoundedSource(args[5]) : null;
+        WriteAtomicSource(args[3], OresParser.IsScalarActor(source)
+            ? ActorGenerationSourceEmitter.EmitImageCSharp(OresParser.InspectScalarActor(source),
+                older is null ? null : OresParser.InspectScalarActor(older))
+            : ActorGenerationSourceEmitter.EmitImageCSharp(OresParser.InspectSynchronousActorIncrement(source),
+                older is null ? null : OresParser.InspectSynchronousActorIncrement(older)));
+        Console.WriteLine($"Emitted actor image C#: {Path.GetFullPath(args[3])}");
         return 0;
     }
     if (validEmitActorSource)
@@ -590,6 +653,13 @@ try
         if (!string.Equals(Path.GetExtension(args[3]), ".cs",
             StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Actor C# source output requires a .cs file");
+        var startup = OresActorDeclarationParser.TryEmitStartup(source);
+        if (startup is not null)
+        {
+            WriteAtomicSource(args[3], startup);
+            Console.WriteLine("Emitted verified integer actor startup C#");
+            return 0;
+        }
         var protocolActorSource = OresParser.TryEmitVerifiedProtocolActors(source);
         var generated = protocolActorSource ?? ActorIncrementSourceEmitter.EmitCSharp(
             OresParser.InspectSynchronousActorIncrement(source));

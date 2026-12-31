@@ -25,6 +25,13 @@
           Link="annotation-compiler-corpus-v2.json"
           CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../ActorGeneratedRuntimeCounterChecks.cs" Link="ActorGeneratedRuntimeCounterChecks.cs" />
+    <Compile Include="../ActorGenerationUpgradeChecks.cs" Link="ActorGenerationUpgradeChecks.cs" />
+    <Compile Include="../ActorGenerationCohortChecks.cs" Link="ActorGenerationCohortChecks.cs" />
+    <Compile Include="../ActorMigrationBlockChecks.cs" Link="ActorMigrationBlockChecks.cs" />
+    <Compile Include="../fixtures/actor-migration-v1/*.g.cs" LinkBase="actor-migration-v1" />
+    <Compile Include="../fixtures/actor-upgrade-v1/*.g.cs" LinkBase="actor-upgrade-v1" />
+    <Content Include="../fixtures/actor-upgrade-v1/*" LinkBase="actor-upgrade-v1" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../fixtures/actor-migration-v1/**/*" LinkBase="actor-migration-v1" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedOverflowCounterActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../elm-composition-rejections.json" Link="elm-composition-rejections.json"
           CopyToOutputDirectory="PreserveNewest" />
@@ -163,6 +170,7 @@
     <ProjectReference Include="../../runtime/Ores.Net.Runtime/Ores.Net.Runtime.csproj" />
     <Content Include="GeneratedCounterActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedAwaitActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="GeneratedTwoExternalAwaitCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedTaskActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedMultiTaskCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedCaptureTaskCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
@@ -171,6 +179,7 @@
     <Content Include="GeneratedTrapFaultCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedTrapFutureCounter.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <None Update="AwaitCounter.atto" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="TwoExternalAwaitCounter.atto" CopyToOutputDirectory="PreserveNewest" />
     <None Update="TaskCounter.atto" CopyToOutputDirectory="PreserveNewest" />
     <None Update="MultiTaskCounter.atto" CopyToOutputDirectory="PreserveNewest" />
     <None Update="CaptureTaskCounter.atto" CopyToOutputDirectory="PreserveNewest" />

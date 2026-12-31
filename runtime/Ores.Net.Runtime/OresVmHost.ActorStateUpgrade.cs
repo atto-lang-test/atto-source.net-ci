@@ -13,8 +13,9 @@ namespace Ores.Net.Runtime;
 /// The migration rule matches the LLVM, Rust and Java ports:
 /// carry (same name and type, a let/mut flip still carries), initialize (new
 /// field with a declared initializer only), drop (removed field with explicit
-/// opt-in only). A retype needs a handler and is refused in v1; renames are
-/// never inferred. Statuses are the shared AttoActorHeapUpgradeStatus codes.
+/// opt-in only). A retype is refused and renames are never inferred: they need
+/// a migration block (<see cref="MigrateActorStateWithBlockV1"/>). Statuses are
+/// the shared AttoActorHeapUpgradeStatus codes.
 ///
 /// A migration either publishes the whole new layout or changes nothing: the
 /// new block is allocated and filled first, then the old block is scrubbed and
@@ -32,7 +33,7 @@ public sealed partial class OresVmHost
         Retired = 2,
         Identity = 3,
         Shape = 4,
-        /// <summary>Reserved for handler-driven migrations; v1 never returns it.</summary>
+        /// <summary>A migration block failed, for example by dividing by zero.</summary>
         Declined = 5,
         NoMemory = 6,
     }
@@ -97,6 +98,62 @@ public sealed partial class OresVmHost
         "bool" => ActorStateScalarKind.Boolean,
         _ => null, // String has no .NET scalar-state lowering yet.
     };
+
+    /// <summary>Why one field cannot take part in a derived migration.</summary>
+    public enum ActorStateMigrationRefusalKind
+    {
+        /// <summary>An old field the new version does not declare, and no explicit drop.</summary>
+        Removed,
+        /// <summary>Same name, different type.</summary>
+        Retyped,
+        /// <summary>A new field without a constant initializer.</summary>
+        Unsourced,
+    }
+
+    /// <summary>One refused field, with its types if it was retyped.</summary>
+    public sealed record ActorStateMigrationRefusal(
+        ActorStateMigrationRefusalKind Kind, string Field, string? OldType = null, string? NewType = null);
+
+    /// <summary>
+    /// The field rule of <see cref="MigrateActorStateV1"/> on its own, without
+    /// an actor: carry, removal, retype and initializer. Empty means it finds
+    /// nothing to refuse. The live call also refuses what .NET cannot lay out,
+    /// a String field or a layout outside 1..16 fields; this does not check
+    /// that. Null means there is nothing to compare: a descriptor is not
+    /// canonical, or they name different actor types.
+    /// </summary>
+    public static IReadOnlyList<ActorStateMigrationRefusal>? ActorStateMigrationRefusalsV1(
+        string oldDescriptor, string newDescriptor, IReadOnlySet<string> initializable)
+    {
+        ArgumentNullException.ThrowIfNull(initializable);
+        var oldState = ParseAttoStateDescriptor(oldDescriptor);
+        var newState = ParseAttoStateDescriptor(newDescriptor);
+        if (oldState is null || newState is null ||
+            !string.Equals(oldState.ActorType, newState.ActorType, StringComparison.Ordinal))
+            return null;
+        return MigrationRefusals(oldState, newState, initializable, new HashSet<string>());
+    }
+
+    /// <summary>Old fields first, so a rename names the field it removed.</summary>
+    private static List<ActorStateMigrationRefusal> MigrationRefusals(
+        AttoStateDescriptor oldState, AttoStateDescriptor newState,
+        IReadOnlySet<string> initializable, IReadOnlySet<string> explicitDrops)
+    {
+        var refusals = new List<ActorStateMigrationRefusal>();
+        foreach (var old in oldState.Fields) {
+            var to = newState.IndexOf(old.Name);
+            if (to < 0) {
+                if (!explicitDrops.Contains(old.Name))
+                    refusals.Add(new(ActorStateMigrationRefusalKind.Removed, old.Name));
+            }
+            else if (!string.Equals(old.Type, newState.Fields[to].Type, StringComparison.Ordinal))
+                refusals.Add(new(ActorStateMigrationRefusalKind.Retyped, old.Name, old.Type, newState.Fields[to].Type));
+        }
+        foreach (var field in newState.Fields)
+            if (oldState.IndexOf(field.Name) < 0 && !initializable.Contains(field.Name))
+                refusals.Add(new(ActorStateMigrationRefusalKind.Unsourced, field.Name));
+        return refusals;
+    }
 
     /// <summary>
     /// Common admission for adopt and migrate, under <c>_gate</c>. Order is
@@ -185,56 +242,109 @@ public sealed partial class OresVmHost
             if (newFields.Length != newState.Fields.Length || newFields.Length is < 1 or > 16)
                 return AttoActorStateUpgradeStatus.Shape;
 
-            // Plan: for each new field, the old index it carries from, or -1.
-            var carryFrom = new int[newFields.Length];
-            var kinds = new ActorStateScalarKind[newFields.Length];
-            for (var i = 0; i < newFields.Length; ++i) {
-                var field = newState.Fields[i];
-                var kind = AttoStateKindOf(field.Type);
-                if (kind is null || newFields[i].Kind != kind ||
-                    (kind == ActorStateScalarKind.Int64 && newFields[i].BooleanDefault) ||
-                    (kind == ActorStateScalarKind.Boolean && newFields[i].Int64Default != 0))
-                    return AttoActorStateUpgradeStatus.Shape;
-                kinds[i] = kind.Value;
-                var from = oldState.IndexOf(field.Name);
-                if (from >= 0 && !string.Equals(oldState.Fields[from].Type, field.Type,
-                        StringComparison.Ordinal))
-                    return AttoActorStateUpgradeStatus.Shape; // retype needs a handler
-                if (from < 0 && !initializable.Contains(field.Name))
-                    return AttoActorStateUpgradeStatus.Shape; // no initializer
-                carryFrom[i] = from;
-            }
-            foreach (var old in oldState.Fields)
-                if (newState.IndexOf(old.Name) < 0 && !explicitDrops.Contains(old.Name))
-                    return AttoActorStateUpgradeStatus.Shape; // implicit drop
+            if (ActorStateKindsOf(newState, newFields) is not { } kinds)
+                return AttoActorStateUpgradeStatus.Shape;
+            if (MigrationRefusals(oldState, newState, initializable, explicitDrops).Count != 0)
+                return AttoActorStateUpgradeStatus.Shape;
             foreach (var name in explicitDrops)
                 if (oldState.IndexOf(name) < 0 || newState.IndexOf(name) >= 0)
                     return AttoActorStateUpgradeStatus.Shape; // not a removed field
 
             if (ActorStateMigrateStagedBytesV1(oldState.Fields.Length, newFields.Length) > budgetBytes)
                 return AttoActorStateUpgradeStatus.NoMemory;
-
-            var oldBlock = actor.StateBlock!;
-            AttoActorStateHeap.Block block;
-            try { block = actor.Heap.Allocate(newFields.Length); }
-            catch (InvalidOperationException) {
-                // Defensive: both blocks always fit the actor's one page today,
-                // but a refusal must still change nothing.
-                return AttoActorStateUpgradeStatus.NoMemory;
+            Span<long> words = stackalloc long[newFields.Length];
+            for (var i = 0; i < newFields.Length; ++i) {
+                var from = oldState.IndexOf(newState.Fields[i].Name);
+                words[i] = from >= 0 ? actor.Heap.Load(actor.StateBlock!, from) : ActorStateDefaultWord(newFields[i]);
             }
-            for (var i = 0; i < newFields.Length; ++i)
-                actor.Heap.Store(block, i, carryFrom[i] >= 0
-                    ? actor.Heap.Load(oldBlock, carryFrom[i])
-                    : ActorStateDefaultWord(newFields[i]));
-            // Scalar drops have no destructor; release scrubs the words and
-            // kills the old block's capability.
-            actor.Heap.Release(oldBlock);
-            actor.StateBlock = block;
-            actor.StateKinds = kinds;
-            if (actor.StateLayoutIdentity is not null)
-                actor.StateLayoutIdentity = BuildActorStateLayoutIdentity(newState.ActorType, newFields);
-            return AttoActorStateUpgradeStatus.Ok;
+            return PublishMigratedState(actor, newState.ActorType, newFields, kinds, words);
         }
+    }
+
+    /// <summary>
+    /// Schema change written in the source: one block builds every new word.
+    /// The block's fields and the two layouts must agree by name. A block is
+    /// generated arithmetic with no loop, call or effect, so it runs under the
+    /// host gate; if it fails, the result is Declined and nothing has changed.
+    /// </summary>
+    public AttoActorStateUpgradeStatus MigrateActorStateWithBlockV1(
+        IsolateHandle handle, ActorTicket actor, string oldDescriptor, string newDescriptor,
+        ReadOnlySpan<ActorStateField> newFields, Deploy.ActorStateBlockV1 block, long budgetBytes = long.MaxValue)
+    {
+        ArgumentNullException.ThrowIfNull(block);
+        lock (_gate) {
+            var status = CheckActorStateUpgradeAdmission(handle, actor, oldDescriptor, out var oldState);
+            if (status != AttoActorStateUpgradeStatus.Ok) return status;
+            var newState = ParseAttoStateDescriptor(newDescriptor);
+            if (newState is null) return AttoActorStateUpgradeStatus.Shape;
+            if (!string.Equals(oldState!.ActorType, newState.ActorType, StringComparison.Ordinal))
+                return AttoActorStateUpgradeStatus.Identity;
+            if (newFields.Length != newState.Fields.Length || newFields.Length is < 1 or > 16 ||
+                ActorStateKindsOf(newState, newFields) is not { } kinds ||
+                !SameIntFields(block.From, oldState) || !SameIntFields(block.To, newState))
+                return AttoActorStateUpgradeStatus.Shape;
+            if (ActorStateMigrateStagedBytesV1(oldState.Fields.Length, newFields.Length) > budgetBytes)
+                return AttoActorStateUpgradeStatus.NoMemory;
+            Span<long> read = stackalloc long[block.From.Count];
+            Span<long> built = stackalloc long[block.To.Count];
+            Span<long> words = stackalloc long[newFields.Length];
+            for (var i = 0; i < read.Length; ++i)
+                read[i] = actor.Heap.Load(actor.StateBlock!, oldState.IndexOf(block.From[i]));
+            try { block.Compute(read, built); }
+            catch (ArithmeticException) { return AttoActorStateUpgradeStatus.Declined; }
+            for (var i = 0; i < built.Length; ++i)
+                words[newState.IndexOf(block.To[i])] = built[i];
+            return PublishMigratedState(actor, newState.ActorType, newFields, kinds, words);
+        }
+    }
+
+    private static bool SameIntFields(IReadOnlyList<string> names, AttoStateDescriptor state) =>
+        names.Count == state.Fields.Length && names.Distinct(StringComparer.Ordinal).Count() == names.Count &&
+        names.All(name => state.IndexOf(name) is >= 0 and var at && state.Fields[at].Type == "int");
+
+    /// <summary>
+    /// Whether a block's <paramref name="fields"/> are exactly the fields of
+    /// this descriptor, in any order. Blocks have only int fields.
+    /// </summary>
+    internal static bool ActorStateHasExactlyV1(string descriptor, IReadOnlyList<string> fields) =>
+        ParseAttoStateDescriptor(descriptor) is { } state && SameIntFields(fields, state);
+
+    /// <summary>The kind of each new field, or null when the layout does not match the descriptor.</summary>
+    private static ActorStateScalarKind[]? ActorStateKindsOf(
+        AttoStateDescriptor state, ReadOnlySpan<ActorStateField> fields)
+    {
+        var kinds = new ActorStateScalarKind[fields.Length];
+        for (var i = 0; i < fields.Length; ++i) {
+            var kind = AttoStateKindOf(state.Fields[i].Type);
+            if (kind is null || fields[i].Kind != kind ||
+                (kind == ActorStateScalarKind.Int64 && fields[i].BooleanDefault) ||
+                (kind == ActorStateScalarKind.Boolean && fields[i].Int64Default != 0))
+                return null;
+            kinds[i] = kind.Value;
+        }
+        return kinds;
+    }
+
+    /// <summary>Under the gate: stage the new block, then release the old one and switch the layout.</summary>
+    private static AttoActorStateUpgradeStatus PublishMigratedState(ActorTicket actor, string actorType,
+        ReadOnlySpan<ActorStateField> newFields, ActorStateScalarKind[] kinds, ReadOnlySpan<long> words)
+    {
+        AttoActorStateHeap.Block block;
+        try { block = actor.Heap.Allocate(words.Length); }
+        catch (InvalidOperationException) {
+            // Defensive: both blocks always fit the actor's one page today,
+            // but a refusal must still change nothing.
+            return AttoActorStateUpgradeStatus.NoMemory;
+        }
+        for (var i = 0; i < words.Length; ++i) actor.Heap.Store(block, i, words[i]);
+        // Scalar drops have no destructor; release scrubs the words and
+        // kills the old block's capability.
+        actor.Heap.Release(actor.StateBlock!);
+        actor.StateBlock = block;
+        actor.StateKinds = kinds;
+        if (actor.StateLayoutIdentity is not null)
+            actor.StateLayoutIdentity = BuildActorStateLayoutIdentity(actorType, newFields);
+        return AttoActorStateUpgradeStatus.Ok;
     }
 
     /// <summary>Test seam: the current state block, to prove stale-handle fencing.</summary>

@@ -183,6 +183,86 @@ internal static class SourceModuleLinkingSelfTest
             Write("main.ores", "import fnc twice from \"./base\"; fnc main():int { return twice(true); }");
             Reject(Compile, "cross-file argument types are checked");
 
+            // Dotted module names (atto-spec import-selectors-v1): one flat
+            // logical name, with either body form. No prefix has to exist.
+            Write("dotted.atto", """
+                define pub module foo.bar.baz as
+                  fnc scale(int n, int by): int { return n * by; }
+                  pub fnc twice(int n): int { return scale(n, 2); }
+                end
+                """);
+            Write("braced.atto", """
+                define pub module foo.bar {
+                  pub fnc one(): int { return 1; }
+                }
+                """);
+            Write("plain.atto", "define module foo { pub fnc one(): int { return 10; } }");
+            void DottedMain(string source) => Write("dotted-main.atto", source);
+            SourceModuleCompilation CompileDotted() => OresSourceModuleCompiler.Compile(
+                Path.Combine(root, "dotted-main.atto"), new[] { root });
+            const string dottedImports = """
+                import module foo.bar.baz from "./dotted.atto";
+                import module foo.bar from "./braced.atto";
+                import module foo from "./plain.atto";
+
+                """;
+            DottedMain(dottedImports +
+                "pub fnc main(): int { return foo.bar.baz.twice(15) + foo.bar.one() * 2 + foo.one(); }");
+            string dottedAssembly = Path.Combine(root, "DottedGenerated.dll");
+            CilEmitter.EmitLibrary(CompileDotted().Module, dottedAssembly);
+            using (var image = AssemblyDefinition.ReadAssembly(dottedAssembly))
+                Require(CfgCilTestInterpreter.Evaluate(
+                    image.MainModule.Types.Single(t => t.Name == "OresProgram")
+                        .Methods.Single(m => m.Name == "Run")) == 42,
+                    "dotted, braced and overlapping module names execute");
+            DottedMain(dottedImports + "pub fnc main(): int { return foo.bar.baz.scale(1, 2); }");
+            Reject(CompileDotted, "a dotted module keeps its private members");
+            DottedMain(dottedImports + "pub fnc main(): int { return bar.baz.twice(21); }");
+            Reject(CompileDotted, "a dotted module has no implicit short name");
+            DottedMain("import module foo.bar.baz from \"./dotted.atto\"; pub fnc main(): int { return foo.bar.twice(21); }");
+            Reject(CompileDotted, "a prefix of a dotted module is not a module");
+            DottedMain("import module foo.bar from \"./dotted.atto\"; pub fnc main(): int { return foo.bar.twice(21); }");
+            Reject(CompileDotted, "a dotted import must match the whole declared name", "does not match declared module");
+            DottedMain(dottedImports + "pub fnc main(): int { val int foo = 2; return foo.bar.one(); }");
+            Reject(CompileDotted, "a local cannot share the first component of a used module path");
+            foreach (string body in new[] { "val int foo = 2; return foo.bar.one();", "return foo.bar.one(); val int foo = 2;",
+                         "val int foo = 2; return foo + foo.ten();" })
+            {
+                bool usesPath = body.Contains("foo.bar", StringComparison.Ordinal);
+                DottedMain(dottedImports + "pub fnc main(): int { " + body + " }");
+                Reject(CompileDotted, "a local shares a module path: " + body, usesPath ? "E_MODULE_PATH_AMBIGUOUS" : "");
+            }
+            DottedMain(dottedImports + "fnc other(int foo): int { return foo.bar.one(); } pub fnc main(): int { return other(1); }");
+            Reject(CompileDotted, "a parameter shares a module path", "E_MODULE_PATH_AMBIGUOUS");
+            int RunDotted()
+            {
+                string assembly = Path.Combine(root, "DottedScopes" + Guid.NewGuid().ToString("N") + ".dll");
+                CilEmitter.EmitLibrary(CompileDotted().Module, assembly);
+                using var emitted = AssemblyDefinition.ReadAssembly(assembly);
+                return (int)CfgCilTestInterpreter.Evaluate(emitted.MainModule.Types.Single(t => t.Name == "OresProgram")
+                    .Methods.Single(m => m.Name == "Run"));
+            }
+            DottedMain(dottedImports + "fnc other(int foo): int { return foo + 1; } pub fnc main(): int { return other(39) + foo.bar.one() * 2; }");
+            Require(RunDotted() == 42, "a function that does not use the path keeps the name free");
+            DottedMain("import module foo.bar.baz as math from \"./dotted.atto\"; pub fnc main(): int { return math.twice(21); }");
+            Require(RunDotted() == 42, "an alias binds a dotted module");
+            DottedMain("import module foo.bar.baz as foo from \"./dotted.atto\"; pub fnc main(): int { return foo.twice(21); }");
+            Require(RunDotted() == 42, "an alias may equal a prefix of the name");
+            DottedMain("import module foo.bar.baz as math from \"./dotted.atto\"; pub fnc main(): int { return foo.bar.baz.twice(21); }");
+            Reject(CompileDotted, "an alias hides the declared name");
+            DottedMain("import module foo.bar.baz as math from \"./dotted.atto\"; import module foo.bar as math from \"./braced.atto\"; pub fnc main(): int { return 1; }");
+            Reject(CompileDotted, "two modules cannot share an alias", "Duplicate import binding");
+            foreach (string header in new[] { "foo.", ".foo", "foo..bar", "foo.end", "a.b.c.d.e.f.g.h.i" })
+            {
+                Write("bad.atto", "define pub module " + header + " as pub fnc one(): int { return 1; } end");
+                DottedMain("import module foo from \"./bad.atto\"; pub fnc main(): int { return 1; }");
+                Reject(CompileDotted, "malformed module name: " + header);
+            }
+            Write("bad.atto", "define pub module foo { pub fnc one(): int { return 1; } end");
+            Reject(CompileDotted, "a braced module must close with a brace");
+            Write("bad.atto", "define pub module foo as pub fnc one(): int { return 1; } }");
+            Reject(CompileDotted, "an `as` module must close with end");
+
             // std/env is staged but is NOT yet compiler-linked on .NET.
             // Reserved library roots MUST fail before consulting project files,
             // including a locally planted, same-named shadow module.

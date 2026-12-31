@@ -57,6 +57,11 @@ for case in \
   checked-i64-division-overflow:E_I64_DIVISION_OVERFLOW \
   checked-i64-division-unproven:E_I64_DIVISION_UNVERIFIED \
   checked-i64-division-min-unproven:E_I64_DIVISION_UNVERIFIED \
+  integer-div-trunc-zero:E_I64_DIVISION_BY_ZERO \
+  integer-div-trunc-overflow:E_I64_DIVISION_OVERFLOW \
+  integer-div-trunc-unproven:E_I64_DIVISION_UNVERIFIED \
+  integer-div-trunc-float-return:E_RETURN_TYPE \
+  integer-div-trunc-arity:E_PARSE \
   signed-min-underflow:E_LITERAL \
   float-result-in-int-return:E_RETURN_TYPE \
   float-result-as-int-arg:E_RETURN_TYPE \
@@ -76,7 +81,7 @@ for case in \
   }
   test ! -e artifacts/Rejected.dll || { echo "NEGATIVE_ARTIFACT_LEAK case=$name"; exit 1; }
 done
-echo "ATTO_DIRECT_CIL_NEGATIVE_PASS checks=20"
+echo "ATTO_DIRECT_CIL_NEGATIVE_PASS checks=25"
 
 # Ownership-qualified channel sends are not implemented by this direct-CIL
 # scalar compiler. Exercise actual compiler rejection and absence of an
@@ -115,13 +120,13 @@ test -x /tmp/atto-cil-nativeaot/Atto.Cil.Guest.Host
 expect_42 NATIVEAOT_GUEST /tmp/atto-cil-nativeaot/Atto.Cil.Guest.Host
 
 # Additional genuine CIL guest executions; neither calculation is in C#.
-for fixture in fixtures/cil/precedence.atto fixtures/cil/forward-call.atto fixtures/cil/signed-min-boundary.atto fixtures/cil/checked-i64-division.atto; do
+for fixture in fixtures/cil/precedence.atto fixtures/cil/forward-call.atto fixtures/cil/signed-min-boundary.atto fixtures/cil/checked-i64-division.atto fixtures/cil/integer-div-trunc.atto; do
   rm -f "$guest"
   dotnet run --no-build -c Release --project "$compiler" -- "$fixture" "$guest"
   dotnet build "$host" -c Release
   expect_42 EXTRA_CORECLR_GUEST dotnet run --no-build -c Release --project "$host"
   case "$fixture" in
-    fixtures/cil/signed-min-boundary.atto|fixtures/cil/checked-i64-division.atto)
+    fixtures/cil/signed-min-boundary.atto|fixtures/cil/checked-i64-division.atto|fixtures/cil/integer-div-trunc.atto)
       name="$(basename "$fixture" .atto)"
       artifact_dir="/tmp/atto-cil-$name-nativeaot"
       dotnet publish "$host" -c Release -r linux-x64 -p:PublishAot=true \
@@ -131,7 +136,7 @@ for fixture in fixtures/cil/precedence.atto fixtures/cil/forward-call.atto fixtu
       ;;
   esac
 done
-echo "ATTO_DIRECT_CIL_POSITIVE_PASS fixtures=5"
+echo "ATTO_DIRECT_CIL_POSITIVE_PASS fixtures=6"
 
 # Functional pipeline conformance is compiled from .atto source, not evaluated
 # in shell/C#/Python. The same produced CIL is executed under CoreCLR and,
@@ -490,3 +495,44 @@ for spec in 'f(a=4,a:2):E_NAMED_DUP' 'f(4,a=2):E_NAMED_DUP' 'f(z=4,b:2):E_NAMED_
   test ! -e "$rejected"
 done
 echo ATTO_DIRECT_CIL_NAMED_CALL_GUEST_PASS
+
+# Build every grouped guest with a fresh host so an earlier AttoGuest.dll
+# cannot satisfy a later case through incremental MSBuild output reuse.
+(
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  fixtures=fixtures/grouped-impl-v1
+  for id in class-local struct-grouped; do
+    root="$work/$id"
+    mkdir -p "$root/artifacts" "$root/tests/Atto.Cil.Guest.Host"
+    cp "$host" tests/Atto.Cil.Guest.Host/Program.cs "$root/tests/Atto.Cil.Guest.Host/"
+    project="$root/$host"
+    expected=42
+    if [[ "$id" == struct-grouped ]]; then expected=73; fi
+    sed "s/42/$expected/g" "$fixtures/$id.atto" >"$root/input.atto"
+    dll="$root/artifacts/AttoGuest.dll"
+    dotnet run --no-build -c Release --project "$compiler" -- "$root/input.atto" "$dll"
+    test -s "$dll"
+    dotnet publish "$project" -c Release -r linux-x64 -p:PublishAot=true --self-contained true -o "$root/native"
+    app="$root/native/Atto.Cil.Guest.Host"
+    test -x "$app"
+    file "$app" | grep -F ELF
+    status=0
+    timeout 30 "$app" >"$root/out" 2>"$root/err" || status=$?
+    test "$status" -eq "$expected"
+    test ! -s "$root/out" && test ! -s "$root/err" || exit 1
+    echo "GROUPED_CIL_NATIVE_PASS id=$id exit=$status"
+  done
+  sed 's/reading();/missing();/' "$fixtures/struct-grouped.atto" >"$work/wrong-call.atto"
+  sed 's/42/9223372036854775808/' "$fixtures/class-local.atto" >"$work/overflow.atto"
+  for pair in missing-owner:E_PARSE duplicate-block:E_PARSE wrong-call:E_PARSE overflow:E_IMPL_INTEGER; do
+    id="${pair%:*}"
+    input="$fixtures/$id.atto"
+    if [[ -f "$work/$id.atto" ]]; then input="$work/$id.atto"; fi
+    status=0
+    dotnet run --no-build -c Release --project "$compiler" -- "$input" "$work/$id.dll" 2>"$work/$id.err" || status=$?
+    test "$status" -eq 2
+    grep -F "${pair#*:}:" "$work/$id.err"
+    test ! -e "$work/$id.dll"
+  done
+)
