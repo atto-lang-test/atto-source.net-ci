@@ -17,6 +17,9 @@ REPO = Path(__file__).resolve().parents[1]
 PROGRAMS = REPO / "contracts/mail-actors-v1"
 # name: (exit code, lines in order, or a set when actors may interleave)
 EXPECTED = {
+    "request-failed-turn-send": (2, ["sink got 4"]),
+    "stage-failed-turn-send": (0, {"a", "sink got a"}),
+    "failed-turn-send": (0, ["room for 512", "sink got 5", "sink got 6", "sink got 7", "seen 3"]),
     "attached-state": (0, ["1", "3"]),
     "bounded-mailbox": (0, ["refused some"]),
     "critical-read-write": (0, {"5", "7"}),
@@ -35,6 +38,7 @@ EXPECTED = {
     "supervised-children": (0, ["360"] + ["leaf stops"] * 8 + ["root stops", "tally stops"]),
     "text-state": (0, ["ab", "abcdefghijklmnopqrstuvwxyz0123456789-é", "abcdefghijklmnopqrstuvwxyz0123456789-é"]),
 }
+STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
     "actor-message-mismatch": "TYPE", "actor-ref-state-access": "PRIVATE", "bare-receive-type": "",
     "critical-read-mutation": "OWNERSHIP", "critical-state-escape": "STATE", "critical-suspension": "STATE",
@@ -92,7 +96,7 @@ def main():
 
         def check(name):
             code, lines = EXPECTED[name]
-            result = subprocess.run(launch + [name], capture_output=True, text=True, timeout=60)
+            result = subprocess.run(launch + [name], input=STDIN.get(name, ""), capture_output=True, text=True, timeout=60)
             actual = result.stdout.splitlines()
             matches = set(actual) == lines if isinstance(lines, set) else actual == lines
             assert result.returncode == code and matches, f"{name}: exit {result.returncode}\n{result.stdout}\n{result.stderr}"

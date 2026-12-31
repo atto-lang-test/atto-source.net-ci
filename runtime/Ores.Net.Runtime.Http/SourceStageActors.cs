@@ -255,6 +255,7 @@ public sealed class SourceStageActorRef
                 catch (Exception error) { failure = error; }
                 if (failure is GuestPanicSignal or GuestRaiseSignal)
                     throw failure;
+                if (failure is not null) actor.DiscardHostSends();
                 actor.StageHostReply(() => Settle(invocation, failure),
                     () => Settle(invocation, new InvalidOperationException("Stage receive failed validation")));
             }
@@ -273,6 +274,8 @@ public sealed class SourceStageActorRef
         }
         catch (Exception failure)
         {
+            // The stage survives an ordinary failure, but this turn failed.
+            actor.DiscardHostSends();
             actor.StageHostReply(() => Settle(invocation, failure),
                 () => Settle(invocation, failure));
         }

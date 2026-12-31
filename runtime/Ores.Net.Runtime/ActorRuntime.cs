@@ -115,6 +115,7 @@ public sealed class ActorContext
     private bool _guestFrameFaulted;
     private Action? _commitHostReply;
     private Action? _discardHostReply;
+    private List<(Action Commit, Action Discard)>? _hostSends;
     private readonly ActorIoEnvelope _io;
     private int _ioInputRecordsRead;
 
@@ -186,6 +187,28 @@ public sealed class ActorContext
             throw new InvalidOperationException("Unary reply already staged");
         _commitHostReply = commit;
         _discardHostReply = discard;
+    }
+
+    // Outbound mail of this turn. The target has already reserved room; the
+    // message is published, in send order, only when the turn succeeds.
+    internal void StageHostSend(Action commit, Action discard)
+    {
+        ValidateActiveTurn();
+        (_hostSends ??= []).Add((commit, discard));
+    }
+
+    internal void CommitHostSends()
+    {
+        if (_hostSends is not { } sends) return;
+        _hostSends = null;
+        foreach (var (commit, _) in sends) commit();
+    }
+
+    internal void DiscardHostSends()
+    {
+        if (_hostSends is not { } sends) return;
+        _hostSends = null;
+        foreach (var (_, discard) in sends) discard();
     }
 
     // A cooperative continuation is committed by the same physical-turn
@@ -441,6 +464,12 @@ public sealed class ActorRuntime : IDisposable
 {
     [ThreadStatic]
     private static ActorRuntime? s_currentRuntime;
+
+    // The physical turn running on this carrier. Work offloaded from a turn
+    // has another carrier and sees none.
+    [ThreadStatic]
+    private static ActorContext? s_currentTurn;
+    internal static ActorContext? CurrentTurn => s_currentTurn;
 
     // ExecutionContext flows into Task.Run and other managed offloads,
     // unlike ThreadStatic. Keep the actor-origin marker in captured tasks
@@ -1265,6 +1294,7 @@ public sealed class ActorRuntime : IDisposable
                         context = new ActorContext(
                             cell.Reference, cell.Kind, cell.Arena, turn, execution,
                             cell.Io);
+                        s_currentTurn = context;
                         try
                         {
                             if (ioReadyTurn)
@@ -1283,8 +1313,15 @@ public sealed class ActorRuntime : IDisposable
                             // even if the handler caught it (#409 guest frame gate).
                             context.ValidateGuestFrameExit();
                         }
-                        finally { execution.Stack.Complete(turn); }
+                        finally
+                        {
+                            s_currentTurn = null;
+                            execution.Stack.Complete(turn);
+                        }
                     }
+                    // A successful turn publishes its sends even when a stop
+                    // is pending, and before a reply can wake its requester.
+                    context.CommitHostSends();
                     if (context.HasStagedHostReply)
                     {
                         // The cell gate arbitrates STOP versus logical commit,
@@ -1299,6 +1336,7 @@ public sealed class ActorRuntime : IDisposable
                 }
                 catch (Exception)
                 {
+                    context?.DiscardHostSends();
                     context?.DiscardHostReply();
                     Interlocked.Increment(ref _faultedTurns);
                     lock (cell.Gate)

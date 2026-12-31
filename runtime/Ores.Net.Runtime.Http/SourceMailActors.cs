@@ -92,6 +92,9 @@ public sealed class SourceMailActorRef
     private object[]? _stored;
     private bool _pumpPosted, _stopRequested;
     private readonly Queue<long> _failures = [];
+    // Turn-confined: sends of the running turn. Each target already counts
+    // them, so room is reserved; they are published when the turn commits.
+    private readonly List<(SourceMailActorRef Target, long Sequence, byte[] Bytes)> _outbox = [];
     private ActorRef _actor;
     private SourceMailActorBehavior? _behavior;
     private Exception? _failure;
@@ -163,12 +166,18 @@ public sealed class SourceMailActorRef
             else _objects.Add(sequence, message);
             // Count before publication: the actor may finish at once.
             _quiescence.Add();
-            try { _runtime.PostHostMessage(_actor, bytes); }
-            catch (InvalidOperationException)
+            if (Current is { } sender) sender._outbox.Add((this, sequence, bytes));
+            else if (ActorRuntime.CurrentTurn is { } turn)
+                turn.StageHostSend(() => PublishReserved(sequence, bytes), () => DiscardReserved(sequence));
+            else
             {
-                _objects.Remove(sequence);
-                _quiescence.Release();
-                return Refuse(1, "FULL: mailbox of actor " + _name + " cannot admit the message");
+                try { _runtime.PostHostMessage(_actor, bytes); }
+                catch (InvalidOperationException)
+                {
+                    _objects.Remove(sequence);
+                    _quiescence.Release();
+                    return Refuse(1, "FULL: mailbox of actor " + _name + " cannot admit the message");
+                }
             }
             ++_nextSequence; ++_queued; ++_outstanding;
             return SourceOperation<SourceSendAck, SourceSendError>.Success(new SourceSendAck(sequence));
@@ -177,6 +186,49 @@ public sealed class SourceMailActorRef
 
     private static SourceOperation<SourceSendAck, SourceSendError> Refuse(long code, string message) =>
         SourceOperation<SourceSendAck, SourceSendError>.Failure(new SourceSendError(code, message));
+
+    private void PublishReserved(long sequence, byte[] bytes)
+    {
+        lock (_gate)
+        {
+            if (_ended) return;
+            try { _runtime.PostHostMessage(_actor, bytes); }
+            catch (InvalidOperationException) when ((Token)bytes[0] == Token.Text)
+            {
+                // Text beyond the mailbox's byte budget waits beside it.
+                _objects.Add(sequence, Encoding.UTF8.GetString(bytes.AsSpan(9)));
+                byte[] token = bytes[..9];
+                token[0] = (byte)Token.Object;
+                _runtime.PostHostMessage(_actor, token);
+            }
+        }
+    }
+
+    private void DiscardReserved(long sequence)
+    {
+        lock (_gate)
+        {
+            if (_ended) return;
+            _objects.Remove(sequence);
+            --_queued;
+            if (--_outstanding == 0 && _stopping) PostStopLocked();
+        }
+        _quiescence.Release();
+    }
+
+    // State and outbound mail commit together, or neither does.
+    private void CommitTurn()
+    {
+        _behavior?.State?.Commit();
+        foreach (var (target, sequence, bytes) in _outbox) target.PublishReserved(sequence, bytes);
+        _outbox.Clear();
+    }
+
+    private void DiscardOutbox()
+    {
+        foreach (var (target, sequence, _) in _outbox) target.DiscardReserved(sequence);
+        _outbox.Clear();
+    }
 
     /// <summary>Graceful: closes admission, lets accepted messages finish, then
     /// runs tear_down on the actor's own turn.</summary>
@@ -312,7 +364,7 @@ public sealed class SourceMailActorRef
         {
             frame.Retired = true;
             if (_holder == frame) _holder = null;
-            _behavior?.State?.Commit();
+            CommitTurn();
             if (frame.Completed is { } completed)
             {
                 _exclusive = null;
@@ -325,13 +377,14 @@ public sealed class SourceMailActorRef
             }
         }
         // An explicit suspension is a commit point; held output is not.
-        else if (_holder != frame) _behavior?.State?.Commit();
+        else if (_holder != frame) CommitTurn();
         SchedulePump();
     }
 
     private void FailHook(ActorContext context, Frame frame, Exception failure)
     {
         // A failed start settles READY and DONE; it is never restarted.
+        DiscardOutbox();
         _failure = failure;
         frame.Retired = true;
         _ready.TrySetException(new SourceActorFailureException("actor " + _name + " failed to start: " + failure.Message, failure));
@@ -371,6 +424,7 @@ public sealed class SourceMailActorRef
     // abandoned. Messages that never started stay queued for the next one.
     private void Fail(ActorContext context, Exception failure)
     {
+        DiscardOutbox();
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         while (_failures.TryPeek(out long oldest) && now - oldest > RestartWindow) _failures.Dequeue();
         _failures.Enqueue(now);
@@ -400,6 +454,7 @@ public sealed class SourceMailActorRef
 
     private void End(ActorContext context)
     {
+        DiscardOutbox();
         int abandoned;
         lock (_gate)
         {
@@ -432,6 +487,7 @@ public sealed class SourceMailActorRef
             _ended = _stopping = true;
         }
         if (abandoned != 0) _quiescence.Release(abandoned);
+        DiscardOutbox();
         fault ??= _failure;
         _ready.TrySetException(fault ?? new InvalidOperationException("Actor " + _name + " ended before it was ready"));
         _ = _ready.Task.Exception;
