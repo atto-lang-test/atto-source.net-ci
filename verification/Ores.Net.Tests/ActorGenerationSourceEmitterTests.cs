@@ -36,8 +36,8 @@ internal static class ActorGenerationSourceEmitterTests
         var older = OresParser.InspectSynchronousActorIncrement(File.ReadAllText(Path.Combine(root, "counter-v2.atto")));
         var image = ActorGenerationSourceEmitter.EmitImageCSharp(older, upgradeFrom: ir);
         if (!image.Contains("""
-            "atto.net.actor.image.v1\natto.actor.state.v1|Counter|0:count:int:mut|1:steps:int:mut|\n999,1000\natto.actor.protocol.v1|Counter|on_message()->int\natto.actor.control.v1|
-            """, StringComparison.Ordinal) || !image.Contains("host->AddInt64(turn, 1, 1L, reply)", StringComparison.Ordinal))
+            "atto.net.actor.image.v1\natto.actor.state.v1|Counter|0:count:int:mut|1:steps:int:mut|\n999,1000\ncount,steps\natto.actor.protocol.v1|Counter|on_message()->int\natto.actor.control.v1|
+            """, StringComparison.Ordinal) || !image.Contains("long f1 = Int64.Add(state[1], 1L);", StringComparison.Ordinal))
             throw new Exception("actor image source does not describe its version");
         Throws<FormatException>(() => ActorGenerationSourceEmitter.EmitImageCSharp(ir, upgradeFrom: older), "an image that drops a field");
         ActorGenerationUpgradeChecks.Run();

@@ -15,6 +15,7 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 probe=verification/Ores.Net.ActorImageProbe
 fixtures=verification/fixtures/actor-upgrade-v1
+migrations=verification/fixtures/actor-migration-v1
 
 # One after the other: both write the runtime library's build output.
 dotnet publish "$probe" -c Release -r "$rid" -o "$work/native" --nologo -v q
@@ -33,6 +34,11 @@ build "$fixtures/counter-v2.atto" "$images/v2" --upgrade-from "$fixtures/counter
 build "$fixtures/counter-v3.atto" "$images/v3" --upgrade-from "$fixtures/counter-v2.atto" & pids+=($!)
 build "$work/max.atto" "$images/max" & pids+=($!)
 build "$fixtures/counter-v1.atto" "$work/again/other-name" & pids+=($!)
+build "$migrations/v1.atto" "$images/m1" & pids+=($!)
+build "$migrations/v2.atto" "$images/m2" --upgrade-from "$migrations/v1.atto" & pids+=($!)
+build "$migrations/v3-one-way.atto" "$images/m3" --upgrade-from "$migrations/v1.atto" & pids+=($!)
+build "$migrations/v5-on-start.atto" "$images/m5" --upgrade-from "$migrations/v2.atto" & pids+=($!)
+build verification/fixtures/actor-image-v1/arithmetic.atto "$images/arithmetic" & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 cmp "$images/v1" "$work/again/other-name" # the same source gives the same bytes
 if build "$fixtures/counter-v1.atto" "$images/dropped" --upgrade-from "$fixtures/counter-v2.atto" 2>"$work/refusal"; then
@@ -41,13 +47,21 @@ fi
 grep -q "E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'steps'" "$work/refusal"
 
 # Files the loader must refuse.
-fake() { # NAME DESCRIPTION
-  printf '#include <stdint.h>\nconst char *atto_net_actor_image_describe_v1(int64_t *n) { static const char s[] = "%s"; *n = sizeof s - 1; return s; }\nint atto_net_actor_image_receive_v1(void) { return 1; }\n' "$2" |
-    cc -shared -fPIC -x c - -o "$images/$1"
+fake() { # NAME LINE...
+  local name=$1 text
+  shift
+  text="$(printf '%s\\n' "$@")"
+  cc -shared -fPIC -x c - -o "$images/$name" <<C
+#include <stdint.h>
+const char *atto_net_actor_image_describe_v1(int64_t *n) { static const char s[] = "${text%\\n}"; *n = sizeof s - 1; return s; }
+int atto_net_actor_image_receive_v1(void) { return 1; }
+int atto_net_actor_image_migrate_v1(void) { return 1; }
+C
 }
-rest='atto.actor.protocol.v1|Counter|on_message()->int\ncontrol'
-fake newer "atto.net.actor.image.v2\\natto.actor.state.v1|Counter|0:count:int:mut|\\n5\\n$rest"
-fake bad-default "atto.net.actor.image.v1\\natto.actor.state.v1|Counter|0:count:int:mut|\\ntrue\\n$rest"
+state='atto.actor.state.v1|Counter|0:count:int:mut|'
+fake newer atto.net.actor.image.v2 "$state" 5 count protocol control
+fake bad-default atto.net.actor.image.v1 "$state" true count protocol control
+fake bad-block atto.net.actor.image.v1 "$state" 5 count protocol control 'upgrade|old|other'
 echo 'int unused;' | cc -shared -fPIC -x c - -o "$images/empty-library"
 echo 'not a library' >"$images/text"
 head -c 1000 "$images/v1" >"$images/cut"

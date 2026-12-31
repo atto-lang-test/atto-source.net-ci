@@ -65,7 +65,7 @@ internal static class ActorMigrationBlockChecks
             Equal(expected, Route.Upgrade(to).Status, label);
     }
 
-    private static readonly ActorCodeGenerationV1 V1 = Counter_M1.Generation, V2 = Counter_M2.Generation,
+    private static ActorCodeGenerationV1 V1 = Counter_M1.Generation, V2 = Counter_M2.Generation,
         V3 = Counter_M3.Generation, V5 = Counter_M5.Generation;
 
     private static void ModelAndBack()
@@ -196,6 +196,13 @@ internal static class ActorMigrationBlockChecks
             cohort.Enqueue(key, 1);
             Equal(Reply(total + 1, 2, Canary(key) ? 5 : 7), cohort.Dispatch(key), "back on v1 with its state");
         }
+    }
+
+    /// <summary>The same checks on other builds of the four versions.</summary>
+    public static void Run(ActorCodeGenerationV1 v1, ActorCodeGenerationV1 v2, ActorCodeGenerationV1 v3, ActorCodeGenerationV1 v5)
+    {
+        (V1, V2, V3, V5) = (v1, v2, v3, v5);
+        Run();
     }
 
     public static void Run()

@@ -610,9 +610,12 @@ try
             throw new ArgumentException("Actor image output requires a .cs file");
         if (args.Length == 6 && !string.Equals(Path.GetExtension(args[5]), ".atto", StringComparison.Ordinal))
             throw new ArgumentException("--upgrade-from requires an .atto source");
-        WriteAtomicSource(args[3], ActorGenerationSourceEmitter.EmitImageCSharp(
-            OresParser.InspectSynchronousActorIncrement(source),
-            args.Length == 6 ? OresParser.InspectSynchronousActorIncrement(ReadBoundedSource(args[5])) : null));
+        var older = args.Length == 6 ? ReadBoundedSource(args[5]) : null;
+        WriteAtomicSource(args[3], OresParser.IsScalarActor(source)
+            ? ActorGenerationSourceEmitter.EmitImageCSharp(OresParser.InspectScalarActor(source),
+                older is null ? null : OresParser.InspectScalarActor(older))
+            : ActorGenerationSourceEmitter.EmitImageCSharp(OresParser.InspectSynchronousActorIncrement(source),
+                older is null ? null : OresParser.InspectSynchronousActorIncrement(older)));
         Console.WriteLine($"Emitted actor image C#: {Path.GetFullPath(args[3])}");
         return 0;
     }

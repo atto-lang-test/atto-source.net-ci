@@ -40,10 +40,11 @@ case "${ORESNET:-}" in
 esac
 "${oresnet[@]}" emit-actor-image-csharp "$source" --out "$work/Actor.cs" "$@" >&2
 
+# Expected warnings: an actor without arithmetic, and one that compares a field with itself.
 # Fixed names, because the compilers and the linker record them in their output.
 cp "$root/native/actor-image/System.cs" "$root/native/actor-image/runtime-stubs.c" "$work/"
 cd "$work"
-dotnet "$csc" -nologo -noconfig -nostdlib -unsafe -optimize -target:library -deterministic \
+dotnet "$csc" -nologo -noconfig -nostdlib -unsafe -nowarn:CS0219,CS1718 -optimize -target:library -deterministic \
   -pathmap:"$PWD=/image" -runtimemetadataversion:v4.0.30319 -out:image.dll System.cs Actor.cs >&2
 "$ilc" image.dll --systemmodule image --nativelib -O --noscan -o image.o \
   --exportsfile exports.txt --export-unmanaged-entrypoints --generateunmanagedentrypoints:image >&2

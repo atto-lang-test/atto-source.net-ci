@@ -88,20 +88,11 @@ public static class ActorGenerationSourceEmitter
     public static string EmitCSharp(VerifiedScalarActor actor, string label, VerifiedScalarActor? upgradeFrom = null)
     {
         ArgumentNullException.ThrowIfNull(actor);
-        if (upgradeFrom is not null && ActorUpgradeCheckV1.Refusals(upgradeFrom, actor) is { Count: > 0 } refusals)
-            throw new FormatException(string.Join('\n', refusals));
         if (!IsLabel(label))
             throw new ArgumentException("version label must be 1..32 ASCII letters, digits or '_'", nameof(label));
-        if (actor.Reply is null)
-            throw new NotSupportedException("hosted dispatch returns the reply, so receive must end with self.send(...)");
-
+        var (state, layout, protocol, control, _) = Plan(actor, upgradeFrom);
         var name = actor.ActorName;
         var count = actor.Fields.Count;
-        var state = ActorUpgradeCheckV1.StateDescriptor(actor);
-        var layout = $"{name}|{Invariant(count)}:{new string('I', count)}";
-        var protocol = $"atto.actor.protocol.v1|{name}|on_message(int)->void";
-        var control = $"atto.actor.control.v1|parent=runtime-root|child={name}"
-            + "|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation";
         static string Names(IEnumerable<string> names) => string.Join(", ", names.Select(n => '"' + n + '"'));
 
         // Locals hold the state until the reply exists, so a turn that fails stores nothing.
@@ -109,7 +100,7 @@ public static class ActorGenerationSourceEmitter
             .Append("        long mail = scope.Mail;\n");
         for (var i = 0; i < count; i++) code.Append($"        long f{Invariant(i)} = scope.ReadInt64({Invariant(i)});\n");
         foreach (var (field, value) in actor.Receive) code.Append($"        f{Invariant(field)} = {value.Emit()};\n");
-        code.Append($"        long reply = {actor.Reply.Emit()};\n");
+        code.Append($"        long reply = {actor.Reply!.Emit()};\n");
         foreach (var field in actor.Receive.Select(write => write.Field).Distinct().Order())
             code.Append($"        scope.WriteInt64({Invariant(field)}, f{Invariant(field)});\n");
         code.Append("        return reply;\n    }\n");
@@ -176,9 +167,56 @@ public static class ActorGenerationSourceEmitter
     public static string EmitImageCSharp(VerifiedActorIncrement method, VerifiedActorIncrement? upgradeFrom = null)
     {
         ArgumentNullException.ThrowIfNull(method);
-        var plan = Plan(method, upgradeFrom);
+        var field = Invariant(method.FieldIndex);
+        return EmitImage(Plan(method, upgradeFrom), method.Schema.Fields.Select(f => f.Name), [], $"""
+                    long f{field} = Int64.Add(state[{field}], {Invariant(method.Delta)}L);
+                    long answer = f{field};
+
+            """, [method.FieldIndex], "");
+    }
+
+    /// <summary>As above, for an actor of the scalar profile.</summary>
+    public static string EmitImageCSharp(VerifiedScalarActor actor, VerifiedScalarActor? upgradeFrom = null)
+    {
+        ArgumentNullException.ThrowIfNull(actor);
+        var plan = Plan(actor, upgradeFrom);
+        static string Load(string from, int count) => string.Concat(Enumerable.Range(0, count)
+            .Select(i => $"        long f{Invariant(i)} = {from}[{Invariant(i)}];\n"));
+
+        var receive = new StringBuilder(Load("state", actor.Fields.Count));
+        foreach (var (field, value) in actor.Receive) receive.Append($"        f{Invariant(field)} = {value.Emit()};\n");
+        receive.Append($"        long answer = {actor.Reply!.Emit()};\n");
+
+        var own = string.Join(',', actor.Fields.Select(field => field.Name));
+        var blocks = new List<string>();
+        var migrate = new StringBuilder();
+        foreach (var block in actor.Blocks)
+        {
+            var header = string.Join(',', block.Header);
+            migrate.Append($"        if (block == {Invariant(blocks.Count)})\n        {{\n")
+                .Append(Load("from", block.Reverse ? actor.Fields.Count : block.Header.Count));
+            for (var i = 0; i < block.Values.Count; i++) migrate.Append($"        to[{Invariant(i)}] = {block.Values[i].Emit()};\n");
+            migrate.Append("        return Int64.Failure;\n        }\n");
+            blocks.Add(block.Reverse ? $"downgrade|{own}|{header}" : $"upgrade|{header}|{own}");
+        }
+        return EmitImage(plan, actor.Fields.Select(field => field.Name).Where(actor.Literals.Contains), blocks,
+            receive.ToString(), actor.Receive.Select(write => write.Field).Distinct().Order(), migrate.ToString());
+    }
+
+    /// <summary>
+    /// Both functions are pure: state words and mail in, state words and reply
+    /// out. <c>Int64</c> is a local that shadows the type the linked-in output
+    /// uses, so expressions are the same text in both. It remembers the first
+    /// failure, because an image has no exceptions.
+    /// </summary>
+    private static string EmitImage(ActorPlan plan, IEnumerable<string> literals, IEnumerable<string> blocks,
+        string receive, IEnumerable<int> written, string migrate)
+    {
+        var description = string.Join("\\n", [ActorImageV1.Header, plan.State, plan.Defaults,
+            string.Join(',', literals), plan.Protocol, plan.Control, .. blocks]);
+        var store = string.Concat(written.Select(i => $"        state[{Invariant(i)}] = f{Invariant(i)};\n"));
         return $$"""
-            // Generated from verified isolated actor IR, for scripts/build-actor-image.sh.
+            // Generated from a verified .atto actor, for scripts/build-actor-image.sh.
             using System.Runtime.InteropServices;
             namespace Atto.Generated;
             public static unsafe class ActorImage
@@ -186,15 +224,28 @@ public static class ActorGenerationSourceEmitter
                 [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.DescribeSymbol}}")]
                 public static byte* Describe(long* length)
                 {
-                    var text = "{{ActorImageV1.Header}}\n{{plan.State}}\n{{plan.Defaults}}\n{{plan.Protocol}}\n{{plan.Control}}"u8;
+                    var text = "{{description}}"u8;
                     *length = text.Length;
                     return text.Pointer;
                 }
 
                 [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.ReceiveSymbol}}")]
-                public static int Receive(AttoActorHost* host, void* turn, long* reply)
+                public static int Receive(long* state, long mail, long* reply)
                 {
-                    return host->AddInt64(turn, {{Invariant(method.FieldIndex)}}, {{Invariant(method.Delta)}}L, reply);
+                    var Int64 = new CheckedInt64();
+            {{receive.TrimEnd('\n')}}
+                    if (Int64.Failure != 0) return Int64.Failure;
+            {{store.TrimEnd('\n')}}
+                    *reply = answer;
+                    return 0;
+                }
+
+                [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.MigrateSymbol}}")]
+                public static int Migrate(long block, long* from, long* to)
+                {
+                    var Int64 = new CheckedInt64();
+            {{migrate.TrimEnd('\n')}}
+                    return CheckedInt64.NoSuchBlock;
                 }
             }
 
@@ -223,6 +274,22 @@ public static class ActorGenerationSourceEmitter
                 + "|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation",
             string.Join(',', schema.Fields.Select(f => f.Kind == ActorStateFieldKind.Int64
                 ? Invariant(f.Int64Default) : f.BooleanDefault ? "true" : "false")));
+    }
+
+    private static ActorPlan Plan(VerifiedScalarActor actor, VerifiedScalarActor? upgradeFrom)
+    {
+        if (upgradeFrom is not null && ActorUpgradeCheckV1.Refusals(upgradeFrom, actor) is { Count: > 0 } refusals)
+            throw new FormatException(string.Join('\n', refusals));
+        if (actor.Reply is null)
+            throw new NotSupportedException("hosted dispatch returns the reply, so receive must end with self.send(...)");
+        var (name, count) = (actor.ActorName, actor.Fields.Count);
+        return new ActorPlan(
+            ActorUpgradeCheckV1.StateDescriptor(actor),
+            $"{name}|{Invariant(count)}:{new string('I', count)}",
+            $"atto.actor.protocol.v1|{name}|on_message(int)->void",
+            $"atto.actor.control.v1|parent=runtime-root|child={name}"
+                + "|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation",
+            string.Join(',', actor.Initial.Select(Invariant)));
     }
 
     private static bool IsLabel(string label) => label is { Length: >= 1 and <= 32 } &&

@@ -34,18 +34,21 @@ An ordinary NativeAOT library was not used because each one carries a complete
 .NET runtime with its own threads and cannot be unloaded. Loading .NET
 assemblies was not used because it needs a JIT.
 
-An image exports two C functions:
+An image exports three C functions:
 
 | Function | Purpose |
 |---|---|
-| `atto_net_actor_image_describe_v1` | the version's state, defaults, message protocol and supervisor contract |
+| `atto_net_actor_image_describe_v1` | the version's state, defaults, message protocol, supervisor contract and migration blocks |
 | `atto_net_actor_image_receive_v1` | handle one message |
+| `atto_net_actor_image_migrate_v1` | run one `upgrade from` or `downgrade to` block |
 
-The program passes `receive` a table of functions for that one turn. An image
-can change actor state only through that table, and those functions make the
-same checks as code linked into the program. The table has one function today,
-`AddInt64`. Any change to the table or the description needs a new version name
-in the description's first line, so that an older program refuses the image.
+The last two are pure. The program copies the actor's state in, and stores what
+comes back through the same checks as code linked into it. The image has nothing
+to call back into. If its arithmetic fails, it returns a status, the program
+throws the same type of exception as linked-in code, and nothing is stored.
+
+A change to these functions or to the description needs a new version name in
+the description's first line, so that an older program refuses the image.
 
 ## Trust
 
@@ -66,11 +69,13 @@ unload, so code cannot disappear under a live actor.
   library synchronously. Security software may scan a new library first, which
   took over two seconds on one busy Mac. Await `LoadAsync` before you
   touch any actor, and do not call it from an actor's turn.
-- The actor profile is the one hosted dispatch supports now: one method without
-  parameters that adds one to an `int` field, and `int` and `bool` state.
+- The actor profiles are the two that hosted dispatch supports now: an isolated
+  actor whose one method adds one to an `int` field, and an actor with `int`
+  state that receives `ActorMail<int>` and may have migration blocks.
 - Linux and macOS only. Build the image on the same system and processor type as
   the program.
 - There is no operator command yet that tells a running program to load an image.
 
-`bash ci/test-actor-image.sh` builds images from the three `Counter` versions and
-upgrades live actors with them, on the CLR and in a NativeAOT program.
+`bash ci/test-actor-image.sh` builds images from the `Counter` versions that the
+linked-in tests use, and runs those same tests on the loaded images, on the CLR
+and in a NativeAOT program.

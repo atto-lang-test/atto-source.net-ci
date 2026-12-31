@@ -1,7 +1,5 @@
 using System.Buffers.Binary;
 using System.Globalization;
-using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,9 +13,9 @@ namespace Ores.Net.Runtime.Deploy;
 /// without a JIT.
 ///
 /// <para>The image has no .NET runtime, garbage collector or thread of its
-/// own. It never sees a managed reference: it changes actor state only through
-/// the host functions it is handed for one turn, which run the same checks as
-/// code linked into the program.</para>
+/// own, and it cannot call back into the program. Its functions are pure: the
+/// program copies the actor's state in, and stores what comes back through the
+/// same checks as code linked into it.</para>
 ///
 /// <para>The SHA-256 the operator names proves which image it is, not that it
 /// is safe. An image is trusted code with the authority of the process. Tenant
@@ -30,38 +28,34 @@ namespace Ores.Net.Runtime.Deploy;
 /// </summary>
 public sealed class ActorImageV1
 {
-    /// <summary>First line of an image's description. It names the whole contract, host functions included.</summary>
+    /// <summary>First line of an image's description. It names the whole contract.</summary>
     public const string Header = "atto.net.actor.image.v1";
-    /// <summary><c>const char *(int64_t *length)</c>: header, state, defaults, protocol, control; one line each.</summary>
+    /// <summary>
+    /// <c>const char *(int64_t *length)</c>. One line each: header, state,
+    /// defaults, fields a live actor may start from their default, protocol,
+    /// control, then <c>upgrade|from fields|to fields</c> or
+    /// <c>downgrade|from fields|to fields</c> for every migration block.
+    /// </summary>
     public const string DescribeSymbol = "atto_net_actor_image_describe_v1";
-    /// <summary><c>int (const Host *host, void *turn, int64_t *reply)</c>: receive one message; 0 is success.</summary>
+    /// <summary><c>int (int64_t *state, int64_t mail, int64_t *reply)</c>: one message; see <see cref="Check"/>.</summary>
     public const string ReceiveSymbol = "atto_net_actor_image_receive_v1";
+    /// <summary><c>int (int64_t block, const int64_t *from, int64_t *to)</c>: run one migration block.</summary>
+    public const string MigrateSymbol = "atto_net_actor_image_migrate_v1";
 
     private const int MaxBytes = 16 << 20;
     private const int MaxDescription = 1 << 16;
     private const int MaxFields = 16;
 
-    /// <summary>Mirrors AttoActorHost in native/actor-image/System.cs.</summary>
-    private unsafe struct Host
-    {
-        public delegate* unmanaged[Cdecl]<nint, long, long, long*, int> AddInt64;
-    }
-
-    private sealed class Turn(OresVmHost.ActorDispatchScope scope)
-    {
-        public readonly OresVmHost.ActorDispatchScope Scope = scope;
-        public ExceptionDispatchInfo? Failure;
-    }
-
-    private static readonly unsafe Host* s_host = CreateHost();
-
     private readonly nint _library;
-    private readonly unsafe delegate* unmanaged[Cdecl]<Host*, nint, long*, int> _receive;
+    private readonly nint _receive;
+    private readonly nint _migrate;
+    private bool[] _isInt = [];
 
-    private unsafe ActorImageV1(nint library, nint receive)
+    private ActorImageV1(nint library, nint receive, nint migrate)
     {
         _library = library;
-        _receive = (delegate* unmanaged[Cdecl]<Host*, nint, long*, int>)receive;
+        _receive = receive;
+        _migrate = migrate;
     }
 
     ~ActorImageV1() => NativeLibrary.Free(_library);
@@ -93,26 +87,25 @@ public sealed class ActorImageV1
     private static unsafe ActorCodeGenerationV1 Open(nint library, string sha256)
     {
         if (!NativeLibrary.TryGetExport(library, DescribeSymbol, out var describe) ||
-            !NativeLibrary.TryGetExport(library, ReceiveSymbol, out var receive))
+            !NativeLibrary.TryGetExport(library, ReceiveSymbol, out var receive) ||
+            !NativeLibrary.TryGetExport(library, MigrateSymbol, out var migrate))
         {
             NativeLibrary.Free(library);
             throw Refused("not a v1 actor image");
         }
         // From here the finalizer frees the library, also when the image is refused.
-        var image = new ActorImageV1(library, receive);
+        var image = new ActorImageV1(library, receive, migrate);
         long length;
         var text = ((delegate* unmanaged[Cdecl]<long*, byte*>)describe)(&length);
         if (text == null || length is < 1 or > MaxDescription) throw Refused("unreadable description");
         var description = Encoding.UTF8.GetString(text, (int)length);
-        GC.KeepAlive(image);
-        return Describe(description, sha256, image.Dispatch);
+        return image.Generation(description, sha256);
     }
 
-    private static ActorCodeGenerationV1 Describe(string description, string sha256,
-        Func<OresVmHost.ActorDispatchScope, long> dispatch)
+    private ActorCodeGenerationV1 Generation(string description, string sha256)
     {
         var lines = description.Split('\n');
-        if (lines.Length != 5 || lines[0] != Header) throw Refused("unknown description");
+        if (lines.Length < 6 || lines[0] != Header) throw Refused("unknown description");
         var (state, defaults) = (lines[1].Split('|'), lines[2].Split(','));
         // atto.actor.state.v1|Name|0:field:int:mut|...|
         var count = state.Length - 3;
@@ -137,51 +130,61 @@ public sealed class ActorImageV1
             };
         }
         var layout = ActorCodeRouteV1.LayoutIdentityOf(lines[1], fields) ?? throw Refused("unreadable state");
-        return new ActorCodeGenerationV1(sha256, lines[1], layout, lines[3], lines[4], dispatch, fields, names);
+        var literals = lines[3].Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+        if (!literals.IsSubsetOf(names)) throw Refused("unreadable constant fields");
+        List<ActorStateBlockV1> upgrades = [], downgrades = [];
+        for (var i = 6; i < lines.Length; i++)
+        {
+            var parts = lines[i].Split('|');
+            if (parts.Length != 3 || parts[0] is not ("upgrade" or "downgrade")) throw Refused("unreadable migration block");
+            var (from, to, number) = (parts[1].Split(','), parts[2].Split(','), i - 6);
+            if (from.Length > MaxFields || to.Length > MaxFields || !names.SetEquals(parts[0] == "upgrade" ? to : from))
+                throw Refused("migration block does not fit the state");
+            (parts[0] == "upgrade" ? upgrades : downgrades).Add(new ActorStateBlockV1(from, to, (read, built) =>
+            {
+                if (read.Length != from.Length || built.Length != to.Length)
+                    throw new ArgumentException("migration block called with other fields");
+                Migrate(number, read, built);
+            }));
+        }
+        _isInt = Array.ConvertAll(fields, field => field.Kind == OresVmHost.ActorStateScalarKind.Int64);
+        return new ActorCodeGenerationV1(sha256, lines[1], layout, lines[4], lines[5], Dispatch, fields, literals,
+            upgrades, downgrades);
     }
 
+    // In both calls the library must outlive the call, hence KeepAlive.
     private unsafe long Dispatch(OresVmHost.ActorDispatchScope scope)
     {
-        var turn = new Turn(scope);
-        var handle = GCHandle.Alloc(turn);
-        try
-        {
-            long reply;
-            var status = _receive(s_host, GCHandle.ToIntPtr(handle), &reply);
-            // A failed host call ends the turn even if the image ignored its status.
-            turn.Failure?.Throw();
-            return status == 0 ? reply : throw new InvalidOperationException("actor image reported a failure");
-        }
-        finally
-        {
-            handle.Free();
-            GC.KeepAlive(this); // the library must outlive the call
-        }
+        Span<long> before = stackalloc long[_isInt.Length], after = stackalloc long[_isInt.Length];
+        for (var i = 0; i < before.Length; i++) before[i] = _isInt[i] ? scope.ReadInt64(i) : 0;
+        before.CopyTo(after);
+        long reply;
+        fixed (long* state = after)
+            Check(((delegate* unmanaged[Cdecl]<long*, long, long*, int>)_receive)(state, scope.Mail, &reply));
+        GC.KeepAlive(this);
+        // Reached only if the whole turn succeeded, so a turn that fails stores nothing.
+        for (var i = 0; i < before.Length; i++)
+            if (after[i] != before[i]) scope.WriteInt64(i, after[i]);
+        return reply;
     }
 
-    /// <summary>An exception must not unwind through native frames, so it waits in the turn.</summary>
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe int AddInt64(nint handle, long field, long delta, long* result)
+    private unsafe void Migrate(int block, ReadOnlySpan<long> read, Span<long> built)
     {
-        var turn = (Turn)GCHandle.FromIntPtr(handle).Target!;
-        if (turn.Failure is not null) return 1;
-        try
-        {
-            *result = turn.Scope.AddInt64(checked((int)field), delta);
-            return 0;
-        }
-        catch (Exception failure)
-        {
-            turn.Failure = ExceptionDispatchInfo.Capture(failure);
-            return 1;
-        }
+        fixed (long* from = read, to = built)
+            Check(((delegate* unmanaged[Cdecl]<long, long*, long*, int>)_migrate)(block, from, to));
+        GC.KeepAlive(this);
     }
 
-    private static unsafe Host* CreateHost()
+    /// <summary>Throw what the same code linked into the program would have thrown.</summary>
+    private static void Check(int status)
     {
-        var host = (Host*)NativeMemory.Alloc((nuint)sizeof(Host)); // lives as long as the process
-        host->AddInt64 = &AddInt64;
-        return host;
+        switch (status)
+        {
+            case 0: return;
+            case 1: throw new OverflowException("integer overflow in a loaded actor");
+            case 2: throw new DivideByZeroException("integer division by zero in a loaded actor");
+            default: throw new InvalidOperationException($"loaded actor failed with status {status}");
+        }
     }
 
     private static async Task<byte[]> ReadBoundedAsync(string path, CancellationToken cancellation)
