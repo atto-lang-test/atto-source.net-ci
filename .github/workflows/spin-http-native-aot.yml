@@ -10,6 +10,7 @@ on:
       - 'verification/Ores.Net.HttpGuest/**'
       - 'verification/verify-http-actors-native-aot.sh'
       - 'verification/verify-owned-nominal-native-aot.py'
+      - 'verification/verify-source-stdout-native-aot.py'
       - 'compiler/Ores.Net.Compiler/**'
       - 'compiler/Ores.Net.Compiler.Core/**'
       - 'verification/Ores.Net.Tests/**'
@@ -65,6 +66,9 @@ jobs:
         run: |
           bash verification/verify-http-actors-native-aot.sh '${{ matrix.rid }}'
           python verification/verify-owned-nominal-native-aot.py '${{ matrix.rid }}'
+          if [ '${{ runner.os }}' = Linux ]; then
+            python verification/verify-source-stdout-native-aot.py '${{ matrix.rid }}' --out "$RUNNER_TEMP/source-stdout"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: spin-http-host-${{ matrix.rid }}

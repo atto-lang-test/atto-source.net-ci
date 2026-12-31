@@ -20,11 +20,13 @@ internal static partial class SourceHttpRegressionProbe
         Console.WriteLine("ATTO_NET_SOURCE_PARKED_READERS_RESUME_PASS");
         await RefusedRequestStillAnswers();
         Console.WriteLine("ATTO_NET_HTTP_REFUSED_REQUEST_RESPONSE_PASS");
-        await RunChild("accept");
-        Console.WriteLine("ATTO_NET_HTTP_ACCEPT_RECOVERY_PASS");
         await using (var origin = new Origin())
             await RunChild("client", $"--allow-net-connect=127.0.0.1:{origin.Port}");
         Console.WriteLine("ATTO_NET_HTTP_CLIENT_LIMITS_PASS");
+        // Descriptor limits and source file reads are POSIX-only.
+        if (OperatingSystem.IsWindows()) return;
+        await RunChild("accept");
+        Console.WriteLine("ATTO_NET_HTTP_ACCEPT_RECOVERY_PASS");
         await ExactFileGrants();
         Console.WriteLine("ATTO_NET_SOURCE_READ_NOFOLLOW_PASS");
     }
