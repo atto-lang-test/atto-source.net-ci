@@ -34,6 +34,7 @@ internal static class ActorGenerationSourceEmitterTests
             OresParser.InspectSynchronousActorIncrement(v1.Replace("increment()", "increment(int by)", StringComparison.Ordinal)
                 .Replace("+ 1", "+ by", StringComparison.Ordinal)), "X"), "typed mail");
         ActorGenerationUpgradeChecks.Run();
+        ActorGenerationCohortChecks.Run();
         Console.WriteLine("PASS ActorGenerationSourceEmitterTests");
     }
 }
