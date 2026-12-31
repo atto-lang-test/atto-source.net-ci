@@ -7,7 +7,7 @@ export function lower(source) {
   if (typeof source !== 'string' || source.length > 65536) fail('E_LIMIT', 'source');
   const tokens = [];
   const lex =
-    /\s+|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[a-zA-Z_]\w*|[0-9]+|"[A-Za-z0-9 |_-]*"|==|!=|[\[\],{}();.:=+\-<>/]/gy;
+    /\s+|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[a-zA-Z_]\w*|[0-9]+|"[A-Za-z0-9 |_-]*"|==|!=|[\[\],{}();.:=+\-<>/|]/gy;
   for (let p = 0; p < source.length;) {
     const t = lex.exec(source)?.[0];
     if (!t) fail('E_SYNTAX', 'invalid token at ' + p);
@@ -57,6 +57,17 @@ export function lower(source) {
   need('let int');
   const state = id();
   need(';');
+  // Every actor reaches its state through handle_state, on_start included.
+  if (tokens.some((t, j) => t === state && tokens[j - 1] === '.' && tokens[j - 2] === 'self'))
+    fail('E_SEALED', 'use self.handle_state to reach ' + state);
+  // self.handle_state(critical-MODE |s| -> ; returns the guarded field, s.state
+  function guarded(mode, ...taken) {
+    need('self . handle_state ( critical - ' + mode + ' |');
+    const loan = id();
+    if (taken.includes(loan) || loan === state) fail('E_DUPLICATE', loan);
+    need('| - >');
+    return loan + ' . ' + state;
+  }
   if (tokens.filter((t, j) => t === 'take_init' && tokens[j + 1] === '(').length !== 1)
     fail('E_INIT_TAKE', 'expected one take');
   need('on_start ( ) : void {', 'E_INIT_TAKE');
@@ -77,7 +88,7 @@ export function lower(source) {
     guard = { slot, excluded: number() };
     need('; do');
   }
-  need('self . ' + state + ' =');
+  need('{ ' + guarded('write', binding) + ' =');
   const expression = [];
   let op = '+';
   do {
@@ -85,7 +96,7 @@ export function lower(source) {
     expression.push({ op, slot: projection() });
     op = tokens[i];
   } while (eat('+') || eat('-'));
-  need(';');
+  need('; } ) ;');
   if (conditional) need('fi');
   need('return ; } receive ( ActorMail <');
   const counter = eat('int');
@@ -93,13 +104,19 @@ export function lower(source) {
   need('>');
   const mail = id();
   need(') : void {');
-  const field = 'self . ' + state;
   if (counter) {
     // Admit the explicit faulting counter operation only as a whole.
-    need('if ' + mail + ' . value == 0 ; do ' + field + ' = ' + field + ' / ' + mail + ' . value ; fi');
-    need(field + ' = ' + field + ' + ' + mail + ' . value ;');
+    const update = (op) => {
+      const field = guarded('write', mail);
+      need('{ ' + field + ' = ' + field + ' ' + op + ' ' + mail + ' . value ; } ) ;');
+    };
+    need('if ' + mail + ' . value == 0 ; do');
+    update('/');
+    need('fi');
+    update('+');
   }
-  need('self . send ( ' + field + ' ) ;');
+  need('self . send (');
+  need(guarded('read', mail) + ' ) ) ;');
   if (!counter) need('self . end ( ) ;');
   need('return ; } end');
   const schema = { actor, isolated, fields: [...fields.keys()], expression, guard, counter };
