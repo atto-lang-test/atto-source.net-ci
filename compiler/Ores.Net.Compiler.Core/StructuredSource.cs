@@ -1726,6 +1726,7 @@ public static partial class OresStructuredParser
                 }
                 string kind;
                 string name;
+                string? moduleAlias = null;
                 if (Take("*"))
                 {
                     // Narrow canonical builtin import selector:
@@ -1743,6 +1744,7 @@ public static partial class OresStructuredParser
                         throw Error("Linked source supports fnc, module and authenticated Core wildcard imports");
                     index++;
                     name = kind == "module" ? ModuleName() : Name();
+                    if (kind == "module" && Take("as")) moduleAlias = Name();
                 }
                 Expect("from");
                 string quoted = Current.Text;
@@ -1760,7 +1762,7 @@ public static partial class OresStructuredParser
                 index++;
                 Expect(";");
                 if (imports.Count >= 64) throw Error("Import declaration budget exceeded");
-                imports.Add(new SourceImport(kind, name, quoted[1..^1], offset));
+                imports.Add(new SourceImport(kind, name, quoted[1..^1], offset, moduleAlias));
             }
             RejectUnlinkedAliases();
             return imports.AsReadOnly();
@@ -1856,9 +1858,51 @@ public static partial class OresStructuredParser
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredFunction>(exports));
         }
 
+        // A parameter or local named like the first component of a used module
+        // path could also own the path, so neither reading may win silently
+        // (atto-spec dotted module names, rule 5). A callable that does not use
+        // the path keeps the name free.
+        private void RejectAmbiguousModulePaths(IReadOnlyList<SourceImport> imports)
+        {
+            var modules = imports.Where(import => import.Kind == "module")
+                .Select(import => import.Binding).ToHashSet(StringComparer.Ordinal);
+            if (!modules.Any(name => name.Contains('.'))) return;
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var uses = new List<Token>();
+            for (int at = index; at < tokens.Count; at++)
+            {
+                string text = tokens[at].Text, next = Text(at + 1);
+                if (text == "define" || (text is "fnc" or "routine" && next != "(")) Finish();
+                if (!PortableUnicodeIdentifier.IsName(text) || (at > 0 && tokens[at - 1].Text == ".")) continue;
+                int count = Components(at);
+                while (count > 1 && !(modules.Contains(Path(at, count)) && Text(at + 2 * count - 1) == ".")) count--;
+                if (count > 1) uses.Add(tokens[at]);
+                // A call and a one-component module qualifier declare nothing.
+                else if (next != "(" && !(next == "." && modules.Contains(text))) names.Add(text);
+            }
+            Finish();
+
+            string Text(int at) => at < tokens.Count ? tokens[at].Text : "";
+            string Path(int at, int count) => string.Join('.', Enumerable.Range(0, count).Select(i => tokens[at + 2 * i].Text));
+            int Components(int at)
+            {
+                int count = 1;
+                while (count < 8 && Text(at + 2 * count - 1) == "." && PortableUnicodeIdentifier.IsName(Text(at + 2 * count))) count++;
+                return count;
+            }
+            void Finish()
+            {
+                foreach (var use in uses)
+                    if (names.Contains(use.Text))
+                        throw new FormatException($"E_MODULE_PATH_AMBIGUOUS: '{use.Text}' starts a dotted module name and is also a name in this scope; rename it or import the module with 'as' at offset {use.Offset}");
+                names.Clear();
+                uses.Clear();
+            }
+        }
+
         internal StructuredLinkedUnit ReadLinkedUnit()
         {
-            _ = ReadImports();
+            RejectAmbiguousModulePaths(ReadImports());
             if (Current.Text == "define" && index + 2 < tokens.Count &&
                 tokens[index + 1].Text == "pub" && tokens[index + 2].Text == "module")
             {
