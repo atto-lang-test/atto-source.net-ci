@@ -114,10 +114,12 @@ public sealed partial class OresVmHost
         ActorStateMigrationRefusalKind Kind, string Field, string? OldType = null, string? NewType = null);
 
     /// <summary>
-    /// The derived-migration rule on its own, without an actor, so the compiler
-    /// refuses exactly the versions <see cref="MigrateActorStateV1"/> would.
-    /// Empty means derivable. Null means there is nothing to compare: a
-    /// descriptor is not canonical, or they name different actor types.
+    /// The field rule of <see cref="MigrateActorStateV1"/> on its own, without
+    /// an actor: carry, removal, retype and initializer. Empty means it finds
+    /// nothing to refuse. The live call also refuses what .NET cannot lay out,
+    /// a String field or a layout outside 1..16 fields; this does not check
+    /// that. Null means there is nothing to compare: a descriptor is not
+    /// canonical, or they name different actor types.
     /// </summary>
     public static IReadOnlyList<ActorStateMigrationRefusal>? ActorStateMigrationRefusalsV1(
         string oldDescriptor, string newDescriptor, IReadOnlySet<string> initializable)

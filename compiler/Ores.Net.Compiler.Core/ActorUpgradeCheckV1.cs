@@ -7,9 +7,11 @@ namespace Ores.Net.Compiler;
 
 /// <summary>
 /// Build-time answer to "can a live actor of the older version become this
-/// one?" (atto-cbc21 HU02). It applies the runtime's own derived-migration
-/// rule, <see cref="OresVmHost.ActorStateMigrationRefusalsV1"/>, so the two
-/// cannot disagree. The runtime still checks every upgrade.
+/// one?" (atto-cbc21 HU02). It applies the runtime's own field rule,
+/// <see cref="OresVmHost.ActorStateMigrationRefusalsV1"/>. The rest of what the
+/// runtime refuses cannot reach it from source: the schema has only int and
+/// bool fields, and <see cref="ActorGenerationSourceEmitter"/> refuses a layout
+/// outside 1..16 fields. The runtime still checks every upgrade.
 ///
 /// <para>HU03, a new field with nothing to start from, cannot be written in
 /// this profile: its state grammar requires a literal default for every field,
