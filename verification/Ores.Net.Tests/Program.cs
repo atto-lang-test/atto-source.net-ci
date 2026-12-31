@@ -1768,6 +1768,7 @@ SuiteLedger.Run("AttoXpScalarParityTests.Run", () => AttoXpScalarParityTests.Run
 SuiteLedger.Run("CfgVerifierTests.Run", () => CfgVerifierTests.Run());
 SuiteLedger.Run("CfgCilStressTests.Run", () => CfgCilStressTests.Run());
 SuiteLedger.Run("NominalReceiverMethodSlotTests.Run", () => NominalReceiverMethodSlotTests.Run());
+SuiteLedger.Run("OwnedNominalCatchSelectTests.Run", () => OwnedNominalCatchSelectTests.Run());
 SuiteLedger.Run("OwnedNominalChannelImmediateTests.Run", () => OwnedNominalChannelImmediateTests.Run());
 SuiteLedger.Run("OwnedNominalTcpSourceTests.Run", () => OwnedNominalTcpSourceTests.Run());
 SuiteLedger.Run("SupervisorStopLedgerSelfTest.Run", () => SupervisorStopLedgerSelfTest.Run());

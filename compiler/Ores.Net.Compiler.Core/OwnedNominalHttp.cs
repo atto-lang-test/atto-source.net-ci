@@ -742,6 +742,9 @@ public static partial class OresStructuredParser
             LeaveScope();
             Dictionary<Binding, BindingLiveness> afterSuccess = LiveBindings();
             Line(indentation, "}");
+            // Panic, raise and cancellation bypass an ordinary guest catch.
+            Line(indentation, $"catch (Exception failure) when (failure is {(HasRuntimeTypes ?
+                "GuestPanicSignal or GuestRaiseSignal" : "GuestPanic")} or OperationCanceledException or OutOfMemoryException) {{ throw; }}");
             Expect("catch");
             Expect("(");
             _ = Name();

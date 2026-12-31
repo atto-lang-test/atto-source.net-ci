@@ -113,6 +113,7 @@ public static partial class OresStructuredParser
         private static readonly NominalType IoErrorValue = new("IoError");
         private bool usesProcessIo;
         private bool UsesSourceRuntime => usesHttp || usesProcessIo || usesLocalActors || usesTasks;
+        private bool HasRuntimeTypes => UsesSourceRuntime || usesBytes;
 
         private enum Access { Value, Place, Owned, Borrow }
         private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake }
@@ -919,13 +920,14 @@ public static partial class OresStructuredParser
             Line(0, "using System.Text;");
             Line(0, "using System.Collections.Generic;");
             Line(0, "using System.Threading.Tasks;");
-            if (UsesSourceRuntime || usesBytes)
+            if (HasRuntimeTypes)
             {
                 Line(0, "using Ores.Net.Runtime;");
                 Line(0, "using Ores.Net.Runtime.Http;");
             }
             Line(0, "namespace Oreslang.Generated;");
             EmitCoreTypes();
+            if (!HasRuntimeTypes) Line(0, "internal sealed class GuestPanic(string message) : Exception(message);");
             if (usesProcessIo) EmitChannelCoreTypes();
             if (usesOutboundHttp) EmitHttpClientCoreTypes();
             if (usesBytes) EmitBytesCoreTypes();
@@ -1626,7 +1628,9 @@ public static partial class OresStructuredParser
                     Value message = Expression(expected: Text);
                     RequireType(message, Text);
                     Expect(")"); Expect(";");
-                    Line(indentation, $"throw new InvalidOperationException({message.Code});");
+                    Line(indentation, HasRuntimeTypes
+                        ? $"throw GuestResults.Panic(GuestResults.CreateError({message.Code}));"
+                        : $"throw new GuestPanic({message.Code});");
                     returns = true;
                 }
                 else if (Take("throw!"))

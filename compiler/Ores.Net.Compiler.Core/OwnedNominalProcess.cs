@@ -204,12 +204,14 @@ public static partial class OresStructuredParser
             Expect(">"); Expect("fair"); Expect("over");
             var cases = new List<string>();
             var arms = new List<string>();
-            var before = LiveBindings();
+            // Every endpoint is evaluated, in order, before one arm runs.
+            var evaluated = LiveBindings();
+            var armNames = new HashSet<string>(StringComparer.Ordinal);
             Dictionary<Binding, BindingLiveness>? merged = null;
             while (Take("when"))
             {
                 if (cases.Count == 32) throw Error("LIMIT", "selection cases");
-                Restore(before);
+                Restore(evaluated);
                 (string Code, NominalType Payload) endpoint;
                 if (Take("readch")) endpoint = ReadSelectEndpoint();
                 else
@@ -221,12 +223,18 @@ public static partial class OresStructuredParser
                     endpoint = ($"SourceSelectCase.AwaitTask({ready.Code})", ready.Type.Argument!);
                 }
                 cases.Add(endpoint.Code);
+                foreach (var (binding, live) in evaluated)
+                    if (armNames.Contains(binding.Name) && RepeatingMove(binding, live))
+                        throw Error("OWNERSHIP", "selection endpoint consumes an owner used by an earlier arm: " + binding.Name);
+                evaluated = LiveBindings();
                 Expect(":");
                 if (!Take("val") && ReadType() != endpoint.Payload) throw Error("SELECT", "selection binder type differs from endpoint payload");
                 string binder = Name(); Expect("->");
                 scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
                 Binding line = Bind(binder, endpoint.Payload, owner: endpoint.Payload.Owned, mutable: false, writable: endpoint.Payload.Owned);
+                int armStart = index;
                 Value arm = Expression(expected: result);
+                armNames.UnionWith(tokens.GetRange(armStart, index - armStart).Select(token => token.Text));
                 arm = CheckArgument(arm, result, result.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
                 string selected = "__selection" + line.Code;
                 string convert = endpoint.Payload == LineResultType
@@ -241,7 +249,7 @@ public static partial class OresStructuredParser
             }
             Expect("end");
             if (merged is null) throw Error("SELECT", "selection requires at least one arm");
-            Restore(merged);
+            Join(merged, evaluated);
             long site = ++nextSelectSite;
             string call = $"(await SourceHttpEnvironment.SelectValueAsync({site}L, {string.Join(", ", cases)}))";
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
