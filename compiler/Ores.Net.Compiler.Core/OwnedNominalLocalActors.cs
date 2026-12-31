@@ -382,8 +382,7 @@ public static partial class OresStructuredParser
                 if (helper.Suspend)
                     return new Value(new NominalType("Future", helper.Result), Access.Owned,
                         helper.Result.Void ? code : FutureExpression(helper.Result, code), Writable: true);
-                code = $"await SourceHttpEnvironment.Await({code}, null)";
-                if (!helper.Result.Void) code = "(" + code + ")";
+                code = SavedAwait("SaveOutput", code + ", null");
             }
             return new Value(helper.Result, helper.Result.Owned ? Access.Owned : Access.Value, code, Writable: helper.Result.Owned);
         }

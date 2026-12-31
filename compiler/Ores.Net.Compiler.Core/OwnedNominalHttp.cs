@@ -729,9 +729,9 @@ public static partial class OresStructuredParser
             return false;
         }
 
-        // Every source await ends a step of a general actor's receive.
-        private string AwaitStep(string task) =>
-            mailActorKeys.Count == 0 ? $"await {task}" : $"await SourceMailActorRef.AwaitStep({task})";
+        // Every source await ends a step of a general actor's receive, and
+        // its live values wait in the actor's heap.
+        private string AwaitStep(string task) => SavesActorFrames ? SavedAwait("Save", task) : $"await {task}";
 
         private Value AwaitValue(Value future)
         {

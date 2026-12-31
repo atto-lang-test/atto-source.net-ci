@@ -182,8 +182,10 @@ public static partial class OresStructuredParser
                 string type = EnumIdentifier(declared.Key);
                 var fields = declared.Variants.SelectMany((variant, at) => variant.Fields.Select((field, place) =>
                     (Code: EnumField(at, place), field.Type, Variant: at))).ToArray();
-                Line(0, $"internal readonly record struct {type}(long Tag)");
+                string saved = !SavesActorFrames ? "" : $" : {(declared.Plain ? "ISourceFrameTag" : "ISourceFrameCells")}<{type}>";
+                Line(0, $"internal readonly record struct {type}(long Tag){saved}");
                 Line(0, "{");
+                if (SavesActorFrames && declared.Plain) Line(1, $"public static {type} FromTag(long tag) => new(tag);");
                 foreach (var field in fields)
                     Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : "")}");
                 if (!declared.Plain)
@@ -192,8 +194,7 @@ public static partial class OresStructuredParser
                     Line(1, "{");
                     Line(2, "GuestCells.Write(cells, Tag);");
                     foreach (var field in fields)
-                        Line(2, $"if (Tag == {field.Variant}L) " + (field.Type.Enum && !EnumOf(field.Type).Plain ? $"{field.Code}.Write(cells);" :
-                            $"GuestCells.Write(cells, {field.Code}{(field.Type.Enum ? ".Tag" : "")});"));
+                        Line(2, $"if (Tag == {field.Variant}L) {WriteCell(field.Type, field.Code)}");
                     Line(1, "}");
                     Line(1, $"internal static {type} Read(ref ReadOnlySpan<char> cells)");
                     Line(1, "{");
@@ -202,48 +203,166 @@ public static partial class OresStructuredParser
                     Line(2, "{");
                     for (int at = 0; at < declared.Variants.Count; at++)
                     {
-                        string parts = string.Join(", ", fields.Where(field => field.Variant == at).Select(field => field.Code + " = " +
-                            (field.Type.Enum ? EnumOf(field.Type).Plain ? $"new {TypeCode(field.Type)}(GuestCells.ReadInt(ref cells))"
-                                : $"{TypeCode(field.Type)}.Read(ref cells)"
-                                : field.Type == Text ? "GuestCells.ReadText(ref cells)"
-                                : "GuestCells.ReadInt(ref cells)" + (field.Type == Bool ? " != 0" : ""))));
+                        string parts = string.Join(", ", fields.Where(field => field.Variant == at).Select(field =>
+                            field.Code + " = " + ReadCell(field.Type)));
                         Line(3, $"{at}L => new {type}(tag){(parts.Length == 0 ? "" : $" {{ {parts} }}")},");
                     }
                     Line(3, "_ => throw new InvalidOperationException(\"unknown enum value\")");
                     Line(2, "};");
                     Line(1, "}");
-                    Line(1, "internal string Encode() { var cells = new StringBuilder(); Write(cells); return cells.ToString(); }");
-                    Line(1, $"internal static {type} Decode(string text) {{ ReadOnlySpan<char> cells = text; return Read(ref cells); }}");
+                    EmitCellsText(type);
                 }
                 Line(0, "}");
             }
-            if (enums.Values.All(declared => declared.Plain)) return;
-            // `7;` for a number and `2:ab` for text.
+            if (enums.Values.All(declared => declared.Plain) && !SavesActorFrames) return;
+            // Four characters for a number; its length and the text for a String.
             output.AppendLine("""
+                internal delegate T GuestCellReader<T>(ref ReadOnlySpan<char> cells);
+
                 internal static class GuestCells
                 {
-                    internal static void Write(StringBuilder cells, long value) =>
-                        cells.Append(System.Globalization.CultureInfo.InvariantCulture, $"{value};");
+                    internal static void Write(StringBuilder cells, long value) => cells.Append(Raw(new Span<long>(ref value)));
+                    internal static Span<char> Raw(Span<long> values) =>
+                        System.Runtime.InteropServices.MemoryMarshal.Cast<long, char>(values);
                     internal static void Write(StringBuilder cells, bool value) => Write(cells, value ? 1L : 0L);
-                    internal static void Write(StringBuilder cells, string value) =>
-                        cells.Append(System.Globalization.CultureInfo.InvariantCulture, $"{value.Length}:").Append(value);
-                    internal static long ReadInt(ref ReadOnlySpan<char> cells) => Number(ref cells, ';');
+                    internal static void Write(StringBuilder cells, string value)
+                    {
+                        Write(cells, (long)value.Length);
+                        cells.Append(value);
+                    }
+                    internal static long ReadInt(ref ReadOnlySpan<char> cells)
+                    {
+                        long value = 0;
+                        cells[..4].CopyTo(Raw(new Span<long>(ref value)));
+                        cells = cells[4..];
+                        return value;
+                    }
                     internal static string ReadText(ref ReadOnlySpan<char> cells)
                     {
-                        int length = checked((int)Number(ref cells, ':'));
+                        int length = checked((int)ReadInt(ref cells));
                         string value = cells[..length].ToString();
                         cells = cells[length..];
                         return value;
                     }
-                    private static long Number(ref ReadOnlySpan<char> cells, char end)
-                    {
-                        int at = cells.IndexOf(end);
-                        long value = long.Parse(cells[..at], System.Globalization.CultureInfo.InvariantCulture);
-                        cells = cells[(at + 1)..];
-                        return value;
-                    }
                 }
                 """);
+            if (!SavesActorFrames) return;
+            output.AppendLine("""
+                internal sealed partial class GuestArray<T>
+                {
+                    internal void Write(StringBuilder cells, Action<StringBuilder, T> write)
+                    {
+                        GuestCells.Write(cells, (long)items.Count);
+                        if (items is List<long> numbers)
+                            cells.Append(GuestCells.Raw(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(numbers)));
+                        else foreach (T item in items) write(cells, item);
+                    }
+                    internal static GuestArray<T> Read(ref ReadOnlySpan<char> cells, GuestCellReader<T> read)
+                    {
+                        int count = checked((int)GuestCells.ReadInt(ref cells));
+                        var result = new GuestArray<T>();
+                        if (result.items is List<long> numbers)
+                        {
+                            System.Runtime.InteropServices.CollectionsMarshal.SetCount(numbers, count);
+                            Span<char> raw = GuestCells.Raw(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(numbers));
+                            cells[..raw.Length].CopyTo(raw);
+                            cells = cells[raw.Length..];
+                            return result;
+                        }
+                        result.items.EnsureCapacity(count);
+                        for (int i = 0; i < count; i++) result.items.Add(read(ref cells));
+                        return result;
+                    }
+                }
+
+                internal sealed partial class GuestOption<T>
+                {
+                    internal void Write(StringBuilder cells, Action<StringBuilder, T> write)
+                    {
+                        GuestCells.Write(cells, present);
+                        if (present) write(cells, value);
+                    }
+                    internal static GuestOption<T> Read(ref ReadOnlySpan<char> cells, GuestCellReader<T> read) =>
+                        GuestCells.ReadInt(ref cells) != 0 ? Some(read(ref cells)) : None();
+                }
+
+                internal sealed partial class GuestResult<T, E>
+                {
+                    internal void Write(StringBuilder cells, Action<StringBuilder, T> ok, Action<StringBuilder, E> err)
+                    {
+                        GuestCells.Write(cells, (long)tag);
+                        if (tag == 1) ok(cells, value); else if (tag == 2) err(cells, error);
+                    }
+                    internal static GuestResult<T, E> Read(ref ReadOnlySpan<char> cells, GuestCellReader<T> ok, GuestCellReader<E> err) =>
+                        GuestCells.ReadInt(ref cells) switch
+                        {
+                            1 => Ok(ok(ref cells)),
+                            2 => Err(err(ref cells)),
+                            _ => new(0, default!, default!)
+                        };
+                }
+                """);
+        }
+
+        private string WriteCell(NominalType type, string code) =>
+            type.Void ? "" :
+            type.Option || type.Array ? $"{code}.Write(cells, {CellWriter(type.Argument!)});" :
+            type.Result ? $"{code}.Write(cells, {CellWriter(type.Argument!)}, {CellWriter(type.Error!)});" :
+            type.Owned || type.Enum && !EnumOf(type).Plain ? $"{code}.Write(cells);"
+            : $"GuestCells.Write(cells, {code}{(type.Enum ? ".Tag" : type.ActorReference ? ".Id" : "")});";
+
+        private string ReadCell(NominalType type) =>
+            type.Void ? "default" :
+            type.Option || type.Array ? $"{TypeCode(type)}.Read(ref cells, {CellReader(type.Argument!)})" :
+            type.Result ? $"{TypeCode(type)}.Read(ref cells, {CellReader(type.Argument!)}, {CellReader(type.Error!)})" :
+            type.Owned || type.Enum && !EnumOf(type).Plain ? $"{TypeCode(type)}.Read(ref cells)"
+            : type.Enum ? $"new {TypeCode(type)}(GuestCells.ReadInt(ref cells))"
+            : type.ActorReference ? "SourceMailActorRef.OfId(GuestCells.ReadInt(ref cells))"
+            : type == Text ? "GuestCells.ReadText(ref cells)"
+            : "GuestCells.ReadInt(ref cells)" + (type == Bool ? " != 0" : "");
+
+        private string CellWriter(NominalType type) => $"static (cells, value) => {{ {WriteCell(type, "value")} }}";
+        private string CellReader(NominalType type) => $"static (ref ReadOnlySpan<char> cells) => {ReadCell(type)}";
+
+        private void EmitCellsText(string type)
+        {
+            Line(1, "public string Encode() { var cells = new StringBuilder(); Write(cells); return cells.ToString(); }");
+            Line(1, $"public static {type} Decode(string text) {{ ReadOnlySpan<char> cells = text; return Read(ref cells); }}");
+        }
+
+        // A value can be stored when it is a number, a String, an enum, a
+        // reference to a general actor, or an Option, Result, array or class of
+        // such values. A class that can contain itself cannot. An Error cannot:
+        // it keeps the object it was made from.
+        private bool Storable(NominalType type) => type.Scalar || type.Enum || IsMailActorReference(type) ||
+            (type.Option || type.Array) && Storable(type.Argument!) ||
+            type.Result && (type.Argument!.Void || Storable(type.Argument!)) && Storable(type.Error!) ||
+            type is { Argument: null, Error: null } && classes.TryGetValue(type.Name, out Class? owner) && Storable(owner);
+
+        private readonly Dictionary<string, bool> storable = new(StringComparer.Ordinal);
+        private bool Storable(Class owner)
+        {
+            if (storable.TryGetValue(owner.Name, out bool known)) return known;
+            storable.Add(owner.Name, false);
+            return storable[owner.Name] = !owner.Interface && !owner.ActorState && !owner.NativeState && owner.Fields.All(field =>
+                field.Default != "default!" && Storable(field.Type));
+        }
+
+        // Reading runs no source constructor: the object already exists, and
+        // only its place changes.
+        private void EmitClassCells(Class owner)
+        {
+            string type = TypeIdentifier(owner.Name);
+            Line(1, "internal void Write(StringBuilder cells)");
+            Line(1, "{");
+            foreach (Field field in owner.Fields) Line(2, WriteCell(field.Type, "this." + FieldIdentifier(field.Name)));
+            Line(1, "}");
+            Line(1, $"private {type}(ref ReadOnlySpan<char> cells)");
+            Line(1, "{");
+            foreach (Field field in owner.Fields) Line(2, $"this.{FieldIdentifier(field.Name)} = {ReadCell(field.Type)};");
+            Line(1, "}");
+            Line(1, $"internal static {type} Read(ref ReadOnlySpan<char> cells) => new(ref cells);");
+            EmitCellsText(type);
         }
 
         private static bool Matchable(NominalType type) => type.Enum || type == Int || type == Bool || CopyableSum(type);
@@ -478,7 +597,7 @@ public static partial class OresStructuredParser
         // conditional operands and loop headers.
         private int conditionalDepth;
         // Counts calls and other evaluated effects of the current statement.
-        private int evaluatedEffects, hoistedEffects, statementIndentation;
+        private int evaluatedEffects, hoistedEffects, statementIndentation, statementStart;
 
         private bool AtEarlyReturn() => Current.Text == "?" && index + 1 < tokens.Count && tokens[index + 1].Text is
             ";" or ")" or "," or "." or "]" or "}" or "+" or "*" or "/" or "<" or ">" or "<=" or ">=" or "==" or "!=" or

@@ -10,6 +10,11 @@ on:
       - 'fixtures/result_preview/**'
       - 'scripts/test-result-preview-guest.sh'
       - '.github/workflows/result-trap-compiled-preview.yml'
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: result-trap-compiled-preview-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   compiled-guest-coreclr:
     name: CoreCLR-only compiled guest and no-artifact rejection

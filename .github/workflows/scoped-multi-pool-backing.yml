@@ -7,6 +7,11 @@ on:
     paths: ['runtime/Ores.Net.Runtime/MultiPoolReservationLedgerV1.cs','runtime/Ores.Net.Runtime/MultiPoolScopedAllocationV1.cs','verification/**','formal/ScopedDisposeMonitor.smt2','.github/workflows/scoped-multi-pool-backing.yml']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: scoped-multi-pool-backing-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   backing:
     runs-on: ubuntu-24.04

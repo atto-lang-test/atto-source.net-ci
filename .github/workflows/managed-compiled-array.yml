@@ -7,6 +7,11 @@ on:
     paths: ['compiler/Ores.Net.Compiler.Core/GrowingArrayGuestEmitterV1.cs','runtime/Ores.Net.Runtime/*V1.cs','verification/managed-array-guest-v1/**','.github/workflows/managed-compiled-array.yml','compiler/Ores.Net.Compiler/Program.cs']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: managed-compiled-array-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   corpus:
     runs-on: ubuntu-24.04
