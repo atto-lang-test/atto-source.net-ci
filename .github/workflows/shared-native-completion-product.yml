@@ -4,6 +4,11 @@ on:
     paths: ['verification/CompletionProduct/Program.cs','runtime/Ores.Net.Runtime/SelectContinuationFence.cs','.github/workflows/shared-native-completion-product.yml', 'verification/CompletionProduct/**', 'verification/Ores.Net.Tests/SelectContinuationFenceSelfTest.cs']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: shared-native-completion-product-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   product:
     runs-on: ubuntu-24.04

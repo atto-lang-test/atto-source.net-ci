@@ -4,6 +4,11 @@ on:
     paths: ['compiler/Atto.Cil.Compiler/**','tests/direct-cil-unicode-literal.mjs','tests/direct-cil-pipe-template-static.mjs','verification/formal/utf16-surrogate-pair.smt2','.github/workflows/direct-cil-unicode-literal.yml']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: direct-cil-unicode-literal-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   literal:
     runs-on: ubuntu-24.04

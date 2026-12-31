@@ -14,6 +14,11 @@ on:
       - '.github/workflows/atto-ifnot-nativeaot-scalar.yml'
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: atto-ifnot-nativeaot-scalar-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   compiler-generated-cil-nativeaot:
     runs-on: ubuntu-latest
