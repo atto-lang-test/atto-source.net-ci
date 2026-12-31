@@ -124,7 +124,8 @@ public static partial class OresParser
 
             public void Require(RefinedQuantity actual, string category, string operation)
             {
-                if (Unit.IsScalar && !actual.Unit.IsScalar)
+                // An incompatible declared binding is a quantity type mismatch.
+                if (category != "E_REFINEMENT_BINDING" && Unit.IsScalar && !actual.Unit.IsScalar)
                     throw new FormatException($"E_UNIT_ERASURE: {operation} requires dimensionless scale one");
                 Unit.RequireCompatible(actual.Unit);
                 if (!Range.Includes(actual.Range))
@@ -397,11 +398,11 @@ public static partial class OresParser
                     int at = Current.Offset;
                     RefinedQuantity? type = null;
                     string local;
-                    if (StrictI64 && _index + 1 < tokens.Count && tokens[_index + 1].Text == "=")
+                    if (_index + 1 < tokens.Count && tokens[_index + 1].Text == "=")
                     {
                         local = ReadVerifiedName();
                     }
-                    else if (tokens[_index + 1].Text == ":")
+                    else if (_index + 1 < tokens.Count && tokens[_index + 1].Text == ":")
                     {
                         local = ReadVerifiedName();
                         Expect(":");
