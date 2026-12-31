@@ -63,11 +63,11 @@ internal static class CoverageCilV1Tests
             "main/0/g2 branch 19:14 1",
             "main/0/site/0 region 14:3 1",
             "main/0/site/1 region 15:3 1",
-            "main/0/site/2 region 16:9 3",
+            "main/0/site/2 region 16:5 3",
             "main/0/site/3 region 18:3 1",
             "main/0/site/4 region 18:18 0",
             "main/0/site/5 region 19:14 1",
-            "main/0/site/6 region 19:35 1",
+            "main/0/site/6 region 19:31 1",
             "main/0/site/7 region 20:3 1",
             "main/0/site/8 region 20:10 1",
             "main/0/site/9 region 21:3 1",
@@ -89,7 +89,7 @@ internal static class CoverageCilV1Tests
             "total/1/site/2 region 7:8 1",
             "total/1/site/3 region 8:5 5",
             "total/1/site/4 region 8:17 1",
-            "total/1/site/5 region 9:9 4",
+            "total/1/site/5 region 9:5 4",
             "total/1/site/6 region 7:30 5",
             "total/1/site/7 region 11:3 1");
         // A trap keeps the hits before it.
