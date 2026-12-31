@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -85,6 +86,7 @@ public sealed class ActorImageV1
         var sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
         if (!string.Equals(sha256, expectedSha256, StringComparison.Ordinal))
             throw Refused($"SHA-256 is {sha256}, expected {expectedSha256}");
+        if (IsCutElf(bytes)) throw Refused("not a native library for this system: the file is cut short");
         return Open(await LoadPrivateCopyAsync(bytes, cancellation).ConfigureAwait(false), sha256);
     }
 
@@ -194,6 +196,27 @@ public sealed class ActorImageV1
             if (length > MaxBytes) throw Refused($"larger than {MaxBytes} bytes");
             if (length == bytes.Length) Array.Resize(ref bytes, length * 2);
         }
+    }
+
+    /// <summary>
+    /// Linux maps an ELF file without comparing its segments with the file's
+    /// length, and then kills the process when it reads past the end.
+    /// </summary>
+    private static bool IsCutElf(ReadOnlySpan<byte> file)
+    {
+        if (!file.StartsWith("\u007fELF\u0002\u0001"u8)) return false; // not 64-bit little-endian ELF: the system decides
+        if (file.Length < 64) return true;
+        var table = BinaryPrimitives.ReadUInt64LittleEndian(file[32..]);
+        int size = BinaryPrimitives.ReadUInt16LittleEndian(file[54..]), count = BinaryPrimitives.ReadUInt16LittleEndian(file[56..]);
+        var length = (ulong)file.Length;
+        if (size < 56 || table > length || (ulong)(size * count) > length - table) return true;
+        for (var i = 0; i < count; i++)
+        {
+            var segment = file[((int)table + i * size)..];
+            var offset = BinaryPrimitives.ReadUInt64LittleEndian(segment[8..]);
+            if (offset > length || BinaryPrimitives.ReadUInt64LittleEndian(segment[32..]) > length - offset) return true;
+        }
+        return false;
     }
 
     /// <summary>Load exactly the checked bytes, so replacing the operator's file has no effect.</summary>

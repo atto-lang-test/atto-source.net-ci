@@ -82,8 +82,9 @@ public sealed record AttoCanaryReportV1(int Status, AttoCanaryPhaseV1 Phase, int
 /// Reconcile or a new route. Busy is transient and retried.</para>
 ///
 /// <para><b>Rollback keeps state, not history.</b> Returning to the stable
-/// image keeps whatever the candidate wrote. A schema-changing candidate has
-/// no reverse migration, so partial traffic and rollback return
+/// image keeps whatever the candidate wrote. A schema-changing candidate can
+/// take part of the traffic, and come back, only if a <c>downgrade to</c> block
+/// says how. Otherwise partial traffic and rollback return
 /// <see cref="AttoDeployRouteV1.RollbackUnavailable"/>.</para>
 ///
 /// <para><b>Faults.</b> The host alone would keep an actor whose handler threw,
@@ -254,12 +255,14 @@ public sealed partial class AttoActorCohortV1
                 candidate.LayoutIdentity != ActorCodeRouteV1.LayoutIdentityOf(candidate.StateDescriptor, candidate.Fields))
                 return AttoDeployRouteV1.Incompatible;
             var migrates = candidate.StateDescriptor != stable.StateDescriptor;
-            if (migrates && !Derivable(stable.StateDescriptor, candidate)) return AttoDeployRouteV1.Incompatible;
+            if (migrates && ActorCodeRouteV1.BlockBetween(stable, candidate) is null &&
+                !Derivable(stable.StateDescriptor, candidate)) return AttoDeployRouteV1.Incompatible;
             // An image still leased from an earlier rollout keeps its one ledger.
             var image = _images.Values.FirstOrDefault(known => ReferenceEquals(known.Generation, candidate))
                 ?? Register(candidate);
             var status = migrates
-                ? _routing.StageMigrating(image.Id, true, true)
+                ? _routing.StageMigrating(image.Id, true, true,
+                    returns: ActorCodeRouteV1.BlockBetween(candidate, stable) is not null)
                 : _routing.Stage(image.Id, true);
             if (status == AttoDeployRouteV1.Ok) {
                 image.Ledger.AddReference();
@@ -324,14 +327,14 @@ public sealed partial class AttoActorCohortV1
     }
 
     /// <summary>Admit one message for this key's actor.</summary>
-    public void Enqueue(ulong key)
+    public void Enqueue(ulong key, long mail = 0)
     {
         Slot slot;
         lock (_gate) {
             slot = Find(key);
             if (slot.Faulted || slot.Retired) throw new InvalidOperationException("cohort member faulted; restart it");
         }
-        _scheduler.Enqueue(_isolate, slot.Actor);
+        _scheduler.Enqueue(_isolate, slot.Actor, mail);
     }
 
     /// <summary>
@@ -648,7 +651,7 @@ public sealed partial class AttoActorCohortV1
     private int RollBack(Canary canary)
     {
         canary.Fenced = true; // before any routing change
-        if (_routing.CandidateMigrates) {
+        if (_routing.CandidateMigrates && !_routing.CandidateReturns) {
             canary.Phase = AttoCanaryPhaseV1.Halted;
             return AttoDeployRouteV1.RollbackUnavailable;
         }
@@ -686,7 +689,7 @@ public sealed partial class AttoActorCohortV1
     /// anywhere. A message admitted before a fence is not recalled. Throws, as
     /// Enqueue does, when the host's mail quota is used up.
     /// </summary>
-    public int TryEnqueue(ulong key)
+    public int TryEnqueue(ulong key, long mail = 0)
     {
         Slot? slot;
         Canary? judge;
@@ -701,7 +704,7 @@ public sealed partial class AttoActorCohortV1
             lock (_gate) if (ReferenceEquals(_canary, judge)) Fault(slot);
             return AttoDeployRouteV1.NoEligibleRoute;
         }
-        _scheduler.Enqueue(_isolate, slot.Actor);
+        _scheduler.Enqueue(_isolate, slot.Actor, mail);
         return AttoDeployRouteV1.Ok;
     }
 

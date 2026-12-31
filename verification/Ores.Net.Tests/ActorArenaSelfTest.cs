@@ -12,6 +12,7 @@ internal static class ActorArenaSelfTest
         DemandBackedGrowthDeniedDuringFfiPin();
         DemandBackedScratchAndQuiescentPin();
         PersistentAndScratchLifetimes();
+        SlotTablesGrowUpToTheirLimit();
         ReadLoanFreezesAllocationAcrossTurns();
         PairedLoanAndRetirementLeavePeerWritable();
         LifetimePinDelaysPhysicalReclaim();
@@ -33,6 +34,37 @@ internal static class ActorArenaSelfTest
         ActiveTurnRequiresExactTokenAndCarrier();
         ForgedLoanAndPinCannotPrematurelyReclaim();
         Console.WriteLine("PASS .NET actor-owned unmanaged arena, loans, pins and quiescent reclaim");
+    }
+
+    private static void SlotTablesGrowUpToTheirLimit()
+    {
+        const int limit = 100;
+        using var arena = new ActorArena(1, 1, persistentBytes: 64 * 1024, scratchBytes: 1024, maxAllocations: limit);
+        ActorArenaTurn turn = arena.EnterTurn(1, 1);
+        var handles = new ActorArenaHandle[limit];
+        var cell = new byte[4];
+        for (int i = 0; i < limit; i++)
+        {
+            handles[i] = arena.AllocatePersistent(turn, 4);
+            BitConverter.TryWriteBytes(cell, i);
+            arena.Write(turn, handles[i], 0, cell);
+        }
+        ExpectInvalid(() => arena.AllocatePersistent(turn, 4), "slot limit stays exact");
+        for (int i = 0; i < limit; i++)
+        {
+            arena.Read(turn, handles[i], 0, cell);
+            Require(BitConverter.ToInt32(cell) == i, "handles from before a growth keep their slot");
+        }
+        for (int i = 0; i < limit; i++) arena.ReleasePersistent(turn, handles[i]);
+        for (int i = 0; i < limit; i++) _ = arena.AllocatePersistent(turn, 4);
+        ExpectInvalid(() => arena.AllocatePersistent(turn, 4), "freed slots are reused, not added");
+        ExpectInvalid(() => arena.ReleasePersistent(turn, handles[0]), "an old handle stays stale");
+        turn.Dispose();
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        using var idle = new ActorArena(2, 1, persistentBytes: 64 * 1024, scratchBytes: 1024);
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        Require(bytes < 8 * 1024, $"an arena with the default limit starts small, not {bytes} bytes");
     }
 
     private static void PairedReservationReceiptRaces()
