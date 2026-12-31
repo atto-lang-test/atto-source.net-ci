@@ -484,7 +484,8 @@ public static partial class OresStructuredParser
         }
 
         // A field that on_start initializes keeps its stored value after a restart.
-        private bool SkippedAfterRestart(Value place) => !InMailActorInit && InitialField(place) is not null;
+        private bool SkippedAfterRestart(Value place) => !InMailActorInit &&
+            InitialField(place) is { } field && !localActorInitialized.Contains(field.Name);
 
         private void EmitMailSpawner(LocalActor actor)
         {

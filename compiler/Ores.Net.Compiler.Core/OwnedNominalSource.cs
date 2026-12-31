@@ -2125,6 +2125,7 @@ public static partial class OresStructuredParser
                 RequireType(value, Int);
                 value = value with { Code = $"checked({place.Code} {compound} {value.Code})", Mode = Access.Value };
             }
+            bool skipped = SkippedAfterRestart(place);
             if (InLocalActorInit && inStateGuard && (InMailActor || localActorInitConditionalDepth == 0) && loops.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
                 place.Path.StartsWith(".", StringComparison.Ordinal) && !place.Path[1..].Contains('.'))
                 localActorInitialized.Add(place.Path[1..]);
@@ -2139,7 +2140,7 @@ public static partial class OresStructuredParser
             }
             else if (place.Binding is { } projectionOwner)
                 projectionOwner.MovedProjections.RemoveWhere(path => path == place.Path || path.StartsWith(place.Path + ".", StringComparison.Ordinal));
-            if (SkippedAfterRestart(place)) return $"if (!actorState.Restarted) {place.Code} = {value.Code}";
+            if (skipped) return $"if (!actorState.Restarted) {place.Code} = {value.Code}";
             return place.Type == BytesType
                 ? $"GuestBytes.Replace(ref {place.Code}, {value.Code})" : $"{place.Code} = {value.Code}";
         }

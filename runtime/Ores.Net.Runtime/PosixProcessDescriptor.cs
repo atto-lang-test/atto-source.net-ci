@@ -43,6 +43,10 @@ internal sealed unsafe partial class PosixProcessDescriptor : IDisposable
         int status = Poll(&descriptor, 1, 0);
         if (status < 0) return Marshal.GetLastPInvokeError() == 4
             ? SocketReadiness.Retry : SocketReadiness.Failed;
+        // macOS cannot poll devices such as /dev/null and calls an open one
+        // invalid. The nonblocking transfer itself then reports any failure.
+        if ((descriptor.Returned & Invalid) != 0 && OperatingSystem.IsMacOS() && Fcntl(_descriptor, GetFlags, 0) >= 0)
+            return SocketReadiness.Ready;
         if ((descriptor.Returned & (Error | Invalid)) != 0) return SocketReadiness.Failed;
         if ((descriptor.Returned & Hangup) != 0)
             return Direction == SelectMode.SelectRead ? SocketReadiness.Ready : SocketReadiness.Failed;
