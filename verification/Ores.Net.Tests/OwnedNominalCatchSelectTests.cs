@@ -5,7 +5,7 @@ using Ores.Net.Compiler;
 internal static class OwnedNominalCatchSelectTests
 {
     private const string Sources = """
-        fnc source(take! Array<int> values): Channel<int> { return Channel<int>.bounded(values.size + 1); }
+        susp fnc source(take! Array<int> values): int { return values.size; }
 
         """;
 
@@ -22,12 +22,12 @@ internal static class OwnedNominalCatchSelectTests
 
     internal static void Run()
     {
-        Select("when readch source(take! owned): val a -> a, when readch source(take! other): val b -> b");
+        Select("when await source(take! owned): val a -> a, when await source(take! other): val b -> b");
         Select("when readch plain: val a -> a + owned.size, when readch plain: val b -> owned.size", "return owned.size;");
-        Reject("MOVED", "when readch source(take! owned): val a -> a, when readch source(take! owned): val b -> b");
-        Reject("MOVED", "when readch source(take! owned): val a -> a, when readch plain: val b -> owned.size");
-        Reject("OWNERSHIP", "when readch plain: val a -> owned.size, when readch source(take! owned): val b -> b");
-        Reject("MOVED", "when readch plain: val a -> a, when readch source(take! owned): val b -> b", "return owned.size;");
+        Reject("MOVED", "when await source(take! owned): val a -> a, when await source(take! owned): val b -> b");
+        Reject("MOVED", "when await source(take! owned): val a -> a, when readch plain: val b -> owned.size");
+        Reject("OWNERSHIP", "when readch plain: val a -> owned.size, when await source(take! owned): val b -> b");
+        Reject("MOVED", "when readch plain: val a -> a, when await source(take! owned): val b -> b", "return owned.size;");
 
         const string guarded = "try { panic new Error(\"stop\"); } catch (e) { return 1; } }";
         string standalone = OresStructuredParser.EmitOwnedNominalCSharp("pub fnc main(): int { " + guarded);
