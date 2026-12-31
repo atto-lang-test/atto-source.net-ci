@@ -182,8 +182,10 @@ public static partial class OresStructuredParser
                 string type = EnumIdentifier(declared.Key);
                 var fields = declared.Variants.SelectMany((variant, at) => variant.Fields.Select((field, place) =>
                     (Code: EnumField(at, place), field.Type, Variant: at))).ToArray();
-                Line(0, $"internal readonly record struct {type}(long Tag)");
+                string saved = !SavesActorFrames ? "" : $" : {(declared.Plain ? "ISourceFrameTag" : "ISourceFrameCells")}<{type}>";
+                Line(0, $"internal readonly record struct {type}(long Tag){saved}");
                 Line(0, "{");
+                if (SavesActorFrames && declared.Plain) Line(1, $"public static {type} FromTag(long tag) => new(tag);");
                 foreach (var field in fields)
                     Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : "")}");
                 if (!declared.Plain)
@@ -212,8 +214,8 @@ public static partial class OresStructuredParser
                     Line(3, "_ => throw new InvalidOperationException(\"unknown enum value\")");
                     Line(2, "};");
                     Line(1, "}");
-                    Line(1, "internal string Encode() { var cells = new StringBuilder(); Write(cells); return cells.ToString(); }");
-                    Line(1, $"internal static {type} Decode(string text) {{ ReadOnlySpan<char> cells = text; return Read(ref cells); }}");
+                    Line(1, "public string Encode() { var cells = new StringBuilder(); Write(cells); return cells.ToString(); }");
+                    Line(1, $"public static {type} Decode(string text) {{ ReadOnlySpan<char> cells = text; return Read(ref cells); }}");
                 }
                 Line(0, "}");
             }

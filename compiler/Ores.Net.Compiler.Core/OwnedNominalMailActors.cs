@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace Ores.Net.Compiler;
 
 public static partial class OresStructuredParser
@@ -13,6 +15,54 @@ public static partial class OresStructuredParser
         private readonly Dictionary<string, Dictionary<string, Method>> mailHelpers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Class> attachedStates = new(StringComparer.Ordinal);
         private bool InMailActor => method?.ActorKey is { } key && mailActorKeys.Contains(key);
+
+        // A foreach variable cannot be passed by reference.
+        private readonly HashSet<Binding> loopElements = [];
+        private bool SavesActorFrames => mailActorKeys.Count != 0;
+
+        // Moves every live value that the actor's heap can hold into it for the
+        // time of the suspension. The rest stays in the C# state machine.
+        private string SavedAwait(string save, string arguments)
+        {
+            string saving = $"SourceActorFrame.{save}({arguments})";
+            var values = scopes.SelectMany(scope => scope.Values)
+                .Where(binding => binding is { Live: true, Loan: null } && !loopElements.Contains(binding))
+                .Select(binding => (binding.Code, Type: TypeCode(binding.Type), Kind: FrameKind(binding.Type)))
+                .Where(value => value.Kind is not null).ToArray();
+            if (values.Length == 0) return $"(await {saving}).Done()";
+            string shape = string.Join(", ", values.Select((value, at) => $"ref {value.Type} v{at}"));
+            if (!savedShapes.TryGetValue(shape, out var saved))
+                savedShapes.Add(shape, saved = (savedShapes.Count, [.. values.Select(value => value.Kind!)]));
+            string locals = string.Join(", ", values.Select(value => "ref " + value.Code));
+            return $"SavedFrames.Load{saved.Id}(await SavedFrames.Save{saved.Id}({saving}, {locals}), {locals})";
+        }
+
+        // By parameter list: one pair of helpers for each combination of types.
+        private readonly Dictionary<string, (int Id, string[] Kinds)> savedShapes = new(StringComparer.Ordinal);
+
+        // Not inlined: their temporaries would stay on the machine stack of
+        // every caller while the next nested call runs.
+        private void EmitSavedFrames()
+        {
+            if (savedShapes.Count == 0) return;
+            Line(0, "internal static class SavedFrames");
+            Line(0, "{");
+            foreach (var (shape, (id, kinds)) in savedShapes)
+            {
+                string Steps(string step) => string.Concat(kinds.Select((kind, at) => $".{step}{kind}(ref v{at})"));
+                Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
+                Line(1, $"internal static SourceSaving<TResult> Save{id}<TResult>(SourceSaving<TResult> frame, {shape}) => frame{Steps("Put")};");
+                Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
+                Line(1, $"internal static TResult Load{id}<TResult>(SourceResumed<TResult> frame, {shape}) => frame{Steps("Take")}.Done();");
+            }
+            Line(0, "}");
+        }
+
+        private string OutputAwait(string task, string mail) => SavesActorFrames
+            ? SavedAwait("SaveOutput", task + ", " + mail) : $"await SourceHttpEnvironment.Await({task}, {mail})";
+
+        private string? FrameKind(NominalType type) =>
+            type.Scalar || IsMailActorReference(type) ? "" : !type.Enum ? null : EnumOf(type).Plain ? "Tag" : "Cells";
 
         // Names are collected before bodies, so actors may refer to each other
         // and an out-of-line method or state block may precede its actor.

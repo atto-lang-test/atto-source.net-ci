@@ -808,6 +808,7 @@ public static partial class OresStructuredParser
             borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
             borrowObserver?.Suspend(Current.Offset);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
+                SavesActorFrames ? SavedAwait("Save", result.Void ? future.Code : future.Code + ".TakeAsync()") :
                 result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);
         }
 

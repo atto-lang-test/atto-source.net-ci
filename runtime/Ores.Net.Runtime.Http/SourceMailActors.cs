@@ -1,4 +1,7 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Ores.Net.Runtime.Http;
@@ -16,19 +19,63 @@ public sealed class SourceActorFailureException(string message, Exception inner)
 /// segment runs as a separate physical turn of the owning actor.</summary>
 public sealed class SourceMail : SourceLocalActorContext
 {
+    private readonly SourceMailActorRef? _owner;
     private object? _payload;
+    // While the receive is suspended an int, bool or String message is here.
+    private SourceFrameBlock? _saved;
+    private char _savedKind;
     public long Sequence { get; }
-    internal SourceMail(ActorContext actor, long sequence, object payload) : base(actor)
-    { Sequence = sequence; _payload = payload; }
+    internal SourceMail(ActorContext actor, long sequence, object payload, SourceMailActorRef? owner = null) : base(actor)
+    { Sequence = sequence; _payload = payload; _owner = owner; }
 
-    public bool Is<T>() => _payload is T;
-    public T Value<T>() => _payload is T value ? value :
+    public bool Is<T>() => Payload is T;
+    public T Value<T>() => Payload is T value ? value :
         throw new InvalidOperationException("Actor mail has a different message type or was already taken");
     public T TakeValue<T>()
     {
         T value = Value<T>();
         _payload = null;
         return value;
+    }
+
+    private object? Payload
+    {
+        get
+        {
+            if (_savedKind == '\0') return _payload;
+            _payload = _savedKind switch
+            {
+                'i' => _saved!.Number(),
+                'b' => _saved!.Number() != 0,
+                _ => _saved!.Text()
+            };
+            DropSaved();
+            return _payload;
+        }
+    }
+
+    internal void Save()
+    {
+        if (_payload is not (long or bool or string)) return;
+        SourceMailActorRef owner = _owner!.OpenFrame(null, false);
+        char kind;
+        switch (_payload)
+        {
+            case long number: owner.PutFrame(number); kind = 'i'; break;
+            case bool flag: owner.PutFrame(flag ? 1 : 0); kind = 'b'; break;
+            default: owner.PutFrame((string)_payload); kind = 's'; break;
+        }
+        _saved = owner.StoreFrame();
+        _savedKind = kind;
+        _payload = null;
+    }
+
+    internal void DropSaved()
+    {
+        if (_savedKind == '\0') return;
+        _savedKind = '\0';
+        _saved!.Release();
+        _saved = null;
     }
 }
 
@@ -96,6 +143,15 @@ public sealed class SourceMailActorRef
     // Turn-confined: sends of the running turn. Each target already counts
     // them, so room is reserved; they are published when the turn commits.
     private readonly List<(SourceMailActorRef Target, long Sequence, byte[] Bytes)> _outbox = [];
+    // Turn-confined: blocks for saved frames in this actor's heap. The heap
+    // only shrinks from its end, so a block is reused for a later frame of its
+    // size instead of being released.
+    private const int MinimumFrame = 64, FrameChunk = 4096, MaximumScratch = 64 * 1024;
+    private readonly List<ActorArenaHandle> _frameChunks = [];
+    private readonly Stack<SourceFrameBlock>?[] _freeFrames = new Stack<SourceFrameBlock>?[32];
+    private ArrayBufferWriter<byte> _frameScratch = new(256);
+    private Task? _frameTask;
+    private bool _frameOutput;
     private ActorRef _actor;
     private SourceMailActorBehavior? _behavior;
     private Exception? _failure;
@@ -115,6 +171,64 @@ public sealed class SourceMailActorRef
     internal ActorRuntime.ActorWorkersSupervisor? Workers { get; private init; }
     // The actor whose guest code is running on this carrier, if any.
     internal static SourceMailActorRef? Current => (TaskScheduler.Current as Frame)?.Owner;
+
+    // The actor whose turn this carrier is running right now, if any.
+    internal static SourceMailActorRef? Running => Frame.Active?.Owner;
+    internal ActorContext FrameTurn => Frame.Active is { } frame && frame.Owner == this ? frame.Turn
+        : throw new InvalidOperationException("Saved frame belongs to another actor turn");
+
+    internal SourceMailActorRef OpenFrame(Task? task, bool output)
+    {
+        _frameScratch.ResetWrittenCount();
+        _frameTask = task;
+        _frameOutput = output;
+        return this;
+    }
+
+    internal void PutFrame(long value)
+    {
+        BinaryPrimitives.WriteInt64LittleEndian(_frameScratch.GetSpan(sizeof(long)), value);
+        _frameScratch.Advance(sizeof(long));
+    }
+
+    internal void PutFrame(string value)
+    {
+        PutFrame(value.Length);
+        _frameScratch.Write(MemoryMarshal.AsBytes(value.AsSpan()));
+    }
+
+    /// <summary>Moves the collected values into this actor's heap.</summary>
+    internal SourceFrameBlock StoreFrame()
+    {
+        ActorContext turn = FrameTurn;
+        ReadOnlySpan<byte> bytes = _frameScratch.WrittenSpan;
+        int size = BitOperations.Log2(BitOperations.RoundUpToPowerOf2((uint)Math.Max(MinimumFrame, bytes.Length)));
+        Stack<SourceFrameBlock> free = _freeFrames[size] ??= new();
+        if (free.Count == 0)
+        {
+            // Small frames share one allocation, so deep calls do not use up
+            // the actor's allocation slots.
+            int length = Math.Max(1 << size, FrameChunk);
+            ActorArenaHandle chunk = turn.AllocatePersistent(length);
+            _frameChunks.Add(chunk);
+            for (int at = length - (1 << size); at >= 0; at -= 1 << size) free.Push(new(this, chunk, at, size));
+        }
+        SourceFrameBlock block = free.Pop();
+        block.Store(turn, bytes, _frameTask, _frameOutput);
+        _frameTask = null;
+        if (_frameScratch.Capacity > MaximumScratch) _frameScratch = new(256);
+        else _frameScratch.Clear();
+        return block;
+    }
+
+    internal void ReuseFrame(SourceFrameBlock block) => _freeFrames[block.Size]!.Push(block);
+
+    private void ReleaseFrames(ActorContext turn)
+    {
+        for (int i = _frameChunks.Count - 1; i >= 0; --i) turn.ReleasePersistent(_frameChunks[i]);
+        _frameChunks.Clear();
+        Array.Clear(_freeFrames);
+    }
 
     // Stands in for an actor whose record was already released.
     internal static SourceMailActorRef Released()
@@ -357,7 +471,7 @@ public sealed class SourceMailActorRef
     private void Begin(ActorContext context, long sequence, object payload)
     {
         lock (_gate) --_queued;
-        var mail = new SourceMail(context, sequence, payload);
+        var mail = new SourceMail(context, sequence, payload, this);
         var frame = new Frame(this, mail, null);
         _live.Add(frame);
         SourceMailActorBehavior behavior = _behavior!;
@@ -389,6 +503,7 @@ public sealed class SourceMailActorRef
         if (outcome.IsCompleted)
         {
             frame.Retired = true;
+            frame.InTurn(context, static mail => mail.DropSaved());
             if (_holder == frame) _holder = null;
             CommitTurn();
             if (frame.Completed is { } completed)
@@ -402,8 +517,13 @@ public sealed class SourceMailActorRef
                 Settle(1);
             }
         }
-        // An explicit suspension is a commit point; held output is not.
-        else if (_holder != frame) CommitTurn();
+        else
+        {
+            try { frame.InTurn(context, static mail => mail.Save()); }
+            catch (InvalidOperationException full) { Fail(context, full); return; }
+            // An explicit suspension is a commit point; held output is not.
+            if (_holder != frame) CommitTurn();
+        }
         SchedulePump();
     }
 
@@ -471,6 +591,7 @@ public sealed class SourceMailActorRef
         }
         _report("actor " + _name + " restarted after a failure: " + failure.Message);
         SourceActorState? state = _behavior!.State;
+        ReleaseFrames(context);
         _stored = state?.ExportCommitted(context);
         state?.Release(context);
         _behavior = null;
@@ -546,7 +667,20 @@ public sealed class SourceMailActorRef
         internal SourceMailActorRef Owner => owner;
         internal bool Retired { get; set; }
 
+        internal static Frame? Active => s_running;
+        internal ActorContext Turn => context.Actor;
+
         internal void Hold() { if (s_running == this) owner._holder = this; }
+
+        internal void InTurn(ActorContext turn, Action<SourceMail> action)
+        {
+            if (context is not SourceMail mail) return;
+            Frame? prior = s_running;
+            s_running = this;
+            context.Actor = turn;
+            try { action(mail); }
+            finally { s_running = prior; }
+        }
 
         internal void RunTurn(ActorContext turn, Task segment)
         {

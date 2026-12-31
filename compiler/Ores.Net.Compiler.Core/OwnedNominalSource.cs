@@ -1119,6 +1119,7 @@ public static partial class OresStructuredParser
             if (usesHttp) EmitActorBindings();
             Line(0, "}");
             EmitFixedTuples();
+            EmitSavedFrames();
             return output.ToString();
         }
 
@@ -2159,6 +2160,7 @@ public static partial class OresStructuredParser
                 Expect("{");
                 var element = array.Type.Argument!;
                 Binding elementBinding = Bind(elementName, element, false, false);
+                loopElements.Add(elementBinding);
                 EnsureReadable(array);
                 if (array.Binding is { } owner)
                 {
@@ -2664,11 +2666,9 @@ public static partial class OresStructuredParser
                 if (operation is "err" or "meta")
                 {
                     if (method!.ActorKey is not null && !InMailActor) throw Error("EFFECT", "process diagnostic output requires the source root");
-                    return new Value(Void, Access.Value,
-                        $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.ErrorLineAsync({formatted}), null)");
+                    return new Value(Void, Access.Value, OutputAwait($"SourceHttpEnvironment.ErrorLineAsync({formatted})", "null"));
                 }
-                return new Value(Void, Access.Value,
-                    $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.PrintAsync({formatted}, {mail}), {mail})");
+                return new Value(Void, Access.Value, OutputAwait($"SourceHttpEnvironment.PrintAsync({formatted}, {mail})", mail));
             }
             if (currentScope.Imports.TryGetValue(identifier, out ResolvedSourceImport? imported))
             {
@@ -3117,7 +3117,7 @@ public static partial class OresStructuredParser
             }
             if (parking && !target.Suspend)
             {
-                code = $"await SourceHttpEnvironment.Await({code}, {mail})";
+                code = OutputAwait(code, mail);
                 if (!target.Result.Void) code = "(" + code + ")";
             }
             NominalType result = target.Suspend ? new NominalType("Future", target.Result) : target.Result;

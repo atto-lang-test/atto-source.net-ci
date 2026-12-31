@@ -15,6 +15,14 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 PROGRAMS = REPO / "contracts/mail-actors-v1"
+
+
+def saved_locals(n):
+    even, text = n % 2 == 0, f"é😀-{n}"
+    return f"{n} {str(even).lower()} true [] {text}{-n} {10 * n} {8 * n}"
+
+
+SAVED_LOCALS = {saved_locals(n) for n in range(1, 9)}
 # name: (exit code, lines in order, or a set when actors may interleave)
 EXPECTED = {
     "request-failed-turn-send": (2, ["sink got 4"]),
@@ -44,11 +52,29 @@ EXPECTED = {
     # main reports the closed mailbox while the actor is still working.
     "restart-stored-state": (0, {"on_start", "101", "saw 1", "106", "saw 5", "tear_down",
                                  "CLOSED: actor Counter is stopping", "TERMINATED: actor Counter has ended"}),
+    "saved-locals": (0, SAVED_LOCALS),
+    "saved-text-mail": (0, {"|", "a|a", "é😀|é😀", "0123456789" * 4 + "|" + "0123456789" * 4}),
+    "saved-frames-reused": (0, {"5000", "10000", "15000", "20000"}),
+    "saved-frames-deep": (0, {"2500 2500", "2501 2501"}),
+    "saved-frames-off-gc-heap": (0, {"1", "2", "3", "4"}),
+    "saved-frames-restart": (0, ["value 60 done 1", "value 120 done 2", "value 180 done 3"]),
     "serial-receives": (0, ["start 300", "end 300 done 1", "start 150", "end 150 done 2", "start 20", "end 20 done 3"]),
     "spawn-inside-actor": (0, ["true"]),
     "supervised-children": (0, ["360"] + ["leaf stops"] * 8 + ["root stops", "tally stops"]),
     "text-state": (0, ["ab", "abcdefghijklmnopqrstuvwxyz0123456789-é", "abcdefghijklmnopqrstuvwxyz0123456789-é"]),
 }
+# While its receives are suspended, this program may keep at most 6 MiB on the
+# .NET heap. Its saved Strings alone are 8 MB.
+GC_CHECK = """if (args[0] == "saved-frames-off-gc-heap")
+    _ = System.Threading.Tasks.Task.Run(async () =>
+    {
+        await System.Threading.Tasks.Task.Delay(1000);
+        long bytes = System.GC.GetTotalMemory(forceFullCollection: true);
+        if (bytes <= 6 << 20) return;
+        System.Console.Error.WriteLine($"{bytes} bytes on the .NET heap");
+        System.Environment.Exit(70);
+    });
+"""
 STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
     "actor-message-mismatch": "TYPE", "actor-ref-state-access": "PRIVATE", "bare-receive-type": "",
@@ -100,7 +126,7 @@ def main():
                 assert "namespace Oreslang.Generated;" in code
                 out.write_text(code.replace("namespace Oreslang.Generated;", f"namespace {space};"), encoding="utf-8")
                 cases.append(f'    "{name}" => await {space}.NominalProgram.RunAsync(),')
-        (work / "Program.cs").write_text("return checked((int)(args[0] switch\n{\n" + "\n".join(cases) +
+        (work / "Program.cs").write_text(GC_CHECK + "return checked((int)(args[0] switch\n{\n" + "\n".join(cases) +
                                          "\n    _ => 99L\n}));\n")
         runtime = REPO / "runtime/Ores.Net.Runtime.Http/Ores.Net.Runtime.Http.csproj"
         (work / "MailActors.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
