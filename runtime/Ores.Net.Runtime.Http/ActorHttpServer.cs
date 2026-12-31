@@ -98,6 +98,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
     private readonly HashSet<Session> _retirements = [];
     private readonly Dictionary<CarrierHttpConnection, HttpExchangeLease?> _requestAdmissions = [];
     private static readonly TimeSpan RetirementAdmissionGrace = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan AcceptRetryDelay = TimeSpan.FromMilliseconds(50);
     private Exception? _retirementFailure;
     private readonly HashSet<SourceHttpHandler> _sourcePools = [];
 
@@ -243,7 +244,10 @@ public sealed class ActorHttpServer : IAsyncDisposable
             var watch = _reactor.TryAccept(_listener, Timeout.InfiniteTimeSpan,
                 (state, socket) => ready.TrySetResult((state, socket)));
             if (watch is null)
-                throw new IOException("HTTP accept readiness admission exhausted");
+            {
+                await RetryAcceptAsync("admission exhausted");
+                continue;
+            }
             using var registration = _stopping.Token.Register(() => _reactor.Cancel(watch));
             var accepted = await ready.Task;
             if (_stopping.IsCancellationRequested)
@@ -253,7 +257,10 @@ public sealed class ActorHttpServer : IAsyncDisposable
             }
             if (accepted.State == SocketReadiness.Retry) continue;
             if (accepted.State != SocketReadiness.Ready || accepted.Socket is null)
-                throw new IOException($"HTTP accept readiness ended: {accepted.State}");
+            {
+                await RetryAcceptAsync(accepted.State.ToString());
+                continue;
+            }
             try { accepted.Socket.NoDelay = true; }
             catch (SocketException) { accepted.Socket.Dispose(); continue; }
             var http = new CarrierHttpConnection(accepted.Socket, _reactor);
@@ -274,6 +281,17 @@ public sealed class ActorHttpServer : IAsyncDisposable
             lock (_retirementGate) _retirements.Add(session);
             session.Completion = RunSessionAsync(session, http, admitted);
         }
+    }
+
+    // Descriptor or registration exhaustion is temporary and a client can
+    // cause it. Leave the connection in the backlog and try again shortly.
+    // Only a reactor that can no longer report readiness ends the listener.
+    private async Task RetryAcceptAsync(string reason)
+    {
+        if (_reactor.Failure is { } failure)
+            throw new IOException($"HTTP accept readiness ended: {reason}", failure);
+        try { await Task.Delay(AcceptRetryDelay, _stopping.Token); }
+        catch (OperationCanceledException) { }
     }
 
     private async Task RejectAsync(CarrierHttpConnection http)
@@ -298,7 +316,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
         finally { http.Dispose(); _rejections.Release(); }
     }
 
-    private async Task ErrorAsync(CarrierHttpConnection http, int status)
+    private async Task ErrorAsync(CarrierHttpConnection http, int status, bool drain = false)
     {
         // Once an exchange has begun its response, physical completion
         // (or lack of it) owns the connection decision. A later logical
@@ -312,6 +330,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
         {
             await http.WriteResponseAsync(status, "", ReadOnlyMemory<byte>.Empty,
                 new Dictionary<string, string>(), timeout.Token);
+            if (drain) await http.DrainRefusedRequestAsync(timeout.Token);
         }
         catch (IOException) { }
         catch (OperationCanceledException) { }
@@ -418,7 +437,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
         catch (HttpFramingException failure)
         {
             sourceExchange?.CompleteDirect(failure);
-            await ErrorAsync(http, failure.Status);
+            await ErrorAsync(http, failure.Status, drain: true);
         }
         catch (EndOfStreamException failure) { http.ForceClose(); sourceExchange?.CompleteDirect(failure); }
         catch (OperationCanceledException failure)

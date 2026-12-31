@@ -26,22 +26,40 @@ public sealed class HostContinuationScheduler : TaskScheduler, IDisposable
     public Task Run(Func<Task> operation) =>
         Task.Factory.StartNew(operation, CancellationToken.None, TaskCreationOptions.DenyChildAttach, this).Unwrap();
 
+    // An await continuation that QueueTask rejects is lost without an error,
+    // so work above the reservation waits here in FIFO order. It is non-empty
+    // only while every reserved place is in use.
+    private readonly Queue<Task> _overflow = new();
+
     protected override void QueueTask(Task task)
     {
         lock (_gate)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(HostContinuationScheduler));
             if (_pending >= _reservation)
-                throw new InvalidOperationException("Host continuation reservation exhausted");
+            {
+                _overflow.Enqueue(task);
+                return;
+            }
             ++_pending;
-            if (_submit(() =>
-                {
-                    lock (_gate) --_pending;
-                    TryExecuteTask(task);
-                })) return;
+            if (_submit(() => Execute(task))) return;
             --_pending;
             throw new InvalidOperationException("Host continuation scheduler closed");
         }
+    }
+
+    private void Execute(Task task)
+    {
+        Task? orphan = null;
+        lock (_gate)
+        {
+            // Hand this reserved place to the oldest waiting continuation.
+            if (!_overflow.TryDequeue(out Task? next)) --_pending;
+            else if (!_submit(() => Execute(next))) orphan = next;
+        }
+        TryExecuteTask(task);
+        // The carrier pool closed: finish accepted work on this carrier.
+        if (orphan is not null) Execute(orphan);
     }
 
     protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
