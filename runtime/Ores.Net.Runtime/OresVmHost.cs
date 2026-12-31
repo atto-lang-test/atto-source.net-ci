@@ -30,9 +30,10 @@ public sealed partial class OresVmHost
     public sealed class ActorTicket
     {
         internal ActorTicket(IsolateHandle isolate, ulong id, ulong epoch,
-            ActorMailbox mailbox, AttoActorStateHeap heap, int maxLiveReceives) {
+            ActorMailbox mailbox, AttoActorStateHeap heap, int maxLiveReceives, ActorKind kind) {
             Isolate = isolate; Id = id; Epoch = epoch; Mailbox = mailbox; Heap = heap;
             MaxLiveReceives = maxLiveReceives;
+            Kind = kind;
         }
         /// <summary>
         /// The one actor heap of this incarnation (atto-spec ch. 27 section 1):
@@ -59,6 +60,7 @@ public sealed partial class OresVmHost
         internal ActorTurnTicket? ActiveTurn { get; set; }
         internal readonly HashSet<ActorTurnTicket> LiveTurns = new();
         public int MaxLiveReceives { get; }
+        public ActorKind Kind { get; }
         internal TaskCompletionSource? TerminalReady { get; set; }
         internal ActorScheduler? PumpOwner { get; set; }
         internal int PumpCarrierThread { get; set; }
@@ -133,7 +135,7 @@ public sealed partial class OresVmHost
         internal required IsolateHandle Handle { get; init; }
         internal required int ActorLimit { get; init; }
         internal required int PinLimit { get; init; }
-        internal required int ActorWorkerLimit { get; init; }
+        internal required ActorDispatcherOptions DispatcherOptions { get; init; }
         internal ActorDispatchDomains? PumpDomains;
         internal required DurableLockQueues Durable { get; init; }
         internal Phase Phase;
@@ -246,10 +248,25 @@ public sealed partial class OresVmHost
     public IsolateHandle CreateIsolate(string tenantId, int maxActors, int maxResourcePins,
         IsolationMode isolation, long maxQueuedMailBytes, int maxActorWorkers, int maxQueuedMailRecords)
     {
-        if (maxQueuedMailRecords is < 1 or > DefaultHostMailRecords)
-            throw new ArgumentOutOfRangeException(nameof(maxQueuedMailRecords));
         if (maxActorWorkers is < 1 or > ActorDispatcherOptions.MaxWorkersPerDomain)
             throw new ArgumentOutOfRangeException(nameof(maxActorWorkers));
+        return CreateIsolate(tenantId, new ActorDispatcherOptions {
+            PrivateWorkers = maxActorWorkers, SharedWorkers = maxActorWorkers,
+            UntrustedWorkers = maxActorWorkers,
+            QueueCapacityPerDomain = Math.Clamp(maxActors, 1, ActorDispatcherOptions.MaxQueueCapacityPerDomain)
+        }, maxActors, maxResourcePins, isolation, maxQueuedMailBytes, maxQueuedMailRecords);
+    }
+
+    /// <summary>Configure independent worker domains of the trusted VM host.</summary>
+    public IsolateHandle CreateIsolate(string tenantId, ActorDispatcherOptions dispatcherOptions,
+        int maxActors = 64, int maxResourcePins = 1024,
+        IsolationMode isolation = IsolationMode.TrustedInProcess,
+        long maxQueuedMailBytes = 16L * 1024 * 1024, int maxQueuedMailRecords = DefaultTenantMailRecords)
+    {
+        ArgumentNullException.ThrowIfNull(dispatcherOptions);
+        dispatcherOptions.Validate();
+        if (maxQueuedMailRecords is < 1 or > DefaultHostMailRecords)
+            throw new ArgumentOutOfRangeException(nameof(maxQueuedMailRecords));
         // The host MUST never silently downgrade untrusted Wasm to an ordinary
         // CLR object graph or to the old native TenantVM spike. Native AOT of
         // this host does not by itself sandbox guest code.
@@ -275,7 +292,7 @@ public sealed partial class OresVmHost
             var handle = new IsolateHandle(tenantId, _nextGeneration++);
             _tenants.Add(tenantId, new TenantState {
                 Handle = handle, ActorLimit = maxActors, PinLimit = maxResourcePins,
-                ActorWorkerLimit = maxActorWorkers,
+                DispatcherOptions = dispatcherOptions,
                 MailLimit = maxQueuedMailBytes, MailRecordLimit = maxQueuedMailRecords,
                 Durable = new DurableLockQueues(handle.Generation)
             });
@@ -296,8 +313,14 @@ public sealed partial class OresVmHost
         RegisterActor(handle, id, serial: false);
 
     public ActorTicket RegisterActor(IsolateHandle handle, ulong id, bool serial,
-        int maxLiveReceives = 32)
+        int maxLiveReceives = 32) => RegisterActor(handle, id, ActorKind.Private, serial, maxLiveReceives);
+
+    /// <summary>Bind a trusted actor incarnation to its immutable carrier domain.</summary>
+    public ActorTicket RegisterActor(IsolateHandle handle, ulong id, ActorKind kind,
+        bool serial = false, int maxLiveReceives = 32)
     {
+        if (kind is not ActorKind.Private and not ActorKind.Shared)
+            throw new InvalidOperationException("trusted VM admits only shared and private actors");
         if (maxLiveReceives is < 1 or > 1024)
             throw new ArgumentOutOfRangeException(nameof(maxLiveReceives));
         lock (_gate) {
@@ -322,7 +345,7 @@ public sealed partial class OresVmHost
                 init = _spawnQuota?.BeginInit(permit);
                 heap = new AttoActorStateHeap(_actorHeapBudget);
                 mailbox = new ActorMailbox(id, messages, bytes);
-                var actor = new ActorTicket(handle, id, epoch, mailbox, heap, receives)
+                var actor = new ActorTicket(handle, id, epoch, mailbox, heap, receives, kind)
                     { SpawnPermit = permit };
                 if (init is { } lease) {
                     bool ready = _spawnQuota!.CompleteInit(lease, true);

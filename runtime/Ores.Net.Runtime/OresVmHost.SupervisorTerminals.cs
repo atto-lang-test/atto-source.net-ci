@@ -23,7 +23,8 @@ public sealed partial class OresVmHost
     /// A replacement with a reused ID obtains a distinct incarnation ticket.
     /// </summary>
     internal ActorTicket RegisterSupervisedActor(IsolateHandle handle,
-        ActorTicket parent, ulong childId, bool serial = false, int maxLiveReceives = 32)
+        ActorTicket parent, ulong childId, bool serial = false, int maxLiveReceives = 32,
+        ActorKind kind = ActorKind.Private)
     {
         lock (_gate) {
             var state = Check(handle);
@@ -36,7 +37,7 @@ public sealed partial class OresVmHost
             // admission, so ordinary admission rejection cannot leak a slot.
             var reservation = new SupervisorTerminalReservation(parent);
             state.SupervisorTerminals.EnsureCapacity(state.SupervisorTerminals.Count + 1);
-            var child = RegisterActor(handle, childId, serial, maxLiveReceives);
+            var child = RegisterActor(handle, childId, kind, serial, maxLiveReceives);
             state.SupervisorTerminals.Add((child.Id, child.Epoch), reservation);
             return child;
         }

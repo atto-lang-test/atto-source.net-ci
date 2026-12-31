@@ -93,14 +93,9 @@ public sealed partial class OresVmHost
                 actor.LiveTurns.Count != 0 || actor.StateKinds is null ||
                 !string.Equals(actor.StateLayoutIdentity, layout, StringComparison.Ordinal))
                 throw new InvalidOperationException("actor pump admission denied");
-            // One queued/running work item per actor pump, with queue capacity
-            // equal to the tenant actor limit. No suspended receive owns a lane.
-            domains = state.PumpDomains ??= new ActorDispatchDomains(new ActorDispatcherOptions {
-                PrivateWorkers = state.ActorWorkerLimit,
-                SharedWorkers = 1,
-                UntrustedWorkers = 1,
-                QueueCapacityPerDomain = state.ActorLimit
-            });
+            // One queued/running work item per actor pump in its immutable
+            // execution domain. No suspended receive owns a carrier lane.
+            domains = state.PumpDomains ??= new ActorDispatchDomains(state.DispatcherOptions);
             actor.PumpOwner = scheduler;
         }
 
@@ -238,7 +233,7 @@ public sealed partial class OresVmHost
                 stop.ThrowIfCancellationRequested();
                 var completion = new TaskCompletionSource<Task[]?>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
-                if (!domains.TryDispatch(ActorKind.Private, () => {
+                if (!domains.TryDispatch(actor.Kind, () => {
                     Task[]? result = null;
                     Exception? failure = null;
                     lock (_gate) actor.PumpCarrierThread = Environment.CurrentManagedThreadId;
