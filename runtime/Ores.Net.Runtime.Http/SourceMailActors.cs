@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Buffers.Binary;
 using System.Text;
 
@@ -9,6 +10,40 @@ public sealed record SourceSendError(long Code, string Message);
 /// <summary>State is null for a stateless actor.</summary>
 public sealed record SourceMailActorBehavior(Func<SourceMail, Task> RunReceive, SourceActorState? State,
     Func<SourceLocalActorContext, Task>? TearDown = null);
+
+public readonly struct SourceStepAwait(Task task)
+{
+    public Awaiter GetAwaiter() => new(task);
+
+    public readonly struct Awaiter(Task task) : ICriticalNotifyCompletion
+    {
+        public bool IsCompleted => task.IsCompleted;
+        public void GetResult()
+        {
+            SourceMailActorRef.CommitStep(task);
+            GuestAwaitResults.ObserveCompleted(task);
+        }
+        public void OnCompleted(Action continuation) => task.GetAwaiter().OnCompleted(continuation);
+        public void UnsafeOnCompleted(Action continuation) => task.GetAwaiter().UnsafeOnCompleted(continuation);
+    }
+}
+
+public readonly struct SourceStepAwait<T>(Task<T> task)
+{
+    public Awaiter GetAwaiter() => new(task);
+
+    public readonly struct Awaiter(Task<T> task) : ICriticalNotifyCompletion
+    {
+        public bool IsCompleted => task.IsCompleted;
+        public T GetResult()
+        {
+            SourceMailActorRef.CommitStep(task);
+            return GuestAwaitResults.ReadCompleted(task);
+        }
+        public void OnCompleted(Action continuation) => task.GetAwaiter().OnCompleted(continuation);
+        public void UnsafeOnCompleted(Action continuation) => task.GetAwaiter().UnsafeOnCompleted(continuation);
+    }
+}
 
 public sealed class SourceActorFailureException(string message, Exception inner) : Exception(message, inner);
 
@@ -533,6 +568,22 @@ public sealed class SourceMailActorRef
         if (TaskScheduler.Current is Frame frame) frame.Hold();
     }
 
+    /// <summary>An await a source program wrote. The step it ends commits
+    /// even when the work had already finished and the receive never paused.</summary>
+    public static SourceStepAwait AwaitStep(Task task) => new(task);
+    /// <inheritdoc cref="AwaitStep(Task)"/>
+    public static SourceStepAwait<T> AwaitStep<T>(Task<T> task) => new(task);
+
+    // A throw, a cancellation or another actor's failure appears after the
+    // await. A panic belongs to the step that was running, which it undoes.
+    internal static void CommitStep(Task done)
+    {
+        if (TaskScheduler.Current is not Frame frame || !frame.Running) return;
+        if (done.IsFaulted && done.Exception!.InnerException is not (GuestThrowSignal or OperationCanceledException or
+            SourceActorFailureException)) return;
+        frame.Owner.CommitTurn();
+    }
+
     /// <summary>One live receive or lifecycle hook. C# captures this scheduler
     /// at each await, so a timer or I/O completion can only post a resumption
     /// to the mailbox.</summary>
@@ -546,6 +597,7 @@ public sealed class SourceMailActorRef
         internal SourceMailActorRef Owner => owner;
         internal bool Retired { get; set; }
 
+        internal bool Running => s_running == this;
         internal void Hold() { if (s_running == this) owner._holder = this; }
 
         internal void RunTurn(ActorContext turn, Task segment)

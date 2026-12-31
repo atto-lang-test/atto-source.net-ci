@@ -197,7 +197,7 @@ public static partial class OresStructuredParser
                 RequireType(plan, SelectPlanType);
                 EnsureReadable(plan);
                 return new Value(SelectResultType, Access.Owned,
-                    $"(await GuestProcessIo.SelectAsync({plan.Code}))", Writable: true);
+                    $"({AwaitStep($"GuestProcessIo.SelectAsync({plan.Code})")})", Writable: true);
             }
             NominalType result = ReadType();
             ValidateType(result);
@@ -262,7 +262,7 @@ public static partial class OresStructuredParser
             if (merged is null) throw Error("SELECT", "selection requires at least one arm");
             Restore(merged);
             long site = ++nextSelectSite;
-            string call = $"(await SourceHttpEnvironment.SelectValueAsync({site}L, {string.Join(", ", cases)}))";
+            string call = $"({AwaitStep($"SourceHttpEnvironment.SelectValueAsync({site}L, {string.Join(", ", cases)})")})";
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
                 $"GuestProcessIo.MapValueSelection<{TypeCode(result)}>({call}, {string.Join(", ", arms)})", Writable: result.Owned);
         }

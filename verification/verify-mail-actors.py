@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 PROGRAMS = REPO / "contracts/mail-actors-v1"
 # name: (exit code, lines in order, or a set when actors may interleave)
 EXPECTED = {
+    "await-steps": (0, {"1: 99", "2: 99", "3: 99", "4: 99", "5: 99", "6: 100", "7: 100", "printing is not an await"}),
     "request-failed-turn-send": (2, ["sink got 4"]),
     "stage-failed-turn-send": (0, {"a", "sink got a"}),
     "failed-turn-send": (0, ["room for 512", "sink got 5", "sink got 6", "sink got 7", "seen 3"]),

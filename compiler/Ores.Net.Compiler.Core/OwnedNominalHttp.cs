@@ -746,6 +746,10 @@ public static partial class OresStructuredParser
             return false;
         }
 
+        // Every source await ends a step of a general actor's receive.
+        private string AwaitStep(string task) =>
+            mailActorKeys.Count == 0 ? $"await {task}" : $"await SourceMailActorRef.AwaitStep({task})";
+
         private Value AwaitValue(Value future)
         {
             if (inStateGuard) throw Error("STATE", "state guard may not suspend");
@@ -764,7 +768,7 @@ public static partial class OresStructuredParser
                 borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
                 borrowObserver?.Suspend(Current.Offset);
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                    $"(await {future.Code}.JoinAsync())", Writable: result.Owned);
+                    $"({AwaitStep($"{future.Code}.JoinAsync()")})", Writable: result.Owned);
             }
             if (InStageActor)
             {
@@ -808,7 +812,7 @@ public static partial class OresStructuredParser
             borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
             borrowObserver?.Suspend(Current.Offset);
             return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                result.Void ? $"await {future.Code}" : $"(await {future.Code}.TakeAsync())", Writable: result.Owned && !result.Shared);
+                result.Void ? AwaitStep(future.Code) : $"({AwaitStep($"{future.Code}.TakeAsync()")})", Writable: result.Owned && !result.Shared);
         }
 
         private bool TryStatement(int indentation)

@@ -1775,7 +1775,7 @@ public static partial class OresStructuredParser
                     Value value = CheckArgument(Expression(expected: payload), payload,
                         payload.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
                     Expect(";");
-                    Line(indentation, $"await {channel.Code}.WriteAsync({value.Code}, SourceHttpEnvironment.CurrentSourceCancellation());");
+                    Line(indentation, AwaitStep($"{channel.Code}.WriteAsync({value.Code}, SourceHttpEnvironment.CurrentSourceCancellation())") + ";");
                 }
                 else if (Take("set"))
                 {
@@ -2320,10 +2320,10 @@ public static partial class OresStructuredParser
                     if (!channel.Type.Channel) throw Error("TYPE", "readch requires a typed channel or stdin");
                     NominalType value = channel.Type.Argument!;
                     return new Value(value, value.Owned ? Access.Owned : Access.Value,
-                        $"(await {channel.Code}.ReadAsync(SourceHttpEnvironment.CurrentSourceCancellation()))", Writable: value.Owned);
+                        $"({AwaitStep($"{channel.Code}.ReadAsync(SourceHttpEnvironment.CurrentSourceCancellation())")})", Writable: value.Owned);
                 }
                 return new Value(new NominalType("Result", new NominalType("Option", Text), IoErrorValue),
-                    Access.Owned, "(await GuestProcessIo.ReadLineAsync())", Writable: true);
+                    Access.Owned, $"({AwaitStep("GuestProcessIo.ReadLineAsync()")})", Writable: true);
             }
             if (Take("await"))
             {
