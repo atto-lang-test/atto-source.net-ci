@@ -290,6 +290,10 @@ public sealed class ActorHttpServer : IAsyncDisposable
 
     private async Task AcceptBackoffAsync(int failures)
     {
+        // A failed reactor never reports readiness again. Retrying would leave
+        // a listener that looks alive and accepts nobody.
+        if (_reactor.Failure is { } failure)
+            throw new IOException("HTTP accept readiness ended", failure);
         try
         {
             await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1000, 5 << Math.Min(failures, 8))), _stopping.Token);
