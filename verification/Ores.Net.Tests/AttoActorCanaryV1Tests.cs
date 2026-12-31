@@ -140,7 +140,11 @@ internal static class AttoActorCanaryV1Tests
         var turn = Task.Run(() => cohort.Dispatch(11));
         entered.Wait();
         Equal(Deploy.Ok, cohort.StartCanary(Policy(1, 1000, 0, 10_000), 0, 1).Status, "start");
-        Equal(0L, cohort.TickCanary(1).Samples, "a tick does not wait for the running turn");
+        var tick = Task.Run(() => cohort.TickCanary(1));
+        var waited = !tick.Wait(20_000);
+        if (waited) release.Set();
+        Require(!waited, "a tick does not wait for the running turn");
+        Equal(0L, tick.Result.Samples, "nothing finished yet");
         release.Set();
         try { Equal(1L, turn.GetAwaiter().GetResult(), "v1 finished its turn"); Require(!crashes, "must crash"); }
         catch (DivideByZeroException) { Require(crashes, "must not crash"); }
@@ -154,6 +158,39 @@ internal static class AttoActorCanaryV1Tests
             Equal(3L, TrySend(cohort, 11), "v2 on v1's state");
             Equal(Phase.Promoted, cohort.TickCanary(3).Phase, "v2's own turn is evidence");
         }
+    }
+
+    /// <summary>
+    /// An actor that was dead before traffic reached it never had the candidate: neither its crash nor
+    /// the restart that replaces it says anything about it. Its replacement counts normally.
+    /// </summary>
+    private static void DeadBeforeRoutingIsNotTheCandidatesFailure()
+    {
+        var crash = false;
+        var v1 = Code("v1c", scope => crash ? throw new DivideByZeroException("v1 fault") : scope.AddInt64(0, 1));
+        var early = KeysIn(0, 5000, 1)[0];
+        var late = KeysIn(5000, 10_000, 1)[0];
+        var other = KeysIn(0, 5000, 2)[1];
+        var cohort = Open(v1, new[] { early, late, other });
+        Equal(Deploy.Ok, cohort.Stage(V2Doubles), "stage");
+        crash = true;
+        ExpectFault(cohort, early);
+        crash = false;
+        Equal(Deploy.Ok, cohort.StartCanary(Policy(1, 100, 0, 5000, 10_000), 0, 1).Status, "start");
+        Equal(0L, cohort.TickCanary(1).Failures, "dead at the first step");
+        var again = cohort.RestartMember(early, cohort.Member(early).Actor, 50);
+        Equal(cohort.CandidateImage, again.Image, "restarted on the routed image");
+        Equal((Phase.Running, 0L), (cohort.TickCanary(2).Phase, cohort.TickCanary(2).Failures), "nor is its restart");
+        crash = true;
+        ExpectFault(cohort, late);
+        crash = false;
+        Equal(2L, TrySend(cohort, other), "evidence");
+        var report = cohort.TickCanary(3);
+        Equal((1, 0L), (report.Step, report.Failures), "dead at a later step");
+        Equal(Deploy.Ok, cohort.RestartMember(late, cohort.Member(late).Actor, 51).Status, "restart");
+        Equal(0L, cohort.TickCanary(4).Failures, "nor is that restart");
+        Equal(2L, TrySend(cohort, late), "the replacement runs the candidate");
+        Equal(Phase.Promoted, cohort.TickCanary(5).Phase, "and is evidence");
     }
 
     private static void RefusedSwitchIsOneFailureAndRetriedOnlyOnRequest()
@@ -181,12 +218,13 @@ internal static class AttoActorCanaryV1Tests
         var cohort = Open(V1, keys);
         var replies = new Dictionary<ulong, long>();
         var asked = 0;
+        var locked = false;
         Equal(Deploy.Ok, cohort.Stage(V3Unhealthy), "stage");
         Equal(Deploy.Ok, cohort.StartCanary(new AttoCanaryPolicyV1(new[] { 5000, 10_000 }, 100, 100, 0, member => {
             asked++;
             Require(member.OnCandidate, "asked about a stable member");
             // Another thread can use the cohort meanwhile, so no lock is held.
-            Require(Task.Run(() => cohort.Member(member.Key)).Wait(10_000), "host code ran under the cohort's lock");
+            locked = locked || !Task.Run(() => cohort.Member(member.Key)).Wait(10_000);
             return throwing ? throw new IOException("no metrics") : replies[member.Key] >= 0;
         }), 0, 1).Status, "start");
         Equal(Phase.Running, cohort.TickCanary(1).Phase, "nothing to judge yet");
@@ -195,6 +233,7 @@ internal static class AttoActorCanaryV1Tests
         Equal(Deploy.NoEligibleRoute, cohort.TryEnqueue(keys[0]), "checked again at admission");
         Equal(Phase.RollingBack, cohort.TickCanary(2).Phase, "unhealthy");
         Equal(Phase.RolledBack, cohort.TickCanary(2).Phase, "rolled back");
+        Require(!locked, "host code ran under the cohort's lock");
         foreach (var key in keys) Equal(2L, TrySend(cohort, key), "v1 again, on the state v3 left");
     }
 
@@ -267,8 +306,9 @@ internal static class AttoActorCanaryV1Tests
         Require(cohort.Reconcile(), "back on stable");
 
         var steps = new[] { 10_000 };
-        Equal(Deploy.Ok, cohort.StartCanary(new AttoCanaryPolicyV1(steps, 1, 10, 0), 0, 3).Status, "start");
-        steps[0] = 1; // the policy keeps its own copy
+        var copied = new AttoCanaryPolicyV1(steps, 1, 10, 0);
+        steps[0] = 1;
+        Equal(Deploy.Ok, cohort.StartCanary(copied, 0, 3).Status, "a policy keeps its own copy of the steps");
         Equal(Deploy.Busy, cohort.StartCanary(good, 0, 4).Status, "one rollout");
         Equal(Deploy.Busy, cohort.SetTraffic(0, 4), "traffic");
         Equal(Deploy.Busy, cohort.Promote(4), "promote");
@@ -313,6 +353,7 @@ internal static class AttoActorCanaryV1Tests
         MissedDeadlineRollsBack();
         OldImageTurnsAreNotEvidence(crashes: false);
         OldImageTurnsAreNotEvidence(crashes: true);
+        DeadBeforeRoutingIsNotTheCandidatesFailure();
         RefusedSwitchIsOneFailureAndRetriedOnlyOnRequest();
         FailedHealthCheckRollsBack(throwing: false);
         FailedHealthCheckRollsBack(throwing: true);
