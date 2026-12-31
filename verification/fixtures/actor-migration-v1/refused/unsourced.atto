@@ -5,7 +5,7 @@ define serial actor Counter as
 
   upgrade from (int total) as |old, s| -> { s.sum = old.total; }
 
-  on_start(): void {
+  on_start(): void using state.write {
     self.handle_state(critical-write |s| -> { s.extra = 1; });
     return;
   }

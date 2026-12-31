@@ -14,7 +14,7 @@ define serial actor Counter as
     s.origin = 0 - old.average;
   }
 
-  on_start(): void {
+  on_start(): void using state.write {
     self.handle_state(critical-write |s| -> { s.origin = 100; });
     return;
   }

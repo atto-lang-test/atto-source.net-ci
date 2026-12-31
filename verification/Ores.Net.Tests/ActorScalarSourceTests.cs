@@ -87,6 +87,21 @@ internal static class ActorScalarSourceTests
         Refuses(Actor("self.handle_state(critical-write |s| -> { s.a = 1; });", fields: "val int a = 0;"), "cannot be reassigned", "val field");
         Refuses(Actor("self.send(1);", fields: "let int a;"), "needs a literal", "a field nothing sets");
 
+        // A hook that declares its state effects declares every guard kind it uses.
+        const string Both = "self.handle_state(critical-write |s| -> { s.a = 4; }); self.send(self.handle_state(critical-read |s| -> s.a));";
+        string Declares(string start, string receive) => Actor(Both, "self.handle_state(critical-write |s| -> { s.a = 1; });")
+            .Replace("on_start(): void", "on_start(): void " + start, StringComparison.Ordinal)
+            .Replace("mail): void", "mail): void " + receive, StringComparison.Ordinal);
+        foreach (var (start, receive) in new[] { ("using state.write", ""), ("using state.read, state.write", "using state.write, state.read") })
+            _ = OresParser.InspectScalarActor(Declares(start, receive));
+        foreach (var (start, receive, expected) in new[]
+        {
+            ("using state.read", "", "E_STATE_EFFECT: on_start uses critical-write and must declare 'using state.write'"),
+            ("", "using state.write", "E_STATE_EFFECT: receive uses critical-read and must declare 'using state.read'"),
+            ("using state.write, state.write", "", "duplicate function effect 'state.write'"),
+            ("using state.own", "", "unknown function effect 'state.own'"),
+        }) Refuses(Declares(start, receive), expected, start + receive);
+
         // Constants reach C# through calls, so arithmetic that fails is still compiled, and fails at run time.
         var edges = ActorGenerationSourceEmitter.EmitCSharp(OresParser.InspectScalarActor(Actor(
             "self.handle_state(critical-write |s| -> { s.a = -9223372036854775808; s.b = if not (s.a < -1) || 1 eq 1 then -(3) else 4 fi; }); " +

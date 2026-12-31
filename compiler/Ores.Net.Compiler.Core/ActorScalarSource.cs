@@ -134,6 +134,7 @@ public sealed class VerifiedScalarActor
 /// and <c>self.handle_state(critical-read |s| -> expr)</c>. Rules and diagnostics of the
 /// migration blocks are those of atto-spec proposals/actor-upgrade-from-syntax-v1.md,
 /// shared with the LLVM, Cranelift and Java compilers.
+/// A hook may declare its guards, as in <c>on_start(): void using state.write {</c>.
 /// </summary>
 public static partial class OresParser
 {
@@ -223,14 +224,21 @@ public static partial class OresParser
             var start = new List<(int, ActorScalarExpression)>();
             if (Take("on_start"))
             {
-                Expect("(", ")", ":", "void", "{");
+                Expect("(", ")", ":", "void");
+                var declared = StateEffects();
+                var body = _at;
+                Expect("{");
                 while (At().Text == "self") WriteGuard(fields, null, start);
                 Expect("return", ";", "}");
+                CheckStateEffects(declared, body, "on_start");
             }
             SkipBlocks(blocks);
             Expect("receive", "(", "ActorMail", "<", "int", ">");
             var mail = Name();
-            Expect(")", ":", "void", "{");
+            Expect(")", ":", "void");
+            var effects = StateEffects();
+            var receiveBody = _at;
+            Expect("{");
             var receive = new List<(int Field, ActorScalarExpression)>();
             ActorScalarExpression? reply = null;
             while (At().Text == "self")
@@ -245,6 +253,7 @@ public static partial class OresParser
                 WriteGuard(fields, mail, receive);
             }
             Expect("return", ";", "}");
+            CheckStateEffects(effects, receiveBody, "receive");
             if (receive.Find(write => !fields[write.Field].Mutable) is { Item2: not null } constant)
                 throw Error($"scalar actor: val field '{fields[constant.Field].Name}' cannot be reassigned in receive");
             SkipBlocks(blocks);
@@ -284,6 +293,33 @@ public static partial class OresParser
             }
             return state.Select((word, i) => word ?? throw new FormatException(
                 $"scalar actor: field '{fields[i].Name}' needs a literal or an assignment in on_start")).ToArray();
+        }
+
+        /// <summary><c>using state.read, state.write</c> after a hook's result: the guard kinds it allows.</summary>
+        private HashSet<string>? StateEffects()
+        {
+            if (!Take("using")) return null;
+            var declared = new HashSet<string>(StringComparer.Ordinal);
+            do
+            {
+                Expect("state", ".");
+                var mode = At().Text;
+                if (mode is not ("read" or "write")) throw Error($"unknown function effect 'state.{mode}'");
+                if (!declared.Add(mode)) throw Error($"duplicate function effect 'state.{mode}'");
+                _at++;
+            } while (Take(","));
+            return declared;
+        }
+
+        /// <summary>A hook that declares its effects declares every guard kind used since <paramref name="body"/>.</summary>
+        private void CheckStateEffects(HashSet<string>? declared, int body, string hook)
+        {
+            if (declared is null) return;
+            foreach (var mode in new[] { "write", "read" })
+                if (!declared.Contains(mode) && Enumerable.Range(body, _at - body).Any(i =>
+                        tokens[i].Text == "critical" && tokens[i + 2].Text == mode))
+                    throw new FormatException(
+                        $"E_STATE_EFFECT: {hook} uses critical-{mode} and must declare 'using state.{mode}'");
         }
 
         private static FormatException Sealed(string member) => new($"E_SEALED: actor state '{member}' cannot be read or " +
