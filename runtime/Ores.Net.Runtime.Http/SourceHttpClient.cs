@@ -18,6 +18,12 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
     private readonly List<Task> _operations = [];
     private bool _closed;
     private int _opening, _configuredConnections, _configuredWaiters;
+    // The transport owns framing and every hop-by-hop field.
+    private static readonly HashSet<string> TransportHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Host", "Connection", "Content-Length", "Transfer-Encoding",
+        "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade"
+    };
     private const int RootConnectionLimit = 256, RootOpeningLimit = 256;
 
     internal SourceHttpClientHost(SocketReadinessReactor reactor, HostContinuationScheduler scheduler, CancellationToken root)
@@ -100,10 +106,7 @@ internal sealed class SourceHttpClientHost : IAsyncDisposable
         foreach (var header in headers)
         {
             if (header.Key.Length == 0 || !header.Key.All(Token) || header.Value.Any(c => c < ' ' || c >= 127) ||
-                header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                TransportHeaders.Contains(header.Key))
                 throw GuestResults.Throw(Error("HttpError", "Invalid HTTP request header"));
             if (header.Key.Length + header.Value.Length + requestText.Length > 8186)
                 throw GuestResults.Throw(Error("ResourceLimitError", "HTTP request headers exceed quota"));

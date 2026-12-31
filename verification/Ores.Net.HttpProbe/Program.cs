@@ -25,6 +25,7 @@ await StageOperationProbe.Run();
 await SourceHeaderValidationProbe.Run();
 await SourceHttpMemberReturnProbe.Run();
 await SourceHttpReadRelayProbe.Run();
+await SourceAdmissionPressureProbe.Run();
 
 using var reactor = new SocketReadinessReactor(256);
 using var actors = new ActorRuntime(new ActorRuntimeOptions
