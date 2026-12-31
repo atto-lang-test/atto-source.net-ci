@@ -231,6 +231,21 @@ internal sealed class CarrierHttpConnection : IDisposable
         }
     }
 
+    // The peer may still be sending a request that was refused part way.
+    // Closing with unread input resets TCP and can destroy the error response,
+    // so end our side first and discard a bounded amount of input until EOF.
+    internal async Task DrainRefusedRequestAsync(CancellationToken cancellation)
+    {
+        try { _transport.Socket.Shutdown(SocketShutdown.Send); }
+        catch (SocketException) { return; }
+        for (int discarded = 0; discarded < 64 * 1024;)
+        {
+            int count = await TransferAsync(_transport.Input, false, cancellation);
+            if (count == 0) return;
+            discarded += count;
+        }
+    }
+
     private async Task FillAsync(CancellationToken cancellation)
     {
         _transport.End = await TransferAsync(_transport.Input, false, cancellation);
@@ -292,21 +307,6 @@ internal sealed class CarrierHttpConnection : IDisposable
         if (Method != "HEAD" && status is not (204 or 205 or 304))
             await WriteAllAsync("0\r\n\r\n"u8.ToArray(), cancellation);
         _finished = true;
-    }
-
-    // The peer may still be sending a request that was refused part way.
-    // Closing with unread input resets TCP and can destroy the error response,
-    // so end our side first and discard a bounded amount of input until EOF.
-    internal async Task DrainRefusedRequestAsync(CancellationToken cancellation)
-    {
-        try { _transport.Socket.Shutdown(SocketShutdown.Send); }
-        catch (SocketException) { return; }
-        for (int discarded = 0; discarded < 64 * 1024;)
-        {
-            int count = await TransferAsync(_transport.Input, false, cancellation);
-            if (count == 0) return;
-            discarded += count;
-        }
     }
 
     private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
