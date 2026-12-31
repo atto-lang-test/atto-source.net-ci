@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text;
+
 namespace Ores.Net.Compiler;
 
 public static partial class OresStructuredParser
@@ -13,6 +16,99 @@ public static partial class OresStructuredParser
         private readonly Dictionary<string, Dictionary<string, Method>> mailHelpers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Class> attachedStates = new(StringComparer.Ordinal);
         private bool InMailActor => method?.ActorKey is { } key && mailActorKeys.Contains(key);
+
+        // A foreach variable cannot be passed by reference.
+        private readonly HashSet<Binding> loopElements = [];
+        private bool SavesActorFrames => mailActorKeys.Count != 0;
+
+        // Moves every live value that the actor's heap can hold into it for the
+        // time of the suspension. The rest stays in the C# state machine.
+        // A value that a task or stream closure uses stays too: the closure may
+        // run while this function waits. Closures can follow the await in a
+        // loop, so the list is completed at the end of the function.
+        private readonly List<(string Code, string Type, string Kind)[]> savedAwaits = [];
+        private readonly HashSet<string> capturedLocals = new(StringComparer.Ordinal);
+
+        private string SavedAwait(string save, string arguments)
+        {
+            savedAwaits.Add(scopes.Skip(Math.Max(0, taskCaptureScope)).SelectMany(scope => scope.Values)
+                .Where(binding => binding is { Live: true, Loan: null } && !loopElements.Contains(binding))
+                .Select(binding => (binding.Code, Type: TypeCode(binding.Type), Kind: FrameKind(binding)!))
+                .Where(value => value.Kind is not null).ToArray());
+            int id = savedAwaits.Count - 1;
+            return $"\u0001{id}\u0001SourceActorFrame.{save}({arguments})\u0002{id}\u0002";
+        }
+
+        private void CompleteSavedAwaits(int start)
+        {
+            if (savedAwaits.Count == 0) return;
+            string body = System.Text.RegularExpressions.Regex.Replace(output.ToString(start, output.Length - start),
+                "([\u0001\u0002])([0-9]+)\\1", match =>
+                {
+                    bool opens = match.Value[0] == '\u0001';
+                    var values = savedAwaits[int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture)]
+                        .Where(value => !capturedLocals.Contains(value.Code)).ToArray();
+                    if (values.Length == 0) return opens ? "(await " : ").Done()";
+                    string shape = string.Join(", ", values.Select((value, at) => $"ref {value.Type} v{at}"));
+                    if (!savedShapes.TryGetValue(shape, out var saved))
+                        savedShapes.Add(shape, saved = (savedShapes.Count, [.. values.Select(value => value.Kind)]));
+                    string locals = string.Join(", ", values.Select(value => "ref " + value.Code));
+                    return opens ? $"SavedFrames.Load{saved.Id}(await SavedFrames.Save{saved.Id}(" : $", {locals}), {locals})";
+                });
+            output.Length = start;
+            output.Append(body);
+        }
+
+        // By parameter list: one pair of helpers for each combination of types.
+        private readonly Dictionary<string, (int Id, string[] Kinds)> savedShapes = new(StringComparer.Ordinal);
+
+        // Not inlined: their temporaries would stay on the machine stack of
+        // every caller while the next nested call runs.
+        private void EmitSavedFrames()
+        {
+            if (savedShapes.Count == 0) return;
+            Line(0, "internal static class SavedFrames");
+            Line(0, "{");
+            foreach (var (shape, (id, kinds)) in savedShapes)
+            {
+                string Steps(string step) => string.Concat(kinds.Select((kind, at) => kind.Split(':') is [var name, var write, var read]
+                    ? $".{step}{name}(ref v{at}, {(step == "Put" ? write : read)})" : $".{step}{kind}(ref v{at})"));
+                Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
+                Line(1, $"internal static SourceSaving<TResult> Save{id}<TResult>(SourceSaving<TResult> frame, {shape}) => frame{Steps("Put")};");
+                Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
+                Line(1, $"internal static TResult Load{id}<TResult>(SourceResumed<TResult> frame, {shape}) => frame{Steps("Take")}.Done();");
+            }
+            foreach (var (type, (id, write, read)) in savedValues)
+            {
+                Line(1, $"private static string Write{id}({type} value) {{ var cells = new StringBuilder(); {write} return cells.ToString(); }}");
+                Line(1, $"private static {type} Read{id}(string text) {{ ReadOnlySpan<char> cells = text; return {read}; }}");
+            }
+            Line(0, "}");
+        }
+
+        private string OutputAwait(string task, string mail) => SavesActorFrames
+            ? SavedAwait("SaveOutput", task + ", " + mail) : $"await SourceHttpEnvironment.Await({task}, {mail})";
+
+        // An object comes back as a new one, so nothing else may hold it during
+        // the wait. The language allows no loan of a local across an await, with
+        // one exception: the awaited call may borrow it. Such a local is named
+        // in the statement before the end of the call, and stays for this wait.
+        private string? FrameKind(Binding binding)
+        {
+            NominalType type = binding.Type;
+            if (type.Scalar || IsMailActorReference(type)) return "";
+            if (type.Enum) return EnumOf(type).Plain ? "Tag" : "Cells";
+            if (!Storable(type) || !binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
+            for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
+            if (!type.Option && !type.Result && !type.Array) return "Cells";
+            string code = TypeCode(type);
+            if (!savedValues.TryGetValue(code, out var saved))
+                savedValues.Add(code, saved = (savedValues.Count, WriteCell(type, "value"), ReadCell(type)));
+            return $"Value:SavedFrames.Write{saved.Id}:SavedFrames.Read{saved.Id}";
+        }
+
+        // By type: how a value that has no functions of its own is stored.
+        private readonly Dictionary<string, (int Id, string Write, string Read)> savedValues = new(StringComparer.Ordinal);
 
         // Names are collected before bodies, so actors may refer to each other
         // and an out-of-line method or state block may precede its actor.
