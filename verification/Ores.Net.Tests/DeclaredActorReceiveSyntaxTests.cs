@@ -56,6 +56,11 @@ internal static class DeclaredActorReceiveSyntaxTests
                 DeclaredActorReceiveSyntax.EvidenceScope == "PARSED_SOURCE_ONLY_NOT_EXECUTED",
             "typed, unprivileged receive AST differs from canonical source");
 
+        string bare = receive.Replace("self.handle_state(", "handle_state(", StringComparison.Ordinal);
+        Require(bare != receive && OresParser.InspectDeclaredActorReceive(bare) == checkedSyntax,
+            "handle_state and self.handle_state are one intrinsic");
+        Reject(receive.Replace("self.handle_state(", "imports::handle_state(", StringComparison.Ordinal),
+            "an imported function cannot guard state");
         Reject(receive.Replace("critical-read |s| -> s.total",
             "critical-read |s| -> { self.send(s.total); }",
             StringComparison.Ordinal), "mailbox publication inside live read loan");
