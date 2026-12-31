@@ -71,11 +71,17 @@ public static partial class OresStructuredParser
             Line(0, "{");
             foreach (var (shape, (id, kinds)) in savedShapes)
             {
-                string Steps(string step) => string.Concat(kinds.Select((kind, at) => $".{step}{kind}(ref v{at})"));
+                string Steps(string step) => string.Concat(kinds.Select((kind, at) => kind.Split(':') is [var name, var write, var read]
+                    ? $".{step}{name}(ref v{at}, {(step == "Put" ? write : read)})" : $".{step}{kind}(ref v{at})"));
                 Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
                 Line(1, $"internal static SourceSaving<TResult> Save{id}<TResult>(SourceSaving<TResult> frame, {shape}) => frame{Steps("Put")};");
                 Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
                 Line(1, $"internal static TResult Load{id}<TResult>(SourceResumed<TResult> frame, {shape}) => frame{Steps("Take")}.Done();");
+            }
+            foreach (var (type, (id, write, read)) in savedValues)
+            {
+                Line(1, $"private static string Write{id}({type} value) {{ var cells = new StringBuilder(); {write} return cells.ToString(); }}");
+                Line(1, $"private static {type} Read{id}(string text) {{ ReadOnlySpan<char> cells = text; return {read}; }}");
             }
             Line(0, "}");
         }
@@ -83,13 +89,26 @@ public static partial class OresStructuredParser
         private string OutputAwait(string task, string mail) => SavesActorFrames
             ? SavedAwait("SaveOutput", task + ", " + mail) : $"await SourceHttpEnvironment.Await({task}, {mail})";
 
-        // A name for a class message in a match arm only reads it, so it can be
-        // copied. An owned class may have a loan elsewhere and stays.
-        private string? FrameKind(Binding binding) => FrameKind(binding.Type) ??
-            (!binding.Owns && !binding.Writable && StorableClass(binding.Type) ? "Cells" : null);
+        // An object comes back as a new one, so nothing else may hold it during
+        // the wait. The language allows no loan of a local across an await, with
+        // one exception: the awaited call may borrow it. Such a local is named
+        // in the statement before the end of the call, and stays for this wait.
+        private string? FrameKind(Binding binding)
+        {
+            NominalType type = binding.Type;
+            if (type.Scalar || IsMailActorReference(type)) return "";
+            if (type.Enum) return EnumOf(type).Plain ? "Tag" : "Cells";
+            if (!Storable(type) || !binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
+            for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
+            if (!type.Option && !type.Result && !type.Array) return "Cells";
+            string code = TypeCode(type);
+            if (!savedValues.TryGetValue(code, out var saved))
+                savedValues.Add(code, saved = (savedValues.Count, WriteCell(type, "value"), ReadCell(type)));
+            return $"Value:SavedFrames.Write{saved.Id}:SavedFrames.Read{saved.Id}";
+        }
 
-        private string? FrameKind(NominalType type) =>
-            type.Scalar || IsMailActorReference(type) ? "" : !type.Enum ? null : EnumOf(type).Plain ? "Tag" : "Cells";
+        // By type: how a value that has no functions of its own is stored.
+        private readonly Dictionary<string, (int Id, string Write, string Read)> savedValues = new(StringComparer.Ordinal);
 
         // Names are collected before bodies, so actors may refer to each other
         // and an out-of-line method or state block may precede its actor.

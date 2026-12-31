@@ -1204,7 +1204,7 @@ public static partial class OresStructuredParser
                         ? (int)value : throw new ArgumentOutOfRangeException(nameof(value));
                 }
 
-                internal sealed class GuestArray<T>
+                internal sealed partial class GuestArray<T>
                 {
                     private readonly List<T> items = new();
                     internal long Size => items.Count;
@@ -1230,7 +1230,7 @@ public static partial class OresStructuredParser
                     }
                 }
 
-                internal sealed class GuestOption<T>
+                internal sealed partial class GuestOption<T>
                 {
                     private bool present;
                     private T value;
@@ -1256,7 +1256,7 @@ public static partial class OresStructuredParser
 
                 internal readonly struct GuestUnit { }
 
-                internal sealed class GuestResult<T, E>
+                internal sealed partial class GuestResult<T, E>
                 {
                     private int tag;
                     private T value;
@@ -1483,6 +1483,7 @@ public static partial class OresStructuredParser
             int bodyOutput = output.Length;
             savedAwaits.Clear();
             capturedLocals.Clear();
+            statementStart = index;
             Line(1, declarationText);
             Line(1, "{");
             if (MayRecurse(declaration))
@@ -1730,7 +1731,7 @@ public static partial class OresStructuredParser
                 if (returns) throw Error("FLOW", "unreachable statement");
                 if (++emittedStatements > 32768) throw Error("LIMIT", "statement budget");
                 EndUnusedReturnedReadLoans();
-                conditionalDepth = 0; hoistedEffects = evaluatedEffects; statementIndentation = indentation;
+                conditionalDepth = 0; hoistedEffects = evaluatedEffects; statementIndentation = indentation; statementStart = index;
                 if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
                     throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
                 if (method.ActorKey is not null && Current.Text == "self" &&

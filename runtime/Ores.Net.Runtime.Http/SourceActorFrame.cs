@@ -180,6 +180,11 @@ public readonly struct SourceSaving<TResult>
         if (_place is SourceMailActorRef actor) { actor.PutFrame(value.Encode()); value = default!; }
         return this;
     }
+    public SourceSaving<TResult> PutValue<T>(ref T value, Func<T, string> write)
+    {
+        if (_place is SourceMailActorRef actor) { actor.PutFrame(write(value)); value = default!; }
+        return this;
+    }
     public Awaiter GetAwaiter() => new(_place is SourceMailActorRef actor ? actor.StoreFrame() : _place);
 
     public readonly struct Awaiter : ICriticalNotifyCompletion
@@ -227,6 +232,11 @@ public readonly struct SourceResumed<TResult>
     public SourceResumed<TResult> TakeCells<T>(ref T value) where T : ISourceFrameCells<T>
     {
         if (_place is SourceFrameBlock block) value = T.Decode(block.Text());
+        return this;
+    }
+    public SourceResumed<TResult> TakeValue<T>(ref T value, Func<string, T> read)
+    {
+        if (_place is SourceFrameBlock block) value = read(block.Text());
         return this;
     }
 
