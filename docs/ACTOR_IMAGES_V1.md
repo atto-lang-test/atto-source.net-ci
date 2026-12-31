@@ -62,6 +62,10 @@ unload, so code cannot disappear under a live actor.
 
 ## Limits
 
+- File reads and writes are asynchronous, but the operating system maps the
+  library synchronously. Security software may scan a new library first, which
+  took over two seconds on one busy Mac. Await `LoadAsync` before you
+  touch any actor, and do not call it from an actor's turn.
 - The actor profile is the one hosted dispatch supports now: one method without
   parameters that adds one to an `int` field, and `int` and `bool` state.
 - Linux and macOS only. Build the image on the same system and processor type as

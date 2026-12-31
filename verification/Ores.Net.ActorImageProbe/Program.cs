@@ -54,6 +54,20 @@ void UnloadsWhenUnreachable()
     Require(live.Send() == 1001, "v2 still runs after v1 was unloaded");
 }
 
+// The program's own thread pool may grow, but an image with a runtime inside would add a thread each time.
+[MethodImpl(MethodImplOptions.NoInlining)]
+void ImagesHaveNoThreads()
+{
+    const int count = 12;
+    int Threads() { using var self = Process.GetCurrentProcess(); return self.Threads.Count; }
+    var before = Threads();
+    var loaded = Enumerable.Range(0, count).Select(_ => Load("v1")).ToArray();
+    Require(Images.Mapped() >= count, "every load has its own copy");
+    var added = Threads() - before;
+    Require(added < count, $"{count} images added {added} threads");
+    GC.KeepAlive(loaded);
+}
+
 // Other threads collect while the actor runs; every turn enters the image and calls back.
 void RunsDuringCollections()
 {
@@ -81,10 +95,8 @@ void OverflowIsTheHostsException()
 
 Require(RuntimeFeature.IsDynamicCodeSupported != native, "the program is not the kind of host this run is for");
 Require(Images.Mapped() == 0, "nothing is loaded at the start");
-var threads = Process.GetCurrentProcess().Threads.Count;
 UnloadsWhenUnreachable();
-// The CLR starts compiler threads of its own, so only the native program can be exact.
-if (native) Require(Process.GetCurrentProcess().Threads.Count <= threads, "loading started a thread");
+ImagesHaveNoThreads();
 Images.Collect();
 Require(Images.Mapped() == 0, "every image is unloaded once nothing uses it");
 
