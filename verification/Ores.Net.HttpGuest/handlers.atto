@@ -1,4 +1,4 @@
-define actor SharedHello as
+define shared actor SharedHello as
   susp receive(ActorMail<String> mail): void {
     val request = http.claim(mail.value);
     request.set_header("X-Actor-Mode", "initial");
@@ -10,7 +10,7 @@ define actor SharedHello as
   }
 end
 
-define isoactor IsolatedEcho as
+define isolated actor IsolatedEcho as
   suspends receive(ActorMail<String> mail): void {
     val request = http.claim(mail.value);
     request.set_header("X-Actor-Mode", "isolated");
@@ -19,5 +19,12 @@ define isoactor IsolatedEcho as
     await request.respond(201, "text/plain; charset=utf-8", body);
     self.end();
     return;
+  }
+end
+
+define unary http actor UnaryEcho receives HttpRequest sends HttpResponse as
+  susp receive(ActorMail<HttpRequest> mail): HttpResponse {
+    val body = await mail.value.body_text();
+    return http.response(200, "text/plain; charset=utf-8", body);
   }
 end

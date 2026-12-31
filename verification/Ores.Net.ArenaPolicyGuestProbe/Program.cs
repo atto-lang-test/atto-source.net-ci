@@ -19,8 +19,8 @@ static string ReadPinned(string path, string expected)
     return Encoding.UTF8.GetString(bytes);
 }
 string[] bodies=new[]{
-    ReadPinned("stdlib/policy/core/arena_limits.atto","d0a368c312ed27debf0cefb31b68c16cbcf5266e"),
-    ReadPinned("stdlib/policy/alloc/arena_lifecycle.atto","fbd7346de30eecb8b92ec7fe53ea39a5e9907b81"),
+    ReadPinned("vendor/atto-stdlib/upstream/stdlib/core/policy/arena_limits.atto","541e158913935647d9032a55f24e75a7a6ddde97"),
+    ReadPinned("vendor/atto-stdlib/upstream/stdlib/alloc/policy/arena_lifecycle.atto","1e95189c87762a4698f6da2a040dbacd2b14a7fa"),
     ReadPinned("tests/fixtures/arena-quota-lifecycle-guest.atto","2b1eb28f07b792f2727abe9a5691849f024e304a")
 };
 string source=string.Join("\n",bodies);

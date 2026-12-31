@@ -908,8 +908,64 @@ internal sealed partial class Parser
     // source-synthesized helper as if it were a user callable.
     internal List<Function> ParseIndexDeclarations() => ParseCore(true);
 
+    // A fresh local with no escaping references or observable allocation.
+    // Reduce only after checking the entire getter and its only call.
+    private List<Function> ParseGroupedGetter()
+    {
+        string Member()
+        {
+            string id = Name();
+            if (id is "self" or "impl" or "mtd" or "new" or "end" or "as" or "class"
+                or "struct" or "init" or "constructor" or "main" or "private" or "_")
+                throw new CompilerError("E_IMPL_NAME", id);
+            return id;
+        }
+        bool value = Eat("define");
+        if (value) Require("struct");
+        else { Require("declare"); Require("class"); }
+        string owner = Peek;
+        if (owner.Length is 0 or > 64 || !char.IsAsciiLetterUpper(owner[0])
+            || owner is "Int" or "Bool" or "String" or "ActorRef" or "Array" or "Option" or "Result")
+            throw new CompilerError("E_IMPL_OWNER", owner);
+        _position++;
+        string field = "";
+        if (value) {
+            Require("as"); Require("pub"); field = Member();
+            Require(":"); Require("int"); Require(";"); Require("end");
+        } else Require(";");
+        Require("impl"); Require(owner); Require("as"); Require("pub"); Require("mtd");
+        string method = Member();
+        if (field == method) throw new CompilerError("E_IMPL_DUPLICATE", method);
+        Require("("); Require(")"); Require(":"); Require("int"); Require("{"); Require("return");
+        long Scalar()
+        {
+            if (!long.TryParse(Peek, NumberStyles.None, CultureInfo.InvariantCulture, out long n))
+                throw new CompilerError("E_IMPL_INTEGER", "expected nonnegative i64");
+            _position++;
+            return n;
+        }
+        long scalar = 0;
+        if (value) { Require("self"); Require("."); Require(field); }
+        else scalar = Scalar();
+        Require(";"); Require("}"); Require("end");
+        Require("pub"); Require("fnc"); Require("main"); Require("("); Require(")");
+        Require(":"); Require("int"); Require("{"); Require("val");
+        string local = Member();
+        Require("=");
+        if (value) {
+            Require(owner); Require("{"); Require(field); Require(":"); scalar = Scalar(); Require("}");
+        } else { Require("new"); Require(owner); Require("("); Require(")"); }
+        Require(";"); Require("return"); Require(local); Require("."); Require(method);
+        Require("("); Require(")"); Require(";"); Require("}"); Require("<eof>");
+        return new Parser("pub fnc main(): int { return " +
+            scalar.ToString(CultureInfo.InvariantCulture) + "; }").Parse();
+    }
+
     private List<Function> ParseCore(bool indexDeclarations)
     {
+        if (!indexDeclarations && _tokens.Count > 2 && _tokens.Contains("impl") &&
+            ((Peek == "declare" && _tokens[1] == "class") || (Peek == "define" && _tokens[1] == "struct")))
+            return ParseGroupedGetter();
         _matcherProfile = _tokens.Count >= 3 && _tokens[0] == "const" && _tokens[1] == "Pattern";
         if (_matcherProfile)
         {
@@ -3306,7 +3362,7 @@ internal static class Program
             Console.Write($"atto-compiler-facts-v1\nbackend=net\nversion={version}\ncompiler_host_arch={arch}\ncompiler_host_os={os}\noutput_family=cil-subset\nsource_commit=unverified\nartifact_sha256=unverified\nruntime_abi=unverified\nmemory_abi=unverified\nmemory_enforcement=unverified\nguest_aot=unverified\nguest_zero_gc=unverified\ncompiler_execution=not-authorized\n");
             return 0;
         }
-        if (args.Length > 0 && args[0] is "--checked-i32-cil-v1" or "--static-checked-i32-cil-v1")
+        if (args.Length > 0 && args[0] is "--checked-i32-cil-v1" or "--static-checked-i32-cil-v1" or "--static-checked-i32-scale-cil-v1")
             return CheckedI32Compiler.Run(args);
         if (args.Length > 0 && (args[0] == "--sequence-cil-v1" || args[0] == "--sequence-heap32-cil-v1")) return SequenceCompiler.Run(args);
         if (args.Length > 0 && args[0] == "--index-facts-v1")

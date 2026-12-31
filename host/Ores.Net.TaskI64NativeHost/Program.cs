@@ -3,8 +3,12 @@ using System.Collections.Concurrent;
 using System.Globalization;
 
 string? effectiveScheduler;
-try { effectiveScheduler = ConfigureScheduler(ref args); }
-catch (ArgumentException error)
+try
+{
+    RootTaskI64.ValidateCarrierEnvironment();
+    effectiveScheduler = ConfigureScheduler(ref args);
+}
+catch (Exception error) when (error is ArgumentException or InvalidOperationException)
 {
     await Console.Error.WriteLineAsync(error.Message);
     return 64;

@@ -173,6 +173,18 @@ for fixture in "${fixtures[@]}" typed-spawn; do
   fi
   if [[ "$fixture" == typed-spawn ]]; then
     grep -Fx 'TASK_I64_RECEIPT; producers=1; observer_distinct=True; producer_body_retired=True' "$destination/stderr"
+    for setting in ATTO_CONTROL_CARRIERS=2 ATTO_SHARED_CARRIERS=2 ATTO_ISOLATED_CARRIERS=2 "ATTO_SCHEDULER_RECEIPT=$destination/unsupported-receipt.json"; do
+      if [[ "$mode" == macos-arm64 ]]; then
+        denial_runner=(env -i PATH=/usr/bin:/bin "$setting" "$binary")
+      else
+        denial_runner=(env "$setting" "${runner[@]}")
+      fi
+      status=0
+      "${denial_runner[@]}" >"$destination/unsupported.stdout" 2>"$destination/unsupported.stderr" || status=$?
+      [[ "$status" == 64 && ! -s "$destination/unsupported.stdout" && ! -e "$destination/unsupported-receipt.json" ]]
+      grep -Fq 'RootTaskI64 does not support split carrier configuration or ATTO_SCHEDULER_RECEIPT' "$destination/unsupported.stderr"
+    done
+    printf 'ROOT_TASK_HOSTED_TOPOLOGY_REJECTED %s cases=4\n' "$mode"
     printf 'SPAWN_TASK_GUEST %s %s value=42 source_blob=%s\n' "$mode" "$fixture" "$(git hash-object "$source/$fixture.atto")"
   else
     [[ ! -s "$destination/stderr" ]]

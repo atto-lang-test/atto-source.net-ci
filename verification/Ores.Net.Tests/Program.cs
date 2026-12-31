@@ -215,6 +215,8 @@ SuiteLedger.Run("PinnedScalarCilArtifactSelfTest.Run", () => PinnedScalarCilArti
 SuiteLedger.Run("CilArtifactPublicationSelfTest.Run", () => CilArtifactPublicationSelfTest.Run());
 SuiteLedger.Run("AttachedStructTargetTests.Run", () => AttachedStructTargetTests.Run());
 SuiteLedger.Run("DisjointFieldPlaceAdmissionTests.Run", () => DisjointFieldPlaceAdmissionTests.Run()); // reject-only; never guest parity
+SuiteLedger.Run("WasmtimeTenantAdmissionTests.Run", () => WasmtimeTenantAdmissionTests.Run()); // fail-closed untrusted guest admission (no Wasmtime execution claimed)
+SuiteLedger.Run("WasmtimeGuestManifestV1Tests.Run", () => WasmtimeGuestManifestV1Tests.Run()); // design-only guest ABI v1 capability manifest rules
 SuiteLedger.Run("ReadonlyShapeProjectionV1Tests.Run", () => ReadonlyShapeProjectionV1Tests.Run());
 SuiteLedger.Run("NativeSourceIdentityV1SelfTest.Run", () => NativeSourceIdentityV1SelfTest.Run());
 SuiteLedger.Run("ActorTypedReplySlotsSelfTest.Run", () => ActorTypedReplySlotsSelfTest.Run()); // NativeAOT-safe host ledger, NOT guest request() lowering
@@ -892,6 +894,10 @@ foreach (var source in new[] {
 foreach (var source in new[] {
     "define model PriceEstimate() as AddTax(10) end",
     "define model x as Identity() end",
+    // Acceptance snippet from the define-model rollout (atto-common-source
+    // model-graph fixtures/accept_classifier.ores): must fail closed the
+    // same way — nominal ModelGraphs are not yet assumed executable here.
+    "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end",
     "define pub model PriceEstimate() as AddTax(10) end",
     "pub define model PriceEstimate() as AddTax(10) end",
     "define /* comment */ model PriceEstimate() as AddTax(10) end"
@@ -1783,6 +1789,15 @@ SuiteLedger.Run("AttoXpScalarParityTests.Run", () => AttoXpScalarParityTests.Run
 SuiteLedger.Run("CfgVerifierTests.Run", () => CfgVerifierTests.Run());
 SuiteLedger.Run("CfgCilStressTests.Run", () => CfgCilStressTests.Run());
 SuiteLedger.Run("NominalReceiverMethodSlotTests.Run", () => NominalReceiverMethodSlotTests.Run());
+SuiteLedger.Run("OwnedNominalCatchSelectTests.Run", () => OwnedNominalCatchSelectTests.Run());
+SuiteLedger.Run("OwnedNominalChannelImmediateTests.Run", () => OwnedNominalChannelImmediateTests.Run());
+SuiteLedger.Run("OwnedNominalSuspendingLoanTests.Run", () => OwnedNominalSuspendingLoanTests.Run());
+SuiteLedger.Run("OwnedNominalControlMoveTests.Run", () => OwnedNominalControlMoveTests.Run());
+SuiteLedger.Run("OwnedNominalLocalAuthorityTests.Run", () => OwnedNominalLocalAuthorityTests.Run());
+SuiteLedger.Run("OwnedNominalLifetimeTests.Run", () => OwnedNominalLifetimeTests.Run());
+SuiteLedger.Run("OwnedNominalBorrowReportTests.Run", () => OwnedNominalBorrowReportTests.Run());
+SuiteLedger.Run("OwnedNominalTcpSourceTests.Run", () => OwnedNominalTcpSourceTests.Run());
+SuiteLedger.Run("OwnedNominalTaskCooperationTests.Run", () => OwnedNominalTaskCooperationTests.Run());
 SuiteLedger.Run("SupervisorStopLedgerSelfTest.Run", () => SupervisorStopLedgerSelfTest.Run());
 // The canonical Atto telemetry syntax is not an ordinary CIL call.
 // Both public frontends must reject it *specifically* until exception-safe

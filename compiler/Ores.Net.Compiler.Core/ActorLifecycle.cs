@@ -102,7 +102,10 @@ public static partial class OresParser
             string mail = Binding();
             Expect(")", ":", "void", "{", "val");
             string total = Binding();
-            Expect("=", "handle_state", "(");
+            Expect("=");
+            // self.handle_state(...) and a bare handle_state(...) are one intrinsic.
+            if (r.TakeLifecycle("self")) Expect(".");
+            Expect("handle_state", "(");
             r.ExpectCriticalWrite();
             Expect("|");
             string scope = Binding();

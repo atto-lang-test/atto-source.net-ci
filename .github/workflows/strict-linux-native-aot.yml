@@ -97,6 +97,21 @@ jobs:
           test "$(artifacts/parity/linux-x64/oreslang-app)" = 42
           test "$(artifacts/apps/linux-x64/oreslang-app)" = 14
           echo 'LINUX_NET_NATIVE_AOT_COMPILER_AND_APP_EXECUTED'
+      - name: Execute canonical .atto and checked scalar source in Linux Native AOT
+        shell: bash
+        run: |
+          set -euo pipefail
+          atto_source=contracts/atto-parity-v1/add.atto
+          cmp -- "$atto_source" contracts/v1/semantics/fixtures/add.ores
+          bash scripts/publish-linux.sh "$atto_source" artifacts/atto-parity
+          app=artifacts/atto-parity/linux-x64/oreslang-app
+          bash verification/assert-linux-native-release.sh "$app"
+          test "$("$app")" = 42
+          test "$(artifacts/parity/linux-x64/oreslang-app)" = 42
+          test "$(artifacts/apps/linux-x64/oreslang-app)" = 14
+          bash verification/verify-canonical-atto-scalar-native.sh linux-x64 artifacts/compiler/linux-x64/oresnet
+          sha256sum "$atto_source" "$app"
+          echo 'LINUX_NET_NATIVE_AOT_CANONICAL_ATTO_GUEST_EXECUTED_42'
       - name: Execute flags2env client ABI scalar through Linux Native AOT
         shell: bash
         run: |
@@ -393,7 +408,7 @@ jobs:
           for digest in "$sha_normal" "$sha_min" "$sha_zero" "$sha_mod_normal" "$sha_mod_min" "$sha_mod_zero" "$sha_pow_normal" "$sha_pow_min" "$sha_pow_overflow" "$sha_pow_negative" "$sha_xor"; do
             [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid native digest' >&2; exit 1; }
           done
-          printf '{"schema":"oreslang.net.exact_head_native_aot_v1","repository":"%s","source_head_sha":"%s","tree_sha":"%s","run_id":%s,"run_attempt":%s,"runner_os":"Linux","target_rid":"linux-x64","checks":["managed-tests","native-compiler","native-app","negative-source-no-cil","source-isolation-4","flags2env-client-abi-status42","canonical-precedence","structured-ssa-cil-native45","signed-relational-atto-native42","logical-word-native42","logical-word-methoddef-native42","checked-arithmetic-negatives","sidecar-negative","dotnet-host-import-capability-abs-max42-and-denied-file","strict-rem-guest42-min-zero","strict-mod-guest42-min-zero","strict-pow-xor-guest42-min-overflow-negative"],"relational_fixture_blob_sha":"%s","relational_compiler_sha256":"%s","relational_generated_cil_sha256":"%s","relational_guest_sha256":"%s","relational_guest_stdout":"%s","strict_rem_native_sha256":{"normal":"%s","signed_min":"%s","zero_divisor":"%s"},"strict_mod_native_sha256":{"normal":"%s","signed_min":"%s","zero_divisor":"%s"},"strict_pow_xor_native_sha256":{"pow42":"%s","pow_min42":"%s","pow_overflow":"%s","pow_negative":"%s","xor42":"%s"},"source_only":false,"independently_verified":false}\n' \
+          printf '{"schema":"oreslang.net.exact_head_native_aot_v1","repository":"%s","source_head_sha":"%s","tree_sha":"%s","run_id":%s,"run_attempt":%s,"runner_os":"Linux","target_rid":"linux-x64","checks":["managed-tests","native-compiler","native-app","negative-source-no-cil","source-isolation-4","flags2env-client-abi-status42","canonical-precedence","canonical-atto-native42-and-scalar","structured-ssa-cil-native45","signed-relational-atto-native42","logical-word-native42","logical-word-methoddef-native42","checked-arithmetic-negatives","sidecar-negative","dotnet-host-import-capability-abs-max42-and-denied-file","strict-rem-guest42-min-zero","strict-mod-guest42-min-zero","strict-pow-xor-guest42-min-overflow-negative"],"relational_fixture_blob_sha":"%s","relational_compiler_sha256":"%s","relational_generated_cil_sha256":"%s","relational_guest_sha256":"%s","relational_guest_stdout":"%s","strict_rem_native_sha256":{"normal":"%s","signed_min":"%s","zero_divisor":"%s"},"strict_mod_native_sha256":{"normal":"%s","signed_min":"%s","zero_divisor":"%s"},"strict_pow_xor_native_sha256":{"pow42":"%s","pow_min42":"%s","pow_overflow":"%s","pow_negative":"%s","xor42":"%s"},"source_only":false,"independently_verified":false}\n' \
             "$GITHUB_REPOSITORY" "$EXPECTED_HEAD" "$tree" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
             "$fixture_blob" "$compiler_sha256" "$generated_sha256" "$guest_sha256" "$stdout" \
             "$sha_normal" "$sha_min" "$sha_zero" "$sha_mod_normal" "$sha_mod_min" "$sha_mod_zero" "$sha_pow_normal" "$sha_pow_min" "$sha_pow_overflow" "$sha_pow_negative" "$sha_xor" > artifacts/evidence/linux-native-aot.json
@@ -419,6 +434,7 @@ jobs:
             artifacts/evidence/portable-six-native.txt
             artifacts/apps/linux-x64/oreslang-app
             artifacts/parity/linux-x64/oreslang-app
+            artifacts/atto-parity/linux-x64/oreslang-app
             artifacts/parity-precedence/linux-x64/oreslang-app
             artifacts/flags2env-client/linux-x64/oreslang-app
             artifacts/structured/linux-x64/oreslang-app

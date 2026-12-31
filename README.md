@@ -2,6 +2,17 @@
 
 # atto-source.net
 
+## Guest execution requirements
+
+[Atto execution policy](https://github.com/atto-lang/atto-spec/pull/951) requires **full guest AOT** even during development and debugging. OresVM dispatches compiled entries. No Atto interpreter, first-use compilation or fallback is permitted. Reject unsupported paths before emitting executable code.
+
+JIT may only optimize existing compiled paths or instrument authorized side effects such as logs and traces. Sealed images forbid both forms of JIT. Test the same artifact with JIT disabled first. Compare results, errors, application effects and cleanup after enabling and removing optional probes. Qualify guest and process zero-GC separately.
+
+**Dependency linkage and call dispatch are independent.** Static linkage includes a dependency in the image. Dynamic linkage binds an authenticated, ABI-compatible precompiled module before its initializers run. Either can use a fixed call target or select among admitted compiled targets at runtime. For example, a shared library can export one fixed function, and a static executable can use a vtable. Mixed linkage chooses per dependency. Sealed builds require static guest linkage but still permit closed dynamic dispatch. Neither choice authorizes runtime compilation or live rebinding. Only actors may upgrade under the separate generation protocol. See [package linkage](https://github.com/atto-lang/atto-spec/blob/main/language/package-linkage-profiles-v1.md).
+
+Inspect guest reachability in the NativeAOT image. Test the cold callback and exception paths without dynamic method emission. NativeAOT alone cannot establish absence of CLR collection.
+
+
 AttoLang compiler backend targeting .NET CIL and Native AOT on Windows and Linux.
 
 ## Canonical AttoLang naming and specification
@@ -29,6 +40,46 @@ AttoLang is designed around actors, explicit ownership, and portable concurrency
 ## Building and testing
 
 Consult the checked-in source tree and CI workflows for verified commands and supported targets. Add target-specific build instructions and exact-head execution results as they become available; do not treat a passing host-unit test as proof of guest-language conformance.
+
+For a NativeAOT hosted source guest, the legacy `ATTO_ROOT_CARRIERS=4`
+configures four carriers in each shared and private actor domain (1–256).
+Unset it to use the processor-derived defaults. Root continuations and socket
+readiness use shared carriers in this legacy mode.
+
+The experimental split launcher accepts the complete triple
+`ATTO_CONTROL_CARRIERS=2 ATTO_SHARED_CARRIERS=3 ATTO_ISOLATED_CARRIERS=4`.
+All three counts must be positive integers with a combined maximum of 64.
+A partial triple or a triple mixed with `ATTO_ROOT_CARRIERS` is rejected
+before guest execution. The control pool owns root and provider continuations
+and transport socket polling, and the separate shared and coarse isolated
+pools admit actor turns and poll their own lazily activated actor timers.
+HTTP requests and responses still transfer through the control-owned socket
+transport; HTTP timer and actor-stage helper wakeups return via their owning
+actor pool. This bounded profile uses one trusted isolated pool. There is no
+separately dedicated reactor thread. Carrier creation is lazy,
+so configured capacity and physical started carriers can differ.
+
+Set `ATTO_SCHEDULER_RECEIPT` to an absolute, nonexistent file path when using
+the complete split triple. The host exclusively creates the file and records
+actual per-pool capacity, started carriers, managed carrier identities,
+work items, categorized host and actor work, HTTP-specific wake segments
+(`http_actor_wake_segments`), polling activity and pending retirement state.
+Work items count physical dispatch callbacks and are not interchangeable
+with logical actor turns. `completed` means the hosted guest returned without
+an exception. `drained` describes physical runtime and reactor retirement
+independently, including a guest that failed. The host transport reactor has
+its own `reactor_disposed`, `reactor_failure`, and pending counts. A pool's
+`owned_timer_reactor`, when activated, records actual pending registrations,
+physical disposal and its separate failure. `actor_timer_reactors_disposed`
+and `actor_timer_watches_and_timers` summarize this retirement evidence.
+A null timer reactor indicates that the pool never activated one.
+`retirement_failure` reports separately. A failure to capture, write or close
+this diagnostic is reported on stderr without replacing the guest outcome.
+
+The public `CaptureDispatchTopology()` snapshot always exposes configuration,
+started carrier identities and real aggregate work, running and queued
+counts. Detailed counters are available only with `CaptureTopology=true`,
+indicated by `DetailedMetricsCaptured`. Unavailable detailed values are null.
 
 ## Project status
 

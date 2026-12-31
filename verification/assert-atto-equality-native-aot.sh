@@ -28,12 +28,14 @@ test -s "$generated" || { echo "No guest CIL" >&2; exit 1; }
 # Fail-closed negative checks: exit 1 plus source-specific diagnostics.
 # Merely failing because an output directory is missing, an SDK is absent, or
 # a compiler crashed cannot be credited as a semantic rejection.
+# Standalone ! is now a valid unary token. A separated/prefixed alias
+# after an int must reject the non-Boolean condition at its exact offset.
 mkdir -p "$(dirname -- "$rejected")"
 for case_id in mixed-bool split suffix; do
   case "$case_id" in
     mixed-bool) bad="$negative"; expected="Equality requires matching int or bool operands" ;;
-    split) bad="$root/examples/atto-neq-split-reject.atto"; expected="Invalid character at offset" ;;
-    suffix) bad="$root/examples/atto-neq-suffix-reject.atto"; expected="Invalid character at offset" ;;
+    split) bad="$root/examples/atto-neq-split-reject.atto"; expected="If condition must be bool at offset 84" ;;
+    suffix) bad="$root/examples/atto-neq-suffix-reject.atto"; expected="If condition must be bool at offset 74" ;;
   esac
   test ! -L "$bad" || { echo "Symlinked negative source" >&2; exit 1; }
   relative="${bad#"$root"/}"

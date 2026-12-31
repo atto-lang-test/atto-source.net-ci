@@ -5,12 +5,15 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 const pins={
- 'core/arena_limits':'d0a368c312ed27debf0cefb31b68c16cbcf5266e',
- 'alloc/arena_lifecycle':'fbd7346de30eecb8b92ec7fe53ea39a5e9907b81'
+ 'core/arena_limits':'541e158913935647d9032a55f24e75a7a6ddde97',
+ 'alloc/arena_lifecycle':'1e95189c87762a4698f6da2a040dbacd2b14a7fa'
 };
 for(const [path,pin] of Object.entries(pins))test('exact reference '+path,()=>{
- const b=readFileSync(new URL('../stdlib/policy/'+path+'.atto',import.meta.url));
+ const [layer,unit]=path.split('/');
+ const b=readFileSync(new URL('../vendor/atto-stdlib/upstream/stdlib/'+layer+'/policy/'+unit+'.atto',import.meta.url));
  assert.equal(createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex'),pin);
+ const embedded=readFileSync(new URL('../stdlib/policy/'+path+'.atto',import.meta.url));
+ assert.deepEqual(embedded,Buffer.concat([Buffer.from('define module '+unit+' as\n'),b,Buffer.from('end\n')]));
 });
 test('quota placement model matches independent widened oracle',()=>{
  const M=(1n<<63n)-1n;
@@ -18,7 +21,7 @@ test('quota placement model matches independent widened oracle',()=>{
  const aligns=[-1n,0n,1n,2n,3n,4n,8n,16n,32n,1n<<62n,M];
  const model=(cursor,count,alignment,limit)=>{
    if(cursor<0n||count<0n||limit<0n||cursor>limit||alignment<=0n||(alignment&(alignment-1n))!==0n)return -1n;
-   const r=cursor-(cursor/alignment)*alignment,pad=r===0n?0n:alignment-r;
+   const r=cursor&(alignment-1n),pad=r===0n?0n:alignment-r;
    if(count===0n)return cursor;
    if(pad>limit-cursor)return -1n;
    const start=cursor+pad;

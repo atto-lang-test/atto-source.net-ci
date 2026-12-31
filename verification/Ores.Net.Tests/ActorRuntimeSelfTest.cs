@@ -6,6 +6,9 @@ internal static class ActorRuntimeSelfTest
     public static void Run()
     {
         SpawnQuotaTracksPhysicalOwnership();
+        ExplicitWorkersFenceAndPhysicalMembership();
+        WorkersControlReceivesPhysicalTerminalBeforeObservers();
+        WorkersControlDrainsReservedTerminalBursts();
         NativeMailboxSlabUsesTenantQuota();
         SharedTenantAdmissionIsAtomic();
         DemandBackedActorRuntimeReusesQuotaAfterStop();
@@ -16,6 +19,7 @@ internal static class ActorRuntimeSelfTest
         RejectedMessagesDoNotStartCarriers();
         ForgedSameIdCannotObserveTermination();
         OneActorNeverRunsTwoHandlersConcurrently();
+        CooperativeHandoffReleasesDispatchAndHonorsStop();
         DeliveredMessageStorageIsTurnBound();
         PersistentShardSurvivesAcrossActorTurns();
         RetainedContextCannotUseExpiredTurn();
@@ -45,6 +49,89 @@ internal static class ActorRuntimeSelfTest
         Console.WriteLine("ACTOR_IO_HOST_INTEGRATION_PASS");
         Console.WriteLine(
             "PASS .NET integrated actor runtime mailbox, arena, domains, stop and fault isolation");
+    }
+
+    private static void CooperativeHandoffReleasesDispatchAndHonorsStop()
+    {
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = 8,
+            MessagesPerDispatch = 16,
+            Dispatcher = new ActorDispatcherOptions
+            {
+                PrivateWorkers = 1, SharedWorkers = 1, UntrustedWorkers = 1,
+                QueueCapacityPerDomain = 32
+            }
+        });
+        var order = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        using var resumed = new ManualResetEventSlim();
+        int committed = 0, discarded = 0;
+        var sibling = runtime.Spawn(ActorKind.Shared, (_, _) => order.Enqueue(2));
+        var actor = runtime.Spawn(ActorKind.Shared, (context, message) =>
+        {
+            if (message.Span[0] == 1)
+            {
+                order.Enqueue(1);
+                runtime.Send(sibling, new byte[] {2});
+                ActorRef self = context.Self;
+                context.StageHostCooperativeHandoff(
+                    commit: () =>
+                    {
+                        Interlocked.Increment(ref committed);
+                        runtime.PostHostMessage(self, new byte[] {3});
+                    },
+                    discard: () => Interlocked.Increment(ref discarded));
+            }
+            else
+            {
+                Require(message.Span[0] == 3, "cooperate resumed exact continuation payload");
+                order.Enqueue(3);
+                resumed.Set();
+            }
+        });
+        runtime.Send(actor, new byte[] {1});
+        Require(resumed.Wait(TimeSpan.FromSeconds(5)), "cooperative continuation completed");
+        Require(order.ToArray().SequenceEqual(new[] {1, 2, 3}) &&
+            committed == 1 && discarded == 0,
+            "cooperative handoff returns dispatch lease to already runnable sibling");
+        runtime.Stop(actor);
+        runtime.Stop(sibling);
+
+        using var staged = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var stopped = runtime.Spawn(ActorKind.Shared, (context, _) =>
+        {
+            context.StageHostCooperativeHandoff(
+                commit: () => Interlocked.Increment(ref committed),
+                discard: () => Interlocked.Increment(ref discarded));
+            staged.Set();
+            Require(release.Wait(TimeSpan.FromSeconds(5)), "STOP test releases the current physical turn");
+        });
+        Task terminal = runtime.ObserveTermination(stopped);
+        runtime.Send(stopped, new byte[] {1});
+        try
+        {
+            Require(staged.Wait(TimeSpan.FromSeconds(5)), "cooperate staged before STOP");
+            runtime.Stop(stopped);
+            Require(!terminal.IsCompleted, "STOP does not fake physical retirement");
+        }
+        finally { release.Set(); }
+        Require(terminal.Wait(TimeSpan.FromSeconds(5)) && committed == 1 && discarded == 1,
+            "stopped cooperative continuation was discarded and retired once");
+
+        var faulted = runtime.Spawn(ActorKind.Shared, (context, _) =>
+        {
+            context.StageHostCooperativeHandoff(
+                commit: () => Interlocked.Increment(ref committed),
+                discard: () => Interlocked.Increment(ref discarded));
+            throw new InvalidOperationException("fault before physical turn validation");
+        });
+        Task faultTerminal = runtime.ObserveTermination(faulted);
+        runtime.Send(faulted, new byte[] {1});
+        Require(WaitUntil(() => faultTerminal.IsCompleted) && faultTerminal.IsFaulted &&
+            committed == 1 && discarded == 2,
+            "failed physical-turn validation discards cooperative continuation once");
+        Console.WriteLine("NET_ACTOR_COOPERATIVE_HANDOFF_PASS dispatch_fairness=1 stop=1 fault=1");
     }
 
     private static void NativeMailboxSlabUsesTenantQuota()
@@ -113,6 +200,176 @@ internal static class ActorRuntimeSelfTest
                 "tenant reservation reusable after contested stop");
         }
         Console.WriteLine("ACTOR_CONCURRENT_TENANT_QUOTA_PASS");
+    }
+
+    private static void ExplicitWorkersFenceAndPhysicalMembership()
+    {
+        using var runtime = new ActorRuntime(Options());
+        using var foreign = new ActorRuntime(Options());
+        var workers = runtime.CreateWorkersSupervisor(1);
+        var foreignWorkers = foreign.CreateWorkersSupervisor(1);
+        try
+        {
+            runtime.SpawnUnderWorkers(foreignWorkers, ActorKind.Shared, (_, _) => { });
+            throw new Exception("foreign workers accepted");
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("E_SUPERVISOR_SELECTION")) { }
+
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        ActorArenaLifetimePin? pin = null;
+        ActorRef actor = runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (context, _) =>
+        {
+            pin = context.PinLifetime();
+            entered.Set();
+            if (!resume.Wait(TimeSpan.FromSeconds(10))) throw new Exception("workers test timed out");
+        }, mailboxMessages: 1);
+        Task done = runtime.ObserveTermination(actor);
+        try
+        {
+            runtime.Send(actor, new byte[] { 1 });
+            Require(entered.Wait(TimeSpan.FromSeconds(5)), "workers actor entered physical turn");
+            runtime.Send(actor, new byte[] { 2 });
+            bool rejected = false;
+            try { runtime.Send(actor, new byte[] { 3 }); }
+            catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, "narrowed mailbox admits only one waiting DATA message");
+            runtime.Stop(actor);
+            resume.Set();
+            Require(WaitUntil(() => runtime.LiveActors == 0), "worker logically retired");
+            Require(!done.IsCompleted && workers.Quota.Usage.Messages == 1,
+                "worker membership and narrowed charge survive physical pin");
+            try
+            {
+                runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+                throw new Exception("worker permit reused before reclamation");
+            }
+            catch (InvalidOperationException e) when (e.Message == "E_SPAWN_QUOTA") { }
+        }
+        finally { resume.Set(); pin?.Dispose(); }
+        Require(done.Wait(TimeSpan.FromSeconds(5)) && workers.Quota.Usage == default,
+            "worker terminal receipt refunds exact charge");
+        ActorRef successor = runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+        Task successorDone = runtime.ObserveTermination(successor);
+        runtime.FenceWorkersSupervisor(workers);
+        Task joined = runtime.JoinWorkersSupervisorAsync(workers);
+        Require(!joined.IsCompleted, "fenced membership join remains pending");
+        try
+        {
+            runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+            throw new Exception("fenced worker supervisor admitted a new child");
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("E_SUPERVISOR_SELECTION")) { }
+        runtime.Stop(successor);
+        Require(joined.Wait(TimeSpan.FromSeconds(5)) && successorDone.IsCompletedSuccessfully &&
+            workers.Quota.Usage == default, "fenced worker join requires physical retirement");
+        Console.WriteLine("ACTOR_EXPLICIT_WORKERS_SUPERVISOR_PASS");
+    }
+
+    private static void WorkersControlReceivesPhysicalTerminalBeforeObservers()
+    {
+        using var runtime = new ActorRuntime(Options(controlWorkers: 1));
+        using var blocker = runtime.CreateHostContinuationScheduler(1);
+        var workers = runtime.CreateWorkersSupervisor(2);
+        using var controlEntered = new ManualResetEventSlim();
+        using var controlRelease = new ManualResetEventSlim();
+        using var siblingRan = new ManualResetEventSlim();
+        Task blocked = blocker.Run(() =>
+        {
+            controlEntered.Set();
+            Require(controlRelease.Wait(TimeSpan.FromSeconds(10)), "release CONTROL test carrier");
+            return Task.CompletedTask;
+        });
+        ActorRef failed = runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) =>
+            throw new InvalidOperationException("actor-private failure data"), 1);
+        ActorRef sibling = runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => siblingRan.Set(), 1);
+        Task failedDone = runtime.ObserveTermination(failed);
+        Task siblingDone = runtime.ObserveTermination(sibling);
+        try
+        {
+            Require(controlEntered.Wait(TimeSpan.FromSeconds(5)), "owner CONTROL carrier entered test barrier");
+            runtime.Send(failed, new byte[] { 1 });
+            Require(WaitUntil(() => runtime.LiveActors == 1), "failed child reached logical retirement");
+            Require(!failedDone.IsCompleted && workers.Quota.Usage.Messages == 2,
+                "owner CONTROL backpressure retains terminal charge and fences observation");
+            Require(workers.LastFailure is null && workers.Delivered == 0,
+                "physical actor finalizer did not execute the owner terminal callback");
+            runtime.Send(sibling, new byte[] { 2 });
+            Require(siblingRan.Wait(TimeSpan.FromSeconds(5)), "unrelated actor DATA progressed despite blocked owner CONTROL");
+            try
+            {
+                runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+                throw new Exception("undelivered terminal reused worker slot");
+            }
+            catch (InvalidOperationException e) when (e.Message == "E_SPAWN_QUOTA") { }
+        }
+        finally { controlRelease.Set(); }
+        Require(blocked.Wait(TimeSpan.FromSeconds(5)) && WaitUntil(() => failedDone.IsCompleted),
+            "owner CONTROL delivers after barrier release");
+        Require(failedDone.Exception?.InnerException is ActorRuntime.WorkerTerminalFaultException fault &&
+            !fault.Message.Contains("actor-private", StringComparison.Ordinal), "sanitized child failure reaches observer");
+        Require(workers.LastFailure is { } receipt && receipt.Supervisor == workers.Id &&
+            receipt.Child == failed && receipt.Outcome == OresVmHost.SupervisorTerminalKind.Faulted &&
+            workers.Delivered == 1 && workers.Faulted == 1 && workers.Quota.Usage.Messages == 1,
+            "exact supervisor and child terminal acknowledged before guest observation");
+
+        ActorRef successor = runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1);
+        Task successorDone = runtime.ObserveTermination(successor);
+        runtime.FenceWorkersSupervisor(workers);
+        Task joined = runtime.JoinWorkersSupervisorAsync(workers);
+        runtime.Stop(sibling);
+        runtime.Stop(successor);
+        Require(joined.Wait(TimeSpan.FromSeconds(5)) && siblingDone.IsCompletedSuccessfully &&
+            successorDone.IsCompletedSuccessfully && workers.Delivered == 3 && workers.Faulted == 1 &&
+            workers.Quota.Usage == default, "each terminal settles exactly once before the owner drains");
+        Console.WriteLine("ACTOR_WORKERS_OWNER_CONTROL_TERMINAL_PASS");
+    }
+
+    private static void WorkersControlDrainsReservedTerminalBursts()
+    {
+        const int count = OresVmHost.SupervisorControlBurstLimit + 16;
+        using var runtime = new ActorRuntime(new ActorRuntimeOptions
+        {
+            MaxActors = count,
+            ActorPersistentBytes = 4096,
+            ActorScratchBytes = 512,
+            Dispatcher = new ActorDispatcherOptions
+            {
+                ControlWorkers = 1, SharedWorkers = 1, PrivateWorkers = 1, UntrustedWorkers = 1,
+                QueueCapacityPerDomain = count
+            }
+        });
+        var workers = runtime.CreateWorkersSupervisor(count);
+        using var blocker = runtime.CreateHostContinuationScheduler(1);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Task blocked = blocker.Run(() =>
+        {
+            entered.Set();
+            Require(release.Wait(TimeSpan.FromSeconds(10)), "workers burst carrier release");
+            return Task.CompletedTask;
+        });
+        try
+        {
+            Require(entered.Wait(TimeSpan.FromSeconds(5)), "workers burst carrier blocked");
+            var children = new List<ActorRef>(count);
+            for (int at = 0; at < count; ++at)
+                children.Add(runtime.SpawnUnderWorkers(workers, ActorKind.Shared, (_, _) => { }, 1));
+            var done = children.Select(runtime.ObserveTermination).ToArray();
+            runtime.FenceWorkersSupervisor(workers);
+            Task joined = runtime.JoinWorkersSupervisorAsync(workers);
+            foreach (ActorRef child in children) runtime.Stop(child);
+            Require(runtime.LiveActors == 0 && workers.Quota.Usage.Messages == (ulong)count &&
+                workers.Terminals.Count == count && !joined.IsCompleted && done.All(task => !task.IsCompleted),
+                "every retired member retains its reserved terminal slot while CONTROL is busy");
+            release.Set();
+            Require(blocked.Wait(TimeSpan.FromSeconds(5)) && joined.Wait(TimeSpan.FromSeconds(5)) &&
+                done.All(task => task.IsCompletedSuccessfully) && workers.Delivered == count &&
+                workers.Faulted == 0 && workers.Quota.Usage == default,
+                "multiple bounded CONTROL bursts acknowledge every receipt exactly once");
+        }
+        finally { release.Set(); }
+        Console.WriteLine("ACTOR_WORKERS_OWNER_CONTROL_BURST_PASS");
     }
 
     private static void SpawnQuotaTracksPhysicalOwnership()
@@ -1044,7 +1301,7 @@ internal static class ActorRuntimeSelfTest
     private static ActorRuntimeOptions Options(
         int ioBytes = 64 * 1024 * 1024, int ioRecords = 65_536,
         ActorSpawnQuotaGate? quota = null, long nativeBytes = 1024 * 1024,
-        int nativeSlotBytes = 0, int mailboxBytes = 1024 * 1024) => new()
+        int nativeSlotBytes = 0, int mailboxBytes = 1024 * 1024, int? controlWorkers = null) => new()
     {
         MaxIoQueuedBytes = ioBytes,
         MaxIoQueuedRecords = ioRecords,
@@ -1062,6 +1319,7 @@ internal static class ActorRuntimeSelfTest
         NativeBudgetBytes = nativeBytes,
         Dispatcher = new ActorDispatcherOptions
         {
+            ControlWorkers = controlWorkers,
             PrivateWorkers = 2,
             SharedWorkers = 2,
             UntrustedWorkers = 1,

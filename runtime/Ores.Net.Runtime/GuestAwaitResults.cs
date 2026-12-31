@@ -17,7 +17,7 @@ internal static class GuestAwaitResults
         pending.GetAwaiter().GetResult();
     }
 
-    internal static long ReadCompletedI64(Task<long> pending)
+    internal static T ReadCompleted<T>(Task<T> pending)
     {
         ArgumentNullException.ThrowIfNull(pending);
         if (!pending.IsCompleted)
@@ -28,7 +28,7 @@ internal static class GuestAwaitResults
     internal static GuestResultI64 TrapCompletedI64(Task<long> pending)
     {
         try {
-            return GuestResults.Ok(ReadCompletedI64(pending));
+            return GuestResults.Ok(ReadCompleted(pending));
         }
         catch (GuestThrowSignal signal) {
             return GuestResults.FromThrow(signal);

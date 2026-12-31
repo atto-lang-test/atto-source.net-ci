@@ -342,6 +342,7 @@ public static partial class RootTaskI64
     public static UdpRun RunUdp(ChannelProgram program, int peerPort, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(program);
+        ValidateCarrierEnvironment();
         if (peerPort is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(peerPort));
         return AdmitUdp(program, new UdpPair(peerPort), cancellationToken);
     }

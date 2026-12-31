@@ -291,7 +291,7 @@ pub async routine main(): void {
             "fnc main():int{return 42;} // define isoactor A1 as end"
         ).Body.Count == 1, "line comment actor decoys must remain inert");
 
-        // The optional Kestrel host provider is not a source HTTP actor compiler.
+        // The optional HTTP host provider is not a source HTTP actor compiler.
         // Neither the serial alias nor explicit or 3x4 concurrency may silently
         // become a scalar function or a generic mailbox actor in Native AOT.
         foreach (var source in new[] {
@@ -649,6 +649,9 @@ pub async routine main(): void {
         foreach (var source in new[] {
             "define model x as Identity() end",
             "define model PriceEstimate() as Identity() end",
+            // Acceptance snippet from the define-model rollout
+            // (atto-common-source model-graph fixtures/accept_classifier.ores).
+            "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end",
             "define pub model x as Identity() end",
             "pub define model x as Identity() end",
             "define /* inert */ model x as Identity() end",

@@ -54,6 +54,19 @@ fi
 test ! -e "$work/framing.cs"
 grep -Fq 'invalid or transport-owned HTTP response header' "$work/framing.log"
 
+# A unary return must match the nominal receives/sends contract. Explicit
+# respond/claim cannot co-exist with the typed return authority.
+sed 's/receives HttpRequest sends HttpResponse/receives String sends HttpResponse/'   "$source" > "$work/unary-wrong-type.atto"
+sed 's/return http.response(200, "text\/plain; charset=utf-8", body);/mail.respond_with(body); return http.response(200, "text\/plain; charset=utf-8", body);/'   "$source" > "$work/unary-double-reply.atto"
+for denied in "$work/unary-wrong-type.atto" "$work/unary-double-reply.atto"; do
+  if "$dotnet" run -c Release --no-build --project "$compiler" --     emit-http-actors-csharp "$denied" --out "$work/denied-unary.cs" > "$work/denied-unary.log" 2>&1; then
+    echo "The HTTP compiler admitted an invalid unary reply contract" >&2
+    exit 1
+  fi
+  test ! -e "$work/denied-unary.cs"
+  grep -Fq NET_HTTP_ACTOR_UNSUPPORTED "$work/denied-unary.log"
+done
+
 "$dotnet" publish verification/Ores.Net.HttpGuest -c Release -r "$rid" \
   -p:PublishAot=true -p:GeneratedHttpActors="$generated" -o "$work/native"
 "$work/native/$executable"

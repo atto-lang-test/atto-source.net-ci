@@ -66,6 +66,11 @@ internal static class ActorSealedStateTests
         }
         catch (FormatException error) when (error.Message.Contains("E_STOP_REQUIRES_BANG") &&
             error.Message.Contains("'stop! worker'")) { }
+        foreach (string source in new[] { Block, plain })
+        {
+            if (OresParser.TryEmitActorLifecycle(Swap(source, "= handle_state(", "= self.handle_state(")) != expected)
+                throw new Exception("sealed state: self.handle_state and handle_state emit different programs");
+        }
 
         int refused = 0;
         foreach (string source in new[] { Block, plain })
@@ -95,6 +100,9 @@ internal static class ActorSealedStateTests
                 ("send(total)", "send(count)"),
                 ("s.count = s.count +", "s.other = s.count +"),
                 ("mail.value;", "mail;"),
+                // Only the actor's own intrinsic guards its state.
+                ("= handle_state(", "= imports::handle_state("),
+                ("= handle_state(", "= mail.handle_state("),
             })
             {
                 string other = Swap(source, before, after);
@@ -102,7 +110,7 @@ internal static class ActorSealedStateTests
                 catch (FormatException) { refused++; }
             }
         }
-        if (refused != 22) throw new Exception($"sealed state: refused {refused} of 22 programs");
-        Console.WriteLine($"PASS ActorSealedStateTests equal=2 refused={refused}");
+        if (refused != 26) throw new Exception($"sealed state: refused {refused} of 26 programs");
+        Console.WriteLine($"PASS ActorSealedStateTests equal=4 refused={refused}");
     }
 }

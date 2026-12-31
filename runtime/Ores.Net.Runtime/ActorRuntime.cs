@@ -113,6 +113,9 @@ public sealed class ActorContext
     private readonly object _guestFrameGate = new();
     private readonly List<ActorStackFrameHandle> _guestFrames = new();
     private bool _guestFrameFaulted;
+    private Action? _commitHostReply;
+    private Action? _discardHostReply;
+    private List<(Action Commit, Action Discard)>? _hostSends;
     private readonly ActorIoEnvelope _io;
     private int _ioInputRecordsRead;
 
@@ -171,6 +174,69 @@ public sealed class ActorContext
     // Host capability providers must enforce the same physical-turn authority
     // as actor memory access. A retained context is not a reusable credential.
     internal void ValidateActiveTurn() => _arena.ValidateActiveTurn(_turn);
+
+    // A trusted typed unary transport stages a private reply during the
+    // current receive. Validation and physical turn exit happen before the
+    // runtime chooses the commit or discard callback.
+    internal void StageHostReply(Action commit, Action discard)
+    {
+        ArgumentNullException.ThrowIfNull(commit);
+        ArgumentNullException.ThrowIfNull(discard);
+        ValidateActiveTurn();
+        if (_commitHostReply is not null)
+            throw new InvalidOperationException("Unary reply already staged");
+        _commitHostReply = commit;
+        _discardHostReply = discard;
+    }
+
+    // Outbound mail of this turn. The target has already reserved room; the
+    // message is published, in send order, only when the turn succeeds.
+    internal void StageHostSend(Action commit, Action discard)
+    {
+        ValidateActiveTurn();
+        (_hostSends ??= []).Add((commit, discard));
+    }
+
+    internal void CommitHostSends()
+    {
+        if (_hostSends is not { } sends) return;
+        _hostSends = null;
+        foreach (var (commit, _) in sends) commit();
+    }
+
+    internal void DiscardHostSends()
+    {
+        if (_hostSends is not { } sends) return;
+        _hostSends = null;
+        foreach (var (_, discard) in sends) discard();
+    }
+
+    // A cooperative continuation is committed by the same physical-turn
+    // fence as a reply, but it must return the dispatch lease before resuming.
+    internal void StageHostCooperativeHandoff(Action commit, Action discard)
+    {
+        StageHostReply(commit, discard);
+        RequiresDispatchYield = true;
+    }
+
+    internal bool RequiresDispatchYield { get; private set; }
+
+    internal bool HasStagedHostReply => _commitHostReply is not null;
+
+    internal void CommitHostReply()
+    {
+        _commitHostReply?.Invoke();
+        _commitHostReply = null;
+        _discardHostReply = null;
+    }
+
+    internal void DiscardHostReply()
+    {
+        Action? discard = _discardHostReply;
+        _commitHostReply = null;
+        _discardHostReply = null;
+        discard?.Invoke();
+    }
 
     public ActorArenaHandle AllocatePersistent(int bytes, int alignment = 8) =>
         _arena.AllocatePersistent(_turn, bytes, alignment);
@@ -390,14 +456,20 @@ public sealed class ActorContext
 /// Serial actor runtime integrating bounded mailbox transport, one actor-owned
 /// unmanaged arena per actor, and the three runtime-wide execution domains.
 ///
-/// CONTROL does not own a carrier pool. Stop/fault is published by changing the
-/// actor cell's control state and the already-scheduled actor-domain token
-/// performs finalization after the current physical turn.
+/// Trusted stop/fault publication changes the actor cell's control state;
+/// its actor-domain token performs finalization after the current physical
+/// turn. Root/provider continuations may use a distinct control pool.
 /// </summary>
 public sealed class ActorRuntime : IDisposable
 {
     [ThreadStatic]
     private static ActorRuntime? s_currentRuntime;
+
+    // The physical turn running on this carrier. Work offloaded from a turn
+    // has another carrier and sees none.
+    [ThreadStatic]
+    private static ActorContext? s_currentTurn;
+    internal static ActorContext? CurrentTurn => s_currentTurn;
 
     // ExecutionContext flows into Task.Run and other managed offloads,
     // unlike ThreadStatic. Keep the actor-origin marker in captured tasks
@@ -428,6 +500,7 @@ public sealed class ActorRuntime : IDisposable
     private readonly object _disposeGate = new();
     private readonly Dictionary<ulong, ActorCell> _actors = new();
     private readonly ActorRuntimeOptions _options;
+    private ActorWorkersSupervisor? _workersSupervisor;
     private readonly ActorArenaBudget _nativeBudget;
     private readonly ActorIoBudget _ioBudget;
     private readonly ActorDispatchDomains _domains;
@@ -444,6 +517,8 @@ public sealed class ActorRuntime : IDisposable
         private readonly ActorRuntime _owner;
 
         internal ActorSpawnQuotaGate.Permit SpawnPermit;
+        internal ActorSpawnQuotaGate? SpawnQuota;
+        internal ActorWorkersSupervisor? Workers;
 
         internal ActorCell(ActorRuntime owner, ActorKind kind,
             ActorMailbox mailbox, ActorArena arena, ActorMessageHandler? handler,
@@ -537,6 +612,138 @@ public sealed class ActorRuntime : IDisposable
     public long CompletedIoTurns => Interlocked.Read(ref _completedIoTurns);
     public long FaultedTurns => Interlocked.Read(ref _faultedTurns);
     public int StartedCarrierThreads => _domains.TotalStartedWorkers;
+    public ActorDispatchTopology CaptureDispatchTopology() => _domains.CaptureTopology();
+    public Exception? SharedReactorFailure => _domains.SharedReactorFailure;
+    /// <summary>Host-only socket readiness capability already bound to this
+    /// runtime's carrier pool. Consumers must retire their registrations before
+    /// disposing either the runtime or its externally owned reactor.</summary>
+    public SocketReadinessReactor? SharedSocketReactor => _options.Dispatcher.SharedReactor as SocketReadinessReactor;
+
+    /// <summary>Reserved host async continuations run on existing shared
+    /// carriers, including when ordinary actor-turn admission is saturated.
+    /// A provider must reserve for its maximum admitted operations and drain
+    /// the scheduler before disposal; guest code cannot acquire this capability.</summary>
+    public HostContinuationScheduler CreateHostContinuationScheduler(int reservation) =>
+        _domains.CreateHostScheduler(reservation);
+
+
+    /// <summary>Root-minted, generation-fenced worker membership and resource authority.
+    /// This is an internal CONTROL capability, never a guest value or messaging address.</summary>
+    internal readonly record struct WorkerTerminalReceipt(Guid Supervisor, ActorRef Child,
+        OresVmHost.SupervisorTerminalKind Outcome);
+
+    internal readonly record struct PendingWorkerTerminal(WorkerTerminalReceipt Receipt,
+        TaskCompletionSource Terminated, ActorSpawnQuotaGate.Permit Permit);
+
+    internal sealed class ActorWorkersSupervisor
+    {
+        internal Guid Id { get; } = Guid.NewGuid();
+        internal ActorRuntime Owner { get; }
+        internal ActorSpawnQuotaGate Quota { get; }
+        internal HostContinuationScheduler Control { get; }
+        internal bool Fenced;
+        internal bool ControlScheduled;
+        internal Dictionary<ActorRef, Task> Children { get; }
+        internal Queue<PendingWorkerTerminal> Terminals { get; }
+        internal TaskCompletionSource Drained { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ulong Delivered;
+        internal ulong Faulted;
+        internal WorkerTerminalReceipt? LastFailure;
+
+        internal ActorWorkersSupervisor(ActorRuntime owner, ActorSpawnQuotaGate quota,
+            HostContinuationScheduler control, int maximumChildren)
+        {
+            Owner = owner; Quota = quota; Control = control;
+            // Reserve a terminal slot per possible child before publication.
+            Children = new(maximumChildren);
+            Terminals = new(maximumChildren);
+        }
+    }
+
+    internal sealed class WorkerTerminalFaultException : InvalidOperationException
+    {
+        internal WorkerTerminalFaultException() :
+            base("E_ACTOR_WORKER_FAULT: supervised actor terminated after an unhandled fault") { }
+    }
+
+    private int SpawnStackBytes => _options.ActorStackBytes == 0
+        ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4)) : _options.ActorStackBytes;
+
+    private ActorSpawnQuotaGate.Charge SpawnCharge(int messages) => new(
+        (ulong)_options.ActorPersistentBytes + (ulong)_options.ActorScratchBytes,
+        (ulong)SpawnStackBytes,
+        Math.Max((ulong)_options.MailboxBytes, (ulong)_options.NativeMailboxSlotBytes * (ulong)messages),
+        (ulong)messages);
+
+    internal ActorWorkersSupervisor CreateWorkersSupervisor(int maximumChildren)
+    {
+        RequireHostPubSubAuthority("create source workers supervision authority");
+        if (maximumChildren is < 1 or > SourceWorkersPolicy.MaximumChildren || maximumChildren > _options.MaxActors)
+            throw new InvalidOperationException("E_SPAWN_POLICY: invalid workers supervisor child bound");
+        lock (_gate)
+        {
+            EnsureOpenLocked();
+            if (_workersSupervisor is not null || _options.SpawnQuota is not null)
+                throw new InvalidOperationException("E_SPAWN_POLICY: conflicting workers supervisor quota authority");
+            var unit = SpawnCharge(_options.MailboxMessages);
+            ulong count = (ulong)maximumChildren;
+            var gate = new ActorSpawnQuotaGate(new(checked(unit.Heap * count), checked(unit.Stacks * count),
+                checked(unit.MailboxBytes * count), checked(unit.Messages * count)), maximumChildren, 1);
+            // The workers CONTROL executor has its own reserved admission on
+            // existing host carriers. At most one pump is submitted at a time.
+            HostContinuationScheduler control = CreateHostContinuationScheduler(1);
+            try { return _workersSupervisor = new ActorWorkersSupervisor(this, gate, control, maximumChildren); }
+            catch { control.Dispose(); throw; }
+        }
+    }
+
+    internal void FenceWorkersSupervisor(ActorWorkersSupervisor supervisor)
+    {
+        RequireHostPubSubAuthority("fence source workers supervision authority");
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_workersSupervisor, supervisor) || !ReferenceEquals(supervisor.Owner, this))
+                throw new InvalidOperationException("E_SUPERVISOR_SELECTION: foreign workers authority");
+            supervisor.Fenced = true;
+            SetWorkersDrainedLocked(supervisor);
+        }
+    }
+
+    internal Task JoinWorkersSupervisorAsync(ActorWorkersSupervisor supervisor)
+    {
+        RequireHostPubSubAuthority("join source workers supervision authority");
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_workersSupervisor, supervisor) || !ReferenceEquals(supervisor.Owner, this) ||
+                !supervisor.Fenced)
+                throw new InvalidOperationException("E_SUPERVISOR_SELECTION: worker membership must be fenced before joining");
+            return supervisor.Drained.Task;
+        }
+    }
+
+    internal ActorRef SpawnUnderWorkers(ActorWorkersSupervisor supervisor, ActorKind kind,
+        ActorMessageHandler handler, int mailboxMessages = 0)
+    {
+        RequireHostPubSubAuthority("select source workers supervisor");
+        ArgumentNullException.ThrowIfNull(supervisor);
+        return SpawnCore(kind, handler, null, workers: supervisor, mailboxMessages: mailboxMessages);
+    }
+
+    /// <summary>Spawns for source code running on one of this runtime's own
+    /// physical turns. The caller supplies the parent's supervisor.</summary>
+    internal ActorRef SpawnFromTurn(ActorWorkersSupervisor? supervisor, ActorKind kind, ActorMessageHandler handler)
+    {
+        if (!ReferenceEquals(s_currentRuntime, this))
+            throw new System.Security.SecurityException("nested spawn requires a running actor turn");
+        return SpawnCore(kind, handler, null, workers: supervisor);
+    }
+
+    internal ActorRef SpawnWithMailboxLimit(ActorKind kind, ActorMessageHandler handler, int mailboxMessages)
+    {
+        RequireHostPubSubAuthority("spawn source actor with mailbox resources");
+        return SpawnCore(kind, handler, null, mailboxMessages: mailboxMessages);
+    }
 
     public ActorRef Spawn(ActorKind kind, ActorMessageHandler handler) =>
         SpawnCore(kind, handler, null);
@@ -551,7 +758,8 @@ public sealed class ActorRuntime : IDisposable
     }
 
     private ActorRef SpawnCore(ActorKind kind, ActorMessageHandler? handler,
-        ActorIoReadyHandler? ioReadyHandler, ActorBorrowedMessageHandler? borrowedHandler = null)
+        ActorIoReadyHandler? ioReadyHandler, ActorBorrowedMessageHandler? borrowedHandler = null,
+        ActorWorkersSupervisor? workers = null, int mailboxMessages = 0)
     {
         if (borrowedHandler is null) ArgumentNullException.ThrowIfNull(handler);
         Delegate selected = (Delegate?)borrowedHandler ?? handler!;
@@ -569,28 +777,24 @@ public sealed class ActorRuntime : IDisposable
         if (kind is not (ActorKind.Private or ActorKind.Shared or ActorKind.Untrusted))
             throw new ArgumentOutOfRangeException(nameof(kind));
 
+        if (mailboxMessages == 0) mailboxMessages = _options.MailboxMessages;
+        if (mailboxMessages < 1 || mailboxMessages > _options.MailboxMessages)
+            throw new InvalidOperationException("E_SPAWN_POLICY: mailbox capacity is not a narrowing");
         lock (_gate)
         {
             EnsureOpenLocked();
+            if (workers is not null && (!ReferenceEquals(_workersSupervisor, workers) ||
+                    !ReferenceEquals(workers.Owner, this) || workers.Fenced))
+                throw new InvalidOperationException("E_SUPERVISOR_SELECTION: stale or foreign workers authority");
             if (_actors.Count >= _options.MaxActors)
-                throw new InvalidOperationException("Actor runtime capacity exhausted");
+                throw new InvalidOperationException(workers is null ? "Actor runtime capacity exhausted" : "E_SPAWN_QUOTA");
             if (_nextActorId == ulong.MaxValue)
                 throw new OverflowException("Actor runtime ID space exhausted");
 
             ulong candidateId = _nextActorId + 1;
-            int stackBytes = _options.ActorStackBytes == 0
-                ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4))
-                : _options.ActorStackBytes;
-            var quota = _options.SpawnQuota;
-            // Stack capacity is a separate policy dimension within persistent storage.
-            // NativeBudgetBytes still limits physical allocation independently.
-            // Native mailboxes reserve a full slab, even if the queue byte cap is smaller.
-            // Account for the larger capacity across all runtimes sharing this tenant gate.
-            ulong mailboxCharge = Math.Max((ulong)_options.MailboxBytes,
-                (ulong)_options.NativeMailboxSlotBytes * (ulong)_options.MailboxMessages);
-            var permit = quota?.Reserve(new ActorSpawnQuotaGate.Charge(
-                (ulong)_options.ActorPersistentBytes + (ulong)_options.ActorScratchBytes,
-                (ulong)stackBytes, mailboxCharge, (ulong)_options.MailboxMessages)) ?? default;
+            int stackBytes = SpawnStackBytes;
+            var quota = workers?.Quota ?? _options.SpawnQuota;
+            var permit = quota?.Reserve(SpawnCharge(mailboxMessages)) ?? default;
             ActorSpawnQuotaGate.InitLease? init = null;
             ActorArena? arena = null;
             ActorMailbox? mailbox = null;
@@ -599,9 +803,9 @@ public sealed class ActorRuntime : IDisposable
                 init = quota?.BeginInit(permit);
                 mailbox = _options.NativeMailboxSlotBytes == 0
                     ? new ActorMailbox(candidateId,
-                        _options.MailboxMessages, _options.MailboxBytes)
+                        mailboxMessages, _options.MailboxBytes)
                     : new ActorMailbox(candidateId,
-                        _options.MailboxMessages, _options.MailboxBytes,
+                        mailboxMessages, _options.MailboxBytes,
                         _options.NativeMailboxSlotBytes, _nativeBudget);
                 ActorRef actorRef = mailbox.CurrentRef;
                 arena = new ActorArena(
@@ -623,14 +827,18 @@ public sealed class ActorRuntime : IDisposable
                     init = null;
                     if (!ready) throw new InvalidOperationException("Actor spawn retired during initialization");
                     cell.SpawnPermit = permit;
+                    cell.SpawnQuota = quota;
+                    cell.Workers = workers;
                 }
                 _actors.Add(candidateId, cell);
                 try
                 {
+                    workers?.Children.Add(cell.Reference, cell.Terminated.Task);
                     _pubSub.RegisterActor(cell.Reference, kind);
                 }
                 catch
                 {
+                    workers?.Children.Remove(cell.Reference);
                     _actors.Remove(candidateId);
                     throw;
                 }
@@ -875,6 +1083,14 @@ public sealed class ActorRuntime : IDisposable
     internal void PostHostMessage(ActorRef actor, ReadOnlySpan<byte> payload = default) =>
         Send(actor, payload);
 
+    internal SocketReadinessReactor TimerReactor(ActorKind kind) => _domains.TimerReactor(kind);
+
+    internal void RecordHttpActorWake(ActorContext context)
+    {
+        context.ValidateActiveTurn();
+        _domains.RecordHttpActorWake(context.Kind);
+    }
+
     public void Dispose()
     {
         if (ReferenceEquals(s_currentRuntime, this) || s_actorOrigin.Value)
@@ -889,6 +1105,14 @@ public sealed class ActorRuntime : IDisposable
             {
                 if (_closed)
                     return;
+                if (_workersSupervisor is { } workers)
+                {
+                    if (workers.Children.Count != 0 || workers.ControlScheduled)
+                        throw new InvalidOperationException("Fence and join the workers CONTROL executor before runtime disposal");
+                    workers.Fenced = true;
+                    SetWorkersDrainedLocked(workers);
+                    workers.Control.Dispose();
+                }
                 _closed = true;
                 cells = _actors.Values.ToArray();
             }
@@ -1057,6 +1281,7 @@ public sealed class ActorRuntime : IDisposable
 
                 bool succeeded = false;
                 int inputRecordsRead = 0;
+                ActorContext? context = null;
                 try
                 {
                     using (turn)
@@ -1066,9 +1291,10 @@ public sealed class ActorRuntime : IDisposable
                         var execution = new ActorExecutionContext(
                             cell.Reference, ++cell.NextExecutionSequence, cell.FrameStorage);
                         execution.Stack.Begin(turn);
-                        var context = new ActorContext(
+                        context = new ActorContext(
                             cell.Reference, cell.Kind, cell.Arena, turn, execution,
                             cell.Io);
+                        s_currentTurn = context;
                         try
                         {
                             if (ioReadyTurn)
@@ -1087,12 +1313,31 @@ public sealed class ActorRuntime : IDisposable
                             // even if the handler caught it (#409 guest frame gate).
                             context.ValidateGuestFrameExit();
                         }
-                        finally { execution.Stack.Complete(turn); }
+                        finally
+                        {
+                            s_currentTurn = null;
+                            execution.Stack.Complete(turn);
+                        }
+                    }
+                    // A successful turn publishes its sends even when a stop
+                    // is pending, and before a reply can wake its requester.
+                    context.CommitHostSends();
+                    if (context.HasStagedHostReply)
+                    {
+                        // The cell gate arbitrates STOP versus logical commit,
+                        // then the transport action runs outside the cell lock.
+                        // The action may not access the now-disposed actor turn.
+                        bool commit;
+                        lock (cell.Gate) commit = !cell.Stopping;
+                        if (commit) context.CommitHostReply();
+                        else context.DiscardHostReply();
                     }
                     succeeded = true;
                 }
                 catch (Exception)
                 {
+                    context?.DiscardHostSends();
+                    context?.DiscardHostReply();
                     Interlocked.Increment(ref _faultedTurns);
                     lock (cell.Gate)
                     {
@@ -1132,7 +1377,7 @@ public sealed class ActorRuntime : IDisposable
                 }
 
                 processed++;
-                if (cell.Stopping)
+                if (cell.Stopping || context?.RequiresDispatchYield == true)
                     break;
             }
         }
@@ -1223,25 +1468,110 @@ public sealed class ActorRuntime : IDisposable
         // Logical retirement frees the registry slot. External owners may
         // still hold the native arena, so gate the terminal outcome on its
         // exact reclamation without blocking a carrier.
-        var quota = _options.SpawnQuota;
-        quota?.Retire(cell.SpawnPermit);
+        cell.SpawnQuota?.Retire(cell.SpawnPermit);
         if (reclaimed)
-        {
-            quota?.ReleaseAfterQuiescence(cell.SpawnPermit);
-            PublishTermination(cell.Terminated, cell.Faulted);
-        }
+            CompleteRetirement(cell);
         else
-            _ = PublishAfterReclamationAsync(cell.Arena.WaitForReclamationAsync(),
-                cell.Terminated, cell.Faulted, quota, cell.SpawnPermit);
+            _ = PublishAfterReclamationAsync(cell);
     }
 
-    private static async Task PublishAfterReclamationAsync(Task reclaimed,
-        TaskCompletionSource terminated, bool faulted, ActorSpawnQuotaGate? quota,
-        ActorSpawnQuotaGate.Permit permit)
+    private async Task PublishAfterReclamationAsync(ActorCell cell)
     {
-        await reclaimed.ConfigureAwait(false);
-        quota?.ReleaseAfterQuiescence(permit);
-        PublishTermination(terminated, faulted);
+        await cell.Arena.WaitForReclamationAsync().ConfigureAwait(false);
+        CompleteRetirement(cell);
+    }
+
+    private void CompleteRetirement(ActorCell cell)
+    {
+        if (cell.Workers is { } workers)
+        {
+            bool schedule = false;
+            var receipt = new WorkerTerminalReceipt(workers.Id, cell.Reference,
+                cell.Faulted ? OresVmHost.SupervisorTerminalKind.Faulted : OresVmHost.SupervisorTerminalKind.Stopped);
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_workersSupervisor, workers) ||
+                    !workers.Children.TryGetValue(cell.Reference, out Task? expected) ||
+                    !ReferenceEquals(expected, cell.Terminated.Task))
+                    throw new InvalidOperationException("E_SUPERVISOR_SELECTION: missing worker terminal reservation");
+                workers.Terminals.Enqueue(new(receipt, cell.Terminated, cell.SpawnPermit));
+                if (!workers.ControlScheduled)
+                {
+                    workers.ControlScheduled = true;
+                    schedule = true;
+                }
+            }
+            if (schedule) ScheduleWorkersControl(workers);
+        }
+        else
+        {
+            cell.SpawnQuota?.ReleaseAfterQuiescence(cell.SpawnPermit);
+            PublishTermination(cell.Terminated, cell.Faulted);
+        }
+    }
+
+    private void ScheduleWorkersControl(ActorWorkersSupervisor workers)
+    {
+        // A physical actor finalizer may publish the receipt, but the owner
+        // executes its CONTROL turn without capturing the actor's authority.
+        if (ExecutionContext.IsFlowSuppressed())
+            _ = workers.Control.Run(() => DrainWorkersControl(workers));
+        else
+        {
+            using (ExecutionContext.SuppressFlow())
+                _ = workers.Control.Run(() => DrainWorkersControl(workers));
+        }
+    }
+
+    private Task DrainWorkersControl(ActorWorkersSupervisor workers)
+    {
+        RequireHostPubSubAuthority("deliver workers terminal CONTROL");
+        if (!ReferenceEquals(TaskScheduler.Current, workers.Control) || !_domains.IsCurrentHostCarrier)
+            throw new InvalidOperationException("Worker terminal delivery requires its CONTROL executor");
+        lock (_gate)
+        {
+            // Respect the bounded CONTROL preference used by the existing
+            // supervisor runtime rather than monopolizing a shared carrier.
+            for (int at = 0; at < OresVmHost.SupervisorControlBurstLimit &&
+                workers.Terminals.TryDequeue(out PendingWorkerTerminal terminal); ++at)
+            {
+                var receipt = terminal.Receipt;
+                if (!ReferenceEquals(_workersSupervisor, workers) || receipt.Supervisor != workers.Id ||
+                    !workers.Children.TryGetValue(receipt.Child, out Task? expected) ||
+                    !ReferenceEquals(expected, terminal.Terminated.Task))
+                    throw new InvalidOperationException("E_SUPERVISOR_SELECTION: invalid worker terminal receipt");
+
+                ++workers.Delivered;
+                bool faulted = receipt.Outcome == OresVmHost.SupervisorTerminalKind.Faulted;
+                if (faulted)
+                {
+                    ++workers.Faulted;
+                    workers.LastFailure = receipt;
+                }
+
+                // Only the direct owner consumes the reserved terminal slot.
+                // Physical reclamation preceded publication; publish DONE to
+                // the child observer only after the owning CONTROL receipt.
+                workers.Quota.ReleaseAfterQuiescence(terminal.Permit);
+                workers.Children.Remove(receipt.Child);
+                if (faulted) terminal.Terminated.SetException(new WorkerTerminalFaultException());
+                else terminal.Terminated.SetResult();
+            }
+            if (workers.Terminals.Count == 0)
+            {
+                workers.ControlScheduled = false;
+                SetWorkersDrainedLocked(workers);
+                return Task.CompletedTask;
+            }
+        }
+        ScheduleWorkersControl(workers);
+        return Task.CompletedTask;
+    }
+
+    private static void SetWorkersDrainedLocked(ActorWorkersSupervisor workers)
+    {
+        if (workers.Fenced && workers.Children.Count == 0 && !workers.ControlScheduled)
+            workers.Drained.TrySetResult();
     }
 
     private static void PublishTermination(TaskCompletionSource terminated, bool faulted)
