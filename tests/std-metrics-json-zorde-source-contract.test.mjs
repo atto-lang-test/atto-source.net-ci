@@ -36,7 +36,7 @@ test("JSON parser has explicit numeric, Unicode, duplicate-key and quota guards"
     "1048576", "262144", "keys.size >= 128",
     "capture", "read_string(false)", "read_string(true)", "key_comparisons >= 65536",
     "IntegerRange", "floor = -9223372036854775807",
-    "if negative; do floor = floor - 1; fi",
+    "if negative; do set floor <- floor - 1; fi",
     "decode_i32", "parse(String text)", "stringify(Document document)",
   ]) assert.ok(json.includes(invariant), "JSON safeguard missing: " + invariant);
 });
@@ -47,7 +47,7 @@ test("Zorde varuint and frame admission reject ambiguity before exposure", () =>
     "NonCanonicalVaruint", "VaruintOverflow", "TruncatedVaruint",
     "checked_reader", "checked_writer",
     "value > 2147483647", "schema_id > 2147483647",
-    "encoded = (-value - 1) * 2 + 1;",
+    "set encoded <- (-value - 1) * 2 + 1;",
     "write_length_delimited", "read_length_delimited",
     "self.position = start", "InvalidWireByte", "WrongSchema",
     "UnsupportedSchemaVersion", "length != r.remaining()",
@@ -205,8 +205,8 @@ test("histogram snapshot has one explicit detachment boundary (source only)", ()
   const snapshot = m.slice(start, m.indexOf("  pub fnc counter(", start));
   assert.ok(snapshot.includes("new HistogramSnapshot(self.thresholds, self.counts,"));
   assert.ok(!snapshot.includes("new Array<int>()"));
-  assert.ok(m.includes("set self.finite_bounds <- detached_bounds;"));
-  assert.ok(m.includes("set self.per_bucket <- detached_counts;"));
+  assert.ok(m.includes("self.finite_bounds = detached_bounds;"));
+  assert.ok(m.includes("self.per_bucket = detached_counts;"));
   // Compiler ownership and actual allocation counts are separate guest gates.
 });
 
@@ -216,7 +216,7 @@ test("JSON only allocates decoded string scratch for object keys (source only)",
   const end = j.indexOf("keys_equal(", start);
   assert.ok(start >= 0 && end > start);
   const reader = j.slice(start, end);
-  assert.ok(reader.includes("if capture; do set self.decoded <- new Array<int>(); fi"));
+  assert.ok(reader.includes("if capture; do self.decoded = new Array<int>(); fi"));
   assert.equal((reader.match(/new Array<int>\(\)/g) || []).length, 1);
   for (const line of reader.split("\n").filter(l => l.includes("self.decoded.add(")))
     assert.ok(line.includes("if capture; do"), "value string must not capture");
