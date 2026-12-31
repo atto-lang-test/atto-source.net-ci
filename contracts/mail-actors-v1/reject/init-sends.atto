@@ -7,7 +7,7 @@ define actor Other receives int as
 end
 define actor Fan receives int as
   state { val ActorTargets<Note> targets; let int seen = 0; }
-  init(ActorTargets<Note> list): void using state.write { val r = self.targets.broadcast(Note.Stop); if (r.count eq 9) { return; } self.handle_state(critical-write |s| -> { s.targets = list; }); return; }
+  init(ActorTargets<Note> list): void using state.write { val r = self.targets.broadcast(Note.Stop); if (r.count eq 9) { stdio.println(9); } self.handle_state(critical-write |s| -> { s.targets = list; }); return; }
   receive(ActorMail<int> mail): void using state.read, state.write {
     val report = self.targets.broadcast(Note.Tick { n: mail.value });
     if (report.count eq 0) { return; }

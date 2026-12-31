@@ -62,7 +62,7 @@ REJECTED = {
     "receives-mismatch": "TYPE", "slot-spawned-twice": "MOVED", "targets-field-unset": "INIT",
     "targets-in-critical": "STATE", "targets-owned-payload": "TYPE", "targets-read-field": "SEALED",
     "targets-replaced": "OWNERSHIP", "targets-state-read": "SEALED", "targets-unmarked-slot": "OWNERSHIP",
-    "targets-unmarked-spawn": "OWNERSHIP", "targets-unused-report": "UNUSED", "targets-used-after-take": "MOVED",
+    "targets-unmarked-spawn": "OWNERSHIP", "targets-taken-in-loop": "OWNERSHIP", "targets-unused-report": "UNUSED", "targets-used-after-take": "MOVED",
     "targets-without-effect": "STATE", "targets-wrong-actor": "TYPE", "targets-wrong-payload": "TYPE",
 }
 
@@ -122,6 +122,11 @@ def main():
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(check, list(EXPECTED) * args.rounds))
+        # A device that cannot be polled is still a place to write to.
+        with open(os.devnull, "wb") as sink:
+            result = subprocess.run(launch + ["text-state"], stdin=subprocess.DEVNULL, stdout=sink,
+                                    stderr=subprocess.PIPE, text=True, timeout=60)
+        assert result.returncode == 0, f"output to {os.devnull}: exit {result.returncode}\n{result.stderr}"
     print(f"ATTO_NET_MAIL_ACTORS_PASS mode={'nativeaot' if args.aot else 'coreclr'} programs={len(EXPECTED)} "
           f"rejected={len(REJECTED)} rounds={args.rounds}")
 
