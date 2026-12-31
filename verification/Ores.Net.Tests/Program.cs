@@ -894,6 +894,10 @@ foreach (var source in new[] {
 foreach (var source in new[] {
     "define model PriceEstimate() as AddTax(10) end",
     "define model x as Identity() end",
+    // Acceptance snippet from the define-model rollout (atto-common-source
+    // model-graph fixtures/accept_classifier.ores): must fail closed the
+    // same way — nominal ModelGraphs are not yet assumed executable here.
+    "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end",
     "define pub model PriceEstimate() as AddTax(10) end",
     "pub define model PriceEstimate() as AddTax(10) end",
     "define /* comment */ model PriceEstimate() as AddTax(10) end"
