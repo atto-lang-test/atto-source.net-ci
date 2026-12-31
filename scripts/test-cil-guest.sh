@@ -495,3 +495,44 @@ for spec in 'f(a=4,a:2):E_NAMED_DUP' 'f(4,a=2):E_NAMED_DUP' 'f(z=4,b:2):E_NAMED_
   test ! -e "$rejected"
 done
 echo ATTO_DIRECT_CIL_NAMED_CALL_GUEST_PASS
+
+# Build every grouped guest with a fresh host so an earlier AttoGuest.dll
+# cannot satisfy a later case through incremental MSBuild output reuse.
+(
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  fixtures=fixtures/grouped-impl-v1
+  for id in class-local struct-grouped; do
+    root="$work/$id"
+    mkdir -p "$root/artifacts" "$root/tests/Atto.Cil.Guest.Host"
+    cp "$host" tests/Atto.Cil.Guest.Host/Program.cs "$root/tests/Atto.Cil.Guest.Host/"
+    project="$root/$host"
+    expected=42
+    if [[ "$id" == struct-grouped ]]; then expected=73; fi
+    sed "s/42/$expected/g" "$fixtures/$id.atto" >"$root/input.atto"
+    dll="$root/artifacts/AttoGuest.dll"
+    dotnet run --no-build -c Release --project "$compiler" -- "$root/input.atto" "$dll"
+    test -s "$dll"
+    dotnet publish "$project" -c Release -r linux-x64 -p:PublishAot=true --self-contained true -o "$root/native"
+    app="$root/native/Atto.Cil.Guest.Host"
+    test -x "$app"
+    file "$app" | grep -F ELF
+    status=0
+    timeout 30 "$app" >"$root/out" 2>"$root/err" || status=$?
+    test "$status" -eq "$expected"
+    test ! -s "$root/out" && test ! -s "$root/err" || exit 1
+    echo "GROUPED_CIL_NATIVE_PASS id=$id exit=$status"
+  done
+  sed 's/reading();/missing();/' "$fixtures/struct-grouped.atto" >"$work/wrong-call.atto"
+  sed 's/42/9223372036854775808/' "$fixtures/class-local.atto" >"$work/overflow.atto"
+  for pair in missing-owner:E_PARSE duplicate-block:E_PARSE wrong-call:E_PARSE overflow:E_IMPL_INTEGER; do
+    id="${pair%:*}"
+    input="$fixtures/$id.atto"
+    if [[ -f "$work/$id.atto" ]]; then input="$work/$id.atto"; fi
+    status=0
+    dotnet run --no-build -c Release --project "$compiler" -- "$input" "$work/$id.dll" 2>"$work/$id.err" || status=$?
+    test "$status" -eq 2
+    grep -F "${pair#*:}:" "$work/$id.err"
+    test ! -e "$work/$id.dll"
+  done
+)
