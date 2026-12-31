@@ -1,5 +1,3 @@
-using System.Buffers.Binary;
-
 namespace Ores.Net.Runtime;
 
 /// <summary>
@@ -20,7 +18,7 @@ namespace Ores.Net.Runtime;
 ///
 /// A migration either publishes the whole new layout or changes nothing: the
 /// new block is allocated and filled first, then the old block is scrubbed and
-/// released (its generation advances, so a stale handle is fenced), and only
+/// released (its issued capability dies, so a stale one is fenced), and only
 /// then are the kinds, block and layout identity swapped, all under the host
 /// gate with no turn, loan or scheduler pump live on the actor.
 /// </summary>
@@ -153,12 +151,12 @@ public sealed partial class OresVmHost
 
     /// <summary>
     /// Bytes the migration holds at its peak: the new block while the old one
-    /// is still live (the arena is non-compacting). Zero for invalid counts.
+    /// is still live. Zero for invalid counts.
     /// </summary>
     public static long ActorStateMigrateStagedBytesV1(int oldFieldCount, int newFieldCount)
         => oldFieldCount is < 1 or > 16 || newFieldCount is < 1 or > 16
             ? 0
-            : (long)(oldFieldCount + newFieldCount) * ActorStateWordBytes;
+            : (long)(oldFieldCount + newFieldCount) * AttoActorStateHeap.WordBytes;
 
     /// <summary>
     /// Schema change: build the new layout in a fresh block, then scrub and
@@ -167,7 +165,7 @@ public sealed partial class OresVmHost
     /// is initialized only if named in <paramref name="initializable"/>, and
     /// an old field absent from the new schema is dropped only if named in
     /// <paramref name="explicitDrops"/>. Over <paramref name="budgetBytes"/>,
-    /// or when the arena cannot stage the block, nothing is allocated or
+    /// or when the heap cannot stage the block, nothing is allocated or
     /// changed and the result is NoMemory.
     /// </summary>
     public AttoActorStateUpgradeStatus MigrateActorStateV1(
@@ -217,34 +215,21 @@ public sealed partial class OresVmHost
                 return AttoActorStateUpgradeStatus.NoMemory;
 
             var oldBlock = actor.StateBlock!;
-            Span<byte> word = stackalloc byte[ActorStateWordBytes];
-            using (var heapTurn = actor.Heap.EnterTurn(actor.Id, actor.Epoch)) {
-                ActorArenaHandle block;
-                try {
-                    block = actor.Heap.AllocatePersistent(
-                        heapTurn, newFields.Length * ActorStateWordBytes, ActorStateWordBytes);
-                }
-                catch (InvalidOperationException) {
-                    // Defensive: 16 scalar words always fit the first commit
-                    // today, but a capacity, slot or aggregate-budget refusal
-                    // must still change nothing.
-                    return AttoActorStateUpgradeStatus.NoMemory;
-                }
-                for (var i = 0; i < newFields.Length; ++i) {
-                    if (carryFrom[i] >= 0)
-                        actor.Heap.Read(heapTurn, oldBlock, carryFrom[i] * ActorStateWordBytes, word);
-                    else
-                        BinaryPrimitives.WriteInt64LittleEndian(word,
-                            kinds[i] == ActorStateScalarKind.Int64
-                                ? newFields[i].Int64Default
-                                : newFields[i].BooleanDefault ? 1L : 0L);
-                    actor.Heap.Write(heapTurn, block, i * ActorStateWordBytes, word);
-                }
-                // Scalar drops have no destructor; release scrubs the words and
-                // advances the slot generation, fencing the old handle.
-                actor.Heap.ReleasePersistent(heapTurn, oldBlock);
-                actor.StateBlock = block;
+            AttoActorStateHeap.Block block;
+            try { block = actor.Heap.Allocate(newFields.Length); }
+            catch (InvalidOperationException) {
+                // Defensive: both blocks always fit the actor's one page today,
+                // but a refusal must still change nothing.
+                return AttoActorStateUpgradeStatus.NoMemory;
             }
+            for (var i = 0; i < newFields.Length; ++i)
+                actor.Heap.Store(block, i, carryFrom[i] >= 0
+                    ? actor.Heap.Load(oldBlock, carryFrom[i])
+                    : ActorStateDefaultWord(newFields[i]));
+            // Scalar drops have no destructor; release scrubs the words and
+            // kills the old block's capability.
+            actor.Heap.Release(oldBlock);
+            actor.StateBlock = block;
             actor.StateKinds = kinds;
             if (actor.StateLayoutIdentity is not null)
                 actor.StateLayoutIdentity = BuildActorStateLayoutIdentity(newState.ActorType, newFields);
@@ -253,19 +238,17 @@ public sealed partial class OresVmHost
     }
 
     /// <summary>Test seam: the current state block, to prove stale-handle fencing.</summary>
-    internal ActorArenaHandle? ActorStateBlockForTest(ActorTicket actor)
+    internal AttoActorStateHeap.Block? ActorStateBlockForTest(ActorTicket actor)
     {
         lock (_gate) return actor.StateBlock;
     }
 
     /// <summary>Test seam: read through an arbitrary (possibly stale) handle.</summary>
-    internal bool TryReadActorStateBlockForTest(ActorTicket actor, ActorArenaHandle block)
+    internal bool TryReadActorStateBlockForTest(ActorTicket actor, AttoActorStateHeap.Block block)
     {
         lock (_gate) {
-            Span<byte> word = stackalloc byte[ActorStateWordBytes];
             try {
-                using var heapTurn = actor.Heap.EnterTurn(actor.Id, actor.Epoch);
-                actor.Heap.Read(heapTurn, block, 0, word);
+                _ = actor.Heap.Load(block, 0);
                 return true;
             }
             catch (InvalidOperationException) { return false; }

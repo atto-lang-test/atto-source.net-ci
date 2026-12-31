@@ -27,7 +27,7 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all)"
           git log -1 --format='SOURCE_HEAD_TREE %H %T'
           test "$(git hash-object verification/ContinuationMultiLeaseModel/Program.cs)" = 7bc474a4146eeb7081ad0a4244d3922bc7978885
-          test "$(git hash-object runtime/Ores.Net.Runtime/SelectContinuationFence.cs)" = 11e2420add6ea67308c8d382367ce3d33523d742
+          test "$(git hash-object runtime/Ores.Net.Runtime/SelectContinuationFence.cs)" = 513aae137b05a9b5c3bf20ab79b52e43a78f6bb7
           test "$(git hash-object verification/ContinuationMultiLeaseModel/ContinuationMultiLeaseModel.csproj)" = d850dae215e727b5282c11a27563c1b5a4bf589b
           for mode in Debug Release; do
             dotnet build verification/ContinuationMultiLeaseModel/ContinuationMultiLeaseModel.csproj -c "$mode"

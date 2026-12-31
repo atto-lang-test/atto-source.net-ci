@@ -26,6 +26,8 @@ public delegate void ActorIoReadyHandler(ActorContext context);
 /// </summary>
 public sealed class ActorRuntimeOptions
 {
+    // Optional aggregate admission limits. Share one gate across runtimes for a tenant.
+    public ActorSpawnQuotaGate? SpawnQuota { get; init; }
     public int MaxActors { get; init; } = 4096;
     public int MessagesPerDispatch { get; init; } = 64;
     public int MailboxMessages { get; init; } = 1024;
@@ -441,6 +443,8 @@ public sealed class ActorRuntime : IDisposable
     {
         private readonly ActorRuntime _owner;
 
+        internal ActorSpawnQuotaGate.Permit SpawnPermit;
+
         internal ActorCell(ActorRuntime owner, ActorKind kind,
             ActorMailbox mailbox, ActorArena arena, ActorMessageHandler? handler,
             int stackBytes, int maxStackFrames, ActorIoBudget ioBudget,
@@ -574,10 +578,25 @@ public sealed class ActorRuntime : IDisposable
                 throw new OverflowException("Actor runtime ID space exhausted");
 
             ulong candidateId = _nextActorId + 1;
+            int stackBytes = _options.ActorStackBytes == 0
+                ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4))
+                : _options.ActorStackBytes;
+            var quota = _options.SpawnQuota;
+            // Stack capacity is a separate policy dimension within persistent storage.
+            // NativeBudgetBytes still limits physical allocation independently.
+            // Native mailboxes reserve a full slab, even if the queue byte cap is smaller.
+            // Account for the larger capacity across all runtimes sharing this tenant gate.
+            ulong mailboxCharge = Math.Max((ulong)_options.MailboxBytes,
+                (ulong)_options.NativeMailboxSlotBytes * (ulong)_options.MailboxMessages);
+            var permit = quota?.Reserve(new ActorSpawnQuotaGate.Charge(
+                (ulong)_options.ActorPersistentBytes + (ulong)_options.ActorScratchBytes,
+                (ulong)stackBytes, mailboxCharge, (ulong)_options.MailboxMessages)) ?? default;
+            ActorSpawnQuotaGate.InitLease? init = null;
             ActorArena? arena = null;
             ActorMailbox? mailbox = null;
             try
             {
+                init = quota?.BeginInit(permit);
                 mailbox = _options.NativeMailboxSlotBytes == 0
                     ? new ActorMailbox(candidateId,
                         _options.MailboxMessages, _options.MailboxBytes)
@@ -596,11 +615,15 @@ public sealed class ActorRuntime : IDisposable
                     _nativeBudget,
                     _options.DemandBackedActorHeaps);
 
-                int stackBytes = _options.ActorStackBytes == 0
-                    ? Math.Min(64 * 1024, Math.Max(1, _options.ActorPersistentBytes / 4))
-                    : _options.ActorStackBytes;
                 var cell = new ActorCell(this, kind, mailbox, arena, handler,
                     stackBytes, _options.ActorMaxStackFrames, _ioBudget, ioReadyHandler, borrowedHandler);
+                if (init is { } lease)
+                {
+                    bool ready = quota!.CompleteInit(lease, true);
+                    init = null;
+                    if (!ready) throw new InvalidOperationException("Actor spawn retired during initialization");
+                    cell.SpawnPermit = permit;
+                }
                 _actors.Add(candidateId, cell);
                 try
                 {
@@ -619,6 +642,12 @@ public sealed class ActorRuntime : IDisposable
                 // Rollback must refund the native queued slab AND actor arena.
                 arena?.Dispose();
                 mailbox?.Dispose();
+                if (quota != null)
+                {
+                    if (init is { } failed) quota.CompleteInit(failed, false);
+                    quota.Retire(permit);
+                    quota.ReleaseAfterQuiescence(permit);
+                }
                 throw;
             }
         }
@@ -1194,17 +1223,24 @@ public sealed class ActorRuntime : IDisposable
         // Logical retirement frees the registry slot. External owners may
         // still hold the native arena, so gate the terminal outcome on its
         // exact reclamation without blocking a carrier.
+        var quota = _options.SpawnQuota;
+        quota?.Retire(cell.SpawnPermit);
         if (reclaimed)
+        {
+            quota?.ReleaseAfterQuiescence(cell.SpawnPermit);
             PublishTermination(cell.Terminated, cell.Faulted);
+        }
         else
             _ = PublishAfterReclamationAsync(cell.Arena.WaitForReclamationAsync(),
-                cell.Terminated, cell.Faulted);
+                cell.Terminated, cell.Faulted, quota, cell.SpawnPermit);
     }
 
     private static async Task PublishAfterReclamationAsync(Task reclaimed,
-        TaskCompletionSource terminated, bool faulted)
+        TaskCompletionSource terminated, bool faulted, ActorSpawnQuotaGate? quota,
+        ActorSpawnQuotaGate.Permit permit)
     {
         await reclaimed.ConfigureAwait(false);
+        quota?.ReleaseAfterQuiescence(permit);
         PublishTermination(terminated, faulted);
     }
 

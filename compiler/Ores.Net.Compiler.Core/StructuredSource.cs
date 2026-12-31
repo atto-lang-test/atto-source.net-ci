@@ -393,8 +393,7 @@ public static partial class OresStructuredParser
             if (token.Text == "protocol" && tokens.Count > 0 &&
                 (tokens[^1].Text == "define" ||
                  (tokens[^1].Text == "pub" && tokens.Count > 1 && tokens[^2].Text == "define")))
-                throw new FormatException(
-                    $"E_PROTOCOL_RUNTIME_UNSUPPORTED: typed protocol authority and correlated reply lowering are not verified in .NET NativeAOT at offset {token.Offset}");
+                throw new UnarySessionPreflight(() => lexer.Read().Text, token.Offset).Denial();
             // Probe only direct top-level nominal struct declaration headers.
             // Expression-level with retains its original lexical gate.
             if (braceDepth == 0 && token.Text == "struct" && tokens.Count >= 3 &&
@@ -1314,19 +1313,7 @@ public static partial class OresStructuredParser
                 string word = source[offset..index];
                 if (word == "rt")
                     ContextualTaskBoundary.RejectRemovedRtFail(source, index, offset);
-                // Check complete keyword suffix before any effect token is consumed.
-                if ((word is "trap" or "throw" or "raise" or "panic" or "copy" or "take" or "move" or
-                    "borrow" or "share" or "pin" or "drop" or "pipe" or "rpipe" or "stop" or "expand") &&
-                    index < source.Length && source[index] == '!' &&
-                    (index + 1 >= source.Length || source[index + 1] != '=') &&
-                    !(source.AsSpan(index).StartsWith("!eq", StringComparison.Ordinal) &&
-                      (index + 3 == source.Length ||
-                       PortableUnicodeIdentifier.PartWidth(source, index + 3) == 0)))
-                {
-                    int after = index + (word == "copy" && index + 1 < source.Length && source[index + 1] == '!' ? 2 : 1);
-                    if (after >= source.Length || source[after] is not (' ' or '\t' or '\r' or '\n' or '\v' or '\f'))
-                        throw new FormatException($"E_BANG_KEYWORD_WHITESPACE: whitespace required after bang keyword at offset {offset}");
-                }
+                ContextualTaskBoundary.CheckBangSeparator(source, word, index, offset);
                 if (word is "trap" or "throw" or "panic" or "raise" && index < source.Length &&
                     source[index] == '!' && (index + 1 == source.Length || source[index + 1] != '=') &&
                     !(index + 2 < source.Length && source[index + 1] == 'e' && source[index + 2] == 'q' &&

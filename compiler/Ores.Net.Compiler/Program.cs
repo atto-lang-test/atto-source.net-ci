@@ -18,6 +18,9 @@ if (launcherCheck)
     args = new[] { "check", args[2] };
 }
 
+if (args.Length > 0 && args[0] == "--machine-v1")
+    return MachineV1.Run(args);
+
 // Explicit bounded Array source emission; no default-mode fallback.
 if (args.Length > 0 && args[0] == "emit-growing-array-host-backed-v1")
 {
@@ -65,14 +68,16 @@ if (args.Length > 0 && args[0] == "--index-cfg-v1")
     }
 }
 
-if (args.Length > 0 && args[0] == "--index-facts-v1")
+if (args.Length > 0 && (args[0] == "--index-facts-v1" || args[0] == "--ssa-evidence-v1"))
 {
     try
     {
         if (args.Length != 3 || args[1].StartsWith("-", StringComparison.Ordinal) ||
             Path.GetExtension(args[1]) != ".atto")
-            throw new FormatException("usage: oresnet --index-facts-v1 SOURCE.atto LOGICAL_UNIT");
-        string facts = IndexDeclarationsV1.Emit(ReadBoundedSource(args[1], rejectBom: true), args[2]);
+            throw new FormatException("usage: oresnet " + args[0] + " SOURCE.atto LOGICAL_UNIT");
+        string sourceText = ReadBoundedSource(args[1], rejectBom: true);
+        string facts = args[0] == "--ssa-evidence-v1"
+            ? SsaEvidenceV1.Emit(sourceText,args[2]) : IndexDeclarationsV1.Emit(sourceText,args[2]);
         Console.Write(facts);
         return 0;
     }
@@ -566,6 +571,18 @@ try
     }
     if ((validEmitSource && args[0] == "emit-csharp") || validCheck || validStructuredCheck)
     {
+        if (!validStructuredCheck && Path.GetExtension(args[1]) == ".atto" &&
+            OresParser.TryEmitActorLifecycle(source) is { } lifecycle)
+        {
+            if (validEmitSource)
+            {
+                if (!string.Equals(Path.GetExtension(args[3]), ".cs", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Actor lifecycle source output requires .cs extension");
+                WriteAtomicSource(args[3], lifecycle);
+            }
+            Console.WriteLine("Verified single-turn actor lifecycle");
+            return 0;
+        }
         var guest = OresParser.TryEmitVerifiedProtocolGuest(source);
         if (guest is not null)
         {

@@ -909,6 +909,7 @@ SuiteLedger.Run("ActorGeneratedCounterTests.Run", () => ActorGeneratedCounterTes
 SuiteLedger.Run("VmActorStateCellsTests.Run", () => VmActorStateCellsTests.Run()); // compiled but never executed before 2026-11-20
 SuiteLedger.Run("VmMailRecordBudgetTests.Run", () => VmMailRecordBudgetTests.Run());
 SuiteLedger.Run("VmActorHeapModelTests.Run", () => VmActorHeapModelTests.Run()); // atto-spec ch. 27 actor heap model for OresVmHost actors
+SuiteLedger.Run("AttoActorStateHeapTests.Run", () => AttoActorStateHeapTests.Run()); // atto-spec ch. 27 actor state on the 32-bit slab heap
 SuiteLedger.Run("AttoActorStateUpgradeV1Tests.Run", () => AttoActorStateUpgradeV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor state adopt/migrate (CBC21 HU-M)
 SuiteLedger.Run("ActorCodeRouteV1Tests.Run", () => ActorCodeRouteV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor code route: in-place generated-code switch
 SuiteLedger.Run("CompiledActorUpgradeV1Tests.Run", () => CompiledActorUpgradeV1Tests.Run()); // .atto actor versions compiled, loaded, switched and unloaded
@@ -916,6 +917,7 @@ SuiteLedger.Run("AttoActorCohortV1Tests.Run", () => AttoActorCohortV1Tests.Run()
 SuiteLedger.Run("ShiftOperatorTests.Run", () => ShiftOperatorTests.Run()); // atto-spec bitwise-and-stream-operators-v1 shifts on the real CLR
 SuiteLedger.Run("DeclaredActorCounterV2Tests.Run", () => DeclaredActorCounterV2Tests.Run());
 SuiteLedger.Run("CounterMainV2Tests.Run", () => CounterMainV2Tests.Run());
+SuiteLedger.Run("ActorSpawnQuotaGateSelfTest.Run", () => ActorSpawnQuotaGateSelfTest.Run());
 SuiteLedger.Run("SourceByteBudgetTests.Run", () => SourceByteBudgetTests.Run());
 SuiteLedger.Run("ExecutionGraphV1Tests.Run", () => ExecutionGraphV1Tests.Run());
 SuiteLedger.Run("OwnedF32RegionV1Tests.Run", () => OwnedF32RegionV1Tests.Run());
@@ -1796,6 +1798,7 @@ SuiteLedger.Run("StaticFactsV0Tests.Run", () => StaticFactsV0Tests.Run());
 SuiteLedger.Run("ToolHooksCapabilitiesV1Tests.Run", () => ToolHooksCapabilitiesV1Tests.Run());
 SuiteLedger.Run("ValueBoundaryTests.Run", () => ValueBoundaryTests.Run());
 SuiteLedger.Run("CpuGpuExecutionGraphTests.Run", () => CpuGpuExecutionGraphTests.Run());
+SuiteLedger.Run("AttoStdlibShardRouteGuestTests.Run", () => AttoStdlibShardRouteGuestTests.Run()); // shared stdlib/core/shard_route.atto compiled to CIL
 SuiteLedger.Run("AttoHotDeployContractV1Tests.Run", () => AttoHotDeployContractV1Tests.Run()); // shared contracts/v1/hot-deploy vectors
 SuiteLedger.Finish();
 Console.WriteLine("Oreslang .NET bootstrap, CFG verifier, CIL stress and structured source tests passed");

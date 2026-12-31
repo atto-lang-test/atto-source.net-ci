@@ -143,7 +143,8 @@ public static partial class OresParser
     }
 
     private static List<Token> Tokenize(string source, bool allowCaretReturn = false,
-        bool strictBoolean = false, bool allowScalarTupleProjection = false)
+        bool strictBoolean = false, bool allowScalarTupleProjection = false,
+        bool allowSupervisorClause = false)
     {
         ArgumentNullException.ThrowIfNull(source);
         if (source.Length > 1_048_576)
@@ -178,7 +179,7 @@ public static partial class OresParser
         ActorPubSubSourceAdmission.RejectUnsupported(source);
         // No structural match lowering or readonly shape metadata in scalar CIL yet.
         StructuralShapeAdmission.RejectUnsupportedPatterns(source);
-        var lexer = new Lexer(source, allowCaretReturn, strictBoolean, allowScalarTupleProjection);
+        var lexer = new Lexer(source, allowCaretReturn, strictBoolean, allowScalarTupleProjection, allowSupervisorClause);
         var tokens = new List<Token>();
         for (;;)
         {
@@ -188,8 +189,7 @@ public static partial class OresParser
             if (token.Text == "protocol" && tokens.Count > 0 &&
                 (tokens[^1].Text == "define" ||
                  (tokens[^1].Text == "pub" && tokens.Count > 1 && tokens[^2].Text == "define")))
-                throw new FormatException(
-                    $"E_PROTOCOL_RUNTIME_UNSUPPORTED: typed protocol authority and correlated reply lowering are not verified in .NET NativeAOT at offset {token.Offset}");
+                throw new UnarySessionPreflight(() => lexer.Read().Text, token.Offset).Denial();
             tokens.Add(token);
             // Multiple actor forward signatures and file namespace headers
             // require an actual nominal actor linker and NativeAOT CIL actor
@@ -598,7 +598,8 @@ public static partial class OresParser
     private readonly record struct Token(string Text, int Offset);
 
     private sealed class Lexer(string text, bool allowCaretReturn,
-        bool strictBoolean = false, bool allowScalarTupleProjection = false)
+        bool strictBoolean = false, bool allowScalarTupleProjection = false,
+        bool allowSupervisorClause = false)
     {
         private int _i;
         private bool previousWasWith;
@@ -677,7 +678,9 @@ public static partial class OresParser
             // Preserve ordinary identifiers 'with(x)' and inert comments.
             bool precededByWith = previousWasWith;
             previousWasWith = false;
-            if (precededByWith && ch == '{')
+            // Only the closed actor parser can consume a grouped supervisor clause.
+            // Other callers continue to reject unsupported immutable record updates.
+            if (precededByWith && ch == '{' && !allowSupervisorClause)
                 throw new FormatException(
                     $"WITH_BACKEND_UNSUPPORTED: immutable with requires checked rt copy/take, "
                     + $"owned field layout/drop and Native AOT reconstruction at offset {_i}");
