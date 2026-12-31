@@ -103,8 +103,10 @@ internal sealed class SourceStdout : IAsyncDisposable
                     ReadOnlyMemory<byte> remaining = record.Bytes;
                     if (_stream is { } stream)
                     {
-                        await stream.WriteAsync(remaining, _drainDeadline.Token);
-                        await stream.FlushAsync(_drainDeadline.Token);
+                        // A blocked Windows pipe write ignores its token, so
+                        // the deadline must also end the wait itself.
+                        await stream.WriteAsync(remaining, _drainDeadline.Token).AsTask().WaitAsync(_drainDeadline.Token);
+                        await stream.FlushAsync(_drainDeadline.Token).WaitAsync(_drainDeadline.Token);
                         remaining = default;
                     }
                     while (!remaining.IsEmpty)
