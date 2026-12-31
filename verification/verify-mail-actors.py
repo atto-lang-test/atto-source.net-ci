@@ -25,6 +25,8 @@ def saved_locals(n):
 SAVED_LOCALS = {saved_locals(n) for n in range(1, 9)}
 # name: (exit code, lines in order, or a set when actors may interleave)
 EXPECTED = {
+    "receive-frames": (0, ["all kept their locals"]),
+    "recursion-limit": (0, {"1 depth 300", "2 depth 300", "other 1"}),
     "await-steps": (0, {"1: 99", "2: 99", "3: 99", "4: 99", "5: 99", "6: 100", "7: 100", "printing is not an await"}),
     "request-failed-turn-send": (2, ["sink got 4"]),
     "stage-failed-turn-send": (0, {"a", "sink got a"}),

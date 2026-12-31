@@ -722,6 +722,7 @@ public static partial class OresStructuredParser
         }
 
         private readonly HashSet<Method> parksForOutput = [];
+        private HashSet<Method>? recursive;
 
         // Discover ordinary-call runtime parking transitively before emitting
         // method signatures. Direct module calls are resolved to their source
@@ -814,6 +815,47 @@ public static partial class OresStructuredParser
             }
             if (parksForOutput.Any(declaration => declaration.Constructor))
                 throw Error("EFFECT", "constructor output requires initialization continuation authority");
+        }
+
+        // A callable that can reach itself checks the CLR stack before each
+        // frame, so endless recursion fails its actor and not the process.
+        // Any mention of a callable's name counts as a call.
+        private bool MayRecurse(Method declaration)
+        {
+            if (recursive is null)
+            {
+                Method[] all = functions.Values
+                    .Concat(classes.Values.SelectMany(owner => owner.Methods.Values.SelectMany(overloads => overloads)))
+                    .Concat(classes.Values.SelectMany(owner => owner.Constructors))
+                    .Concat(httpActors.Values.SelectMany(actor => actor.Helpers.Values)).Concat(MailActorMethods())
+                    .Where(candidate => !candidate.SignatureOnly).Distinct().ToArray();
+                ILookup<string, Method> named = all.Select(candidate => (Name: PlainName(candidate.Constructor ? candidate.Owner! : candidate.Name), candidate))
+                    .Concat(httpActors.Values.SelectMany(actor => actor.Helpers).Concat(localActors.Values.SelectMany(actor => actor.Helpers))
+                        .Where(helper => all.Contains(helper.Value)).Select(helper => (Name: helper.Key, candidate: helper.Value)))
+                    .ToLookup(entry => entry.Name, entry => entry.candidate);
+                var calls = all.ToDictionary(candidate => candidate, candidate =>
+                    sourceByIdentity[candidate.Unit].Tokens.Skip(candidate.BodyStart)
+                        .Take(candidate.BodyEnd - candidate.BodyStart).Select(token => token.Text)
+                        .Distinct().SelectMany(name => named[name]).ToArray());
+                recursive = [];
+                foreach (Method start in all)
+                {
+                    var seen = new HashSet<Method>();
+                    var pending = new Stack<Method>(calls[start]);
+                    while (pending.TryPop(out Method? next) && !seen.Contains(start))
+                        if (seen.Add(next)) foreach (Method callee in calls[next]) pending.Push(callee);
+                    if (seen.Contains(start)) recursive.Add(start);
+                }
+            }
+            return recursive.Contains(declaration);
+        }
+
+        // Undoes SourceScope.Canonical.
+        private static string PlainName(string canonical)
+        {
+            int digits = 1;
+            while (canonical[0] == 'u' && digits < canonical.Length && char.IsAsciiDigit(canonical[digits])) digits++;
+            return digits > 1 && digits < canonical.Length && canonical[digits] == '_' ? canonical[(digits + 1)..] : canonical;
         }
 
         private IReadOnlyDictionary<string, Method> ActorHelpers(string key) =>
@@ -1441,6 +1483,8 @@ public static partial class OresStructuredParser
             capturedLocals.Clear();
             Line(1, declarationText);
             Line(1, "{");
+            if (MayRecurse(declaration))
+                Line(2, "System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();");
             if (declaration.Suspend && declaration.ActorKey is null && Enumerable.Range(declaration.BodyStart,
                 Math.Max(0, declaration.BodyEnd - declaration.BodyStart)).Any(at => tokens[at].Text == "task"))
                 Line(2, "await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();");
