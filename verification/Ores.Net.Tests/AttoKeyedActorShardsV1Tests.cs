@@ -15,6 +15,9 @@ internal static class AttoKeyedActorShardsV1Tests
 {
     private const string Type = "Counter";
 
+    private static void Require(bool condition, string label) => AttoActorCohortV1Tests.Require(condition, label);
+    private static void Equal<T>(T expected, T actual, string label) => AttoActorCohortV1Tests.Equal(expected, actual, label);
+
     private sealed class Cluster : IDisposable
     {
         public readonly List<(string Key, long Epoch, long Value)> Out = new();
