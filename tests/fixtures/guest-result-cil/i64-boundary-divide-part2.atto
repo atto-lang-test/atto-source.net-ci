@@ -1,5 +1,5 @@
 // Shared signed-i64 boundary matrix. Dynamic operands; each Result checked.
-fnc calculate(int a, int b): int { return a / b; }
+fnc calculate(int a, int b): int { return Integer.div_trunc(a, b); }
 
 // Shard 2/2: keep outlined trap/helper count below 64.
 fnc row_5(): int {

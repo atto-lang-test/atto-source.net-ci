@@ -8,7 +8,7 @@ define actor Counter as
   }
   receive(ActorMail<int> mail): void {
     if mail.value == 0; do
-      self.total = self.total / mail.value;
+      self.total = Integer.div_trunc(self.total, mail.value);
     fi
     self.total = self.total + mail.value;
     self.send(self.total);

@@ -4613,12 +4613,13 @@ public static partial class OresStructuredParser
             while (Current.Text is "*" or "/")
             {
                 int at = Current.Offset;
-                var operation = Current.Text == "*" ? StructuredOperator.Multiply : StructuredOperator.Divide;
+                // int / int is a double, and this lane has no floating-point type.
+                if (Current.Text == "/") throw IntDivision.Refuse(at);
                 index++;
                 var right = PropagatePostfix(depth + 1);
-                Require(left, IrValueType.I64, "Multiplication and division require int operands");
-                Require(right, IrValueType.I64, "Multiplication and division require int operands");
-                left = CheckedBinary(at, operation,
+                Require(left, IrValueType.I64, "Multiplication requires int operands");
+                Require(right, IrValueType.I64, "Multiplication requires int operands");
+                left = CheckedBinary(at, StructuredOperator.Multiply,
                     left, right, IrValueType.I64);
             }
             return left;

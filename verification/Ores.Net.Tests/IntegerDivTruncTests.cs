@@ -60,5 +60,25 @@ internal static class IntegerDivTruncTests
             catch (FormatException) { rejected = true; }
             Require(rejected, "accepted invalid call " + call);
         }
+
+        // int / int is a double. These lanes have none, so they refuse the operator.
+        Refuses("structured", () => OresStructuredParser.Parse(Source("a / b", "84", "2")));
+        Refuses("structured nested", () => OresStructuredParser.Parse(Source("1 + (a / b) * 2", "84", "2")));
+        const string nominal = "pub fnc main() -> int { val a = 84; return ";
+        Refuses("nominal", () => OresStructuredParser.EmitOwnedNominalCSharp(nominal + "a / 2; }"));
+        Require(OresStructuredParser.EmitOwnedNominalCSharp(nominal + "Integer.div_trunc(a + 1, 2) - 42; }")
+            .Contains(" / ", StringComparison.Ordinal), "nominal lane must divide");
+        bool typed = false;
+        try { OresStructuredParser.EmitOwnedNominalCSharp(nominal + "Integer.div_trunc(a, true); }"); }
+        catch (FormatException) { typed = true; }
+        Require(typed, "nominal lane accepted a bool divisor");
+    }
+
+    private static void Refuses(string lane, Action compile)
+    {
+        try { compile(); }
+        catch (FormatException error) when (error.Message.Contains("E_INT_DIVISION", StringComparison.Ordinal) &&
+            error.Message.Contains("Integer.div_trunc", StringComparison.Ordinal)) { return; }
+        throw new Exception("FAILED: " + lane + " lane did not refuse int / int");
     }
 }
