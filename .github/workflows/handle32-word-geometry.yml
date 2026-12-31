@@ -7,6 +7,11 @@ on:
     paths: ['verification/formal/handle32-word-geometry.smt2','.github/workflows/handle32-word-geometry.yml']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: handle32-word-geometry-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   geometry:
     runs-on: ubuntu-24.04

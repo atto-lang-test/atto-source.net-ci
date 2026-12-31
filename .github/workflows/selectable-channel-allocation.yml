@@ -4,6 +4,11 @@ on:
     paths: ['runtime/Ores.Net.Runtime/SelectableI64Channel.cs','runtime/Ores.Net.Runtime/SelectArbiter.cs','verification/Ores.Net.Tests/SelectableI64ChannelSelfTest.cs','verification/SelectableChannelAllocationProbe/**','verification/formal/channel-batch-ring.smt2','.github/workflows/selectable-channel-allocation.yml']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: selectable-channel-allocation-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   host:
     runs-on: ubuntu-24.04
