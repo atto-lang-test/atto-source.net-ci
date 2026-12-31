@@ -62,15 +62,7 @@ internal sealed class CarrierHttpConnection : IDisposable
     internal async Task<byte[]> ReadRequestAsync(int maximumBody, CancellationToken cancellation)
     {
         string request = await ReadLineAsync(MaxLineBytes, cancellation);
-        if (request.Length == 0) throw new HttpFramingException(400);
-        string[] parts = request.Split(' ');
-        if (parts.Length != 3 || parts[0].Length == 0 || !parts[0].All(IsToken) ||
-            parts[2] != "HTTP/1.1" || parts[1].Length == 0 || parts[1][0] != '/' ||
-            parts[1].Any(c => c <= ' ' || c >= 127 || c == '#'))
-            throw new HttpFramingException(400);
-        Method = parts[0];
-        Target = parts[1];
-        Path = Target.Split('?', 2)[0];
+        ParseRequestLine(request);
         _headerBytes = request.Length + 2;
         for (int count = 0;; count++)
         {
@@ -80,12 +72,12 @@ internal sealed class CarrierHttpConnection : IDisposable
             if (line.Length == 0) break;
             if (count >= MaxHeaderFields) throw new HttpFramingException(400);
             int delimiter = line.IndexOf(':');
-            if (delimiter <= 0 || !line[..delimiter].All(IsToken))
+            if (delimiter <= 0 || !ValidToken(line.AsSpan(0, delimiter)))
                 throw new HttpFramingException(400);
+            ReadOnlySpan<char> trimmed = line.AsSpan(delimiter + 1).Trim(" \t".AsSpan());
+            if (!ValidHeaderValue(trimmed)) throw new HttpFramingException(400);
             string name = line[..delimiter];
-            string value = line[(delimiter + 1)..].Trim(' ', '\t');
-            if (value.Any(c => c < ' ' && c != '\t' || c == 127))
-                throw new HttpFramingException(400);
+            string value = trimmed.ToString();
             if (Headers.TryGetValue(name, out string? previous))
             {
                 if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
@@ -105,7 +97,7 @@ internal sealed class CarrierHttpConnection : IDisposable
         int length = 0;
         if (hasLength)
         {
-            if (lengthText!.Length == 0 || !lengthText.All(char.IsAsciiDigit))
+            if (lengthText!.Length == 0 || !ValidDecimal(lengthText))
                 throw new HttpFramingException(400);
             if (!int.TryParse(lengthText, NumberStyles.None, CultureInfo.InvariantCulture, out length) ||
                 length > maximumBody)
@@ -117,12 +109,13 @@ internal sealed class CarrierHttpConnection : IDisposable
                 throw new HttpFramingException(417);
             await WriteAllAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), cancellation);
         }
-        byte[] body = chunked ? await ReadChunkedAsync(maximumBody, cancellation) : new byte[length];
+        byte[] body = chunked ? await ReadChunkedAsync(maximumBody, cancellation)
+            : length == 0 ? Array.Empty<byte>() : new byte[length];
         try
         {
-            if (!chunked) await ReadExactAsync(body, cancellation);
+            if (!chunked && body.Length != 0) await ReadExactAsync(body, cancellation);
             bool explicitClose = Headers.TryGetValue("Connection", out string? connection) &&
-                connection.Split(',').Any(part => part.Trim().Equals("close", StringComparison.OrdinalIgnoreCase));
+                ContainsClose(connection);
             // Pipelined extra bytes in this read are never replayed as an
             // independent request. The sequential keepalive contract begins
             // only after an unambiguous complete request and response.
@@ -173,8 +166,8 @@ internal sealed class CarrierHttpConnection : IDisposable
                             return body;
                         }
                         int colon = trailer.IndexOf(':');
-                        if (colon <= 0 || !trailer[..colon].All(IsToken) ||
-                            trailer[(colon + 1)..].Any(c => c < ' ' && c != '\t' || c == 127))
+                        if (colon <= 0 || !ValidToken(trailer.AsSpan(0, colon)) ||
+                            !ValidHeaderValue(trailer.AsSpan(colon + 1)))
                             throw new HttpFramingException(400);
                         string name = trailer[..colon];
                         if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
@@ -198,7 +191,33 @@ internal sealed class CarrierHttpConnection : IDisposable
         }
     }
 
-    private async Task<string> ReadLineAsync(int maximum, CancellationToken cancellation)
+    private ValueTask<string> ReadLineAsync(int maximum, CancellationToken cancellation)
+    {
+        // Sequential framing owns this buffer on the control carrier. A
+        // complete line is already present for typical persistent requests.
+        // Scan invalid delimiters before decoding; use Latin1 to preserve
+        // exactly the previous byte-to-char mapping. No retained span or
+        // completed Task/line builder is needed for the buffered case.
+        ReadOnlySpan<byte> buffered = _transport.Input.AsSpan(_transport.Begin, _transport.End - _transport.Begin);
+        int delimiter = buffered.IndexOfAny((byte)'\r', (byte)'\n', (byte)0);
+        if (delimiter >= 0)
+        {
+            if (delimiter > maximum || buffered[delimiter] != '\r') throw new HttpFramingException(400);
+            if (delimiter + 1 < buffered.Length)
+            {
+                if (buffered[delimiter + 1] != '\n') throw new HttpFramingException(400);
+                string line = delimiter == 0 ? string.Empty : Encoding.Latin1.GetString(buffered[..delimiter]);
+                _transport.Begin += delimiter + 2;
+                return ValueTask.FromResult(line);
+            }
+        }
+        else if (buffered.Length > maximum) throw new HttpFramingException(400);
+        // A split CR/LF or incomplete line uses the existing bounded read
+        // state machine, without consuming any prefix in the fast probe.
+        return new ValueTask<string>(ReadLineSlowAsync(maximum, cancellation));
+    }
+
+    private async Task<string> ReadLineSlowAsync(int maximum, CancellationToken cancellation)
     {
         var line = new StringBuilder();
         while (true)
@@ -366,6 +385,55 @@ internal sealed class CarrierHttpConnection : IDisposable
             }
             if (result.State != SocketReadiness.Retry)
                 throw new IOException($"HTTP socket readiness ended: {result.State}");
+        }
+    }
+
+    private void ParseRequestLine(string request)
+    {
+        ReadOnlySpan<char> line = request.AsSpan();
+        int first = line.IndexOf(' ');
+        if (first <= 0 || !ValidToken(line[..first])) throw new HttpFramingException(400);
+        ReadOnlySpan<char> rest = line[(first + 1)..];
+        int second = rest.IndexOf(' ');
+        if (second <= 0 || !rest[(second + 1)..].SequenceEqual("HTTP/1.1"))
+            throw new HttpFramingException(400);
+        ReadOnlySpan<char> target = rest[..second];
+        if (target[0] != '/') throw new HttpFramingException(400);
+        foreach (char c in target)
+            if (c <= ' ' || c >= 127 || c == '#') throw new HttpFramingException(400);
+        Method = line[..first].ToString();
+        Target = target.ToString();
+        int query = Target.IndexOf('?');
+        Path = query < 0 ? Target : Target[..query];
+    }
+
+    private static bool ValidToken(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value) if (!IsToken(c)) return false;
+        return true;
+    }
+
+    private static bool ValidHeaderValue(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value) if ((c < ' ' && c != '\t') || c == 127) return false;
+        return true;
+    }
+
+    private static bool ValidDecimal(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value) if (!char.IsAsciiDigit(c)) return false;
+        return true;
+    }
+
+    private static bool ContainsClose(ReadOnlySpan<char> value)
+    {
+        while (true)
+        {
+            int separator = value.IndexOf(',');
+            ReadOnlySpan<char> token = separator < 0 ? value : value[..separator];
+            if (token.Trim().Equals("close", StringComparison.OrdinalIgnoreCase)) return true;
+            if (separator < 0) return false;
+            value = value[(separator + 1)..];
         }
     }
 

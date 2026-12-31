@@ -104,6 +104,7 @@ ActorHttpEndpoint Resolve(string method, string path)
             exchange.CopyBody(context, body);
             response = Encoding.UTF8.GetString(body);
         }
+        if (path == "/header-value") response = exchange.Header(context, "X-Read");
         if (path == "/oversized-response") response = new string('x', 2048);
         if (path == "/metadata")
         {
@@ -163,16 +164,20 @@ await using var server = await ActorHttpServer.StartAsync(actors, Resolve,
 // Exercise the provider directly from raw sockets, in addition to HttpClient.
 // The framing checks use the existing actor routes and cannot pass if an
 // invalid duplicate or conflicting framing reaches the guest.
-async Task<string> RawAsync(string request)
+async Task<string> RawAsync(string request, int fragment = 17, bool stagger = false)
 {
     using var peer = new TcpClient();
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
     await peer.ConnectAsync(IPAddress.Loopback, server.Address.Port, deadline.Token);
     using NetworkStream stream = peer.GetStream();
-    byte[] wire = Encoding.ASCII.GetBytes(request);
-    // Fragmented headers/body test the reactor's partial-read state.
-    foreach (var chunk in wire.Chunk(17))
+    byte[] wire = Encoding.Latin1.GetBytes(request);
+    // Fragmented headers/body test the reactor's partial-read state. A
+    // staggered one-byte delivery forces CR/LF across refill boundaries.
+    foreach (var chunk in wire.Chunk(fragment))
+    {
         await stream.WriteAsync(chunk, deadline.Token);
+        if (stagger) await Task.Delay(1, deadline.Token);
+    }
     peer.Client.Shutdown(SocketShutdown.Send);
     using var reply = new MemoryStream();
     byte[] buffer = new byte[4096];
@@ -213,6 +218,31 @@ foreach (string invalid in new[]
 string goodChunk = await RawAsync(wirePrefix + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
 Require(goodChunk.StartsWith("HTTP/1.1 200 ") && goodChunk.EndsWith("\r\n\r\nabc"),
     "fragmented chunked request decoded into owned actor body");
+string obsText = "GET /header-value HTTP/1.1\r\nHost: localhost\r\nX-Read: \t café \t\r\n\r\n";
+foreach (var (fragment, stagger) in new[] { (8192, false), (1, true) })
+{
+    string reply = await RawAsync(obsText, fragment, stagger);
+    Require(reply.StartsWith("HTTP/1.1 200 ") && reply.EndsWith("\r\n\r\ncafé"),
+        "buffered and split lines preserve Latin1 octets and SP/HTAB trimming");
+}
+foreach (string malformed in new[]
+{
+    "GET /shared HTTP/1.1\nHost: localhost\r\n\r\n",
+    "GET /shared HTTP/1.1\rXHost: localhost\r\n\r\n",
+    "GET /shared HTTP/1.1\r\nHost: local\0host\r\n\r\n",
+    "GET  /shared HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    "GET /shared HTTP/1.1 extra\r\nHost: localhost\r\n\r\n"
+})
+{
+    string reply = await RawAsync(malformed, 8192);
+    Require(reply.StartsWith("HTTP/1.1 400 ") && !reply.Contains("HTTP/1.1 200 "),
+        "buffered line rejects invalid delimiter and request-line spacing");
+}
+const string padPrefix = "GET /shared HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+string maximum = padPrefix + new string('a', 8192 - padPrefix.Length - 4) + "\r\n\r\n";
+Require((await RawAsync(maximum, 8192)).StartsWith("HTTP/1.1 200 "), "exact header aggregate byte limit");
+Require((await RawAsync(maximum.Insert(maximum.Length - 4, "a"), 8192)).StartsWith("HTTP/1.1 400 "),
+    "one byte beyond header aggregate limit rejected across refill");
 Require(reactor.Failure is null && actors.SharedReactorFailure is null,
     "HTTP work leaves the shared reactor healthy");
 Console.WriteLine("ATTO_NET_HTTP_CARRIER_FRAMING_PASS");
