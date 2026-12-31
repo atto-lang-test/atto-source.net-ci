@@ -624,6 +624,13 @@ try
         if (!string.Equals(Path.GetExtension(args[3]), ".cs",
             StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Actor C# source output requires a .cs file");
+        var startup = OresActorDeclarationParser.TryEmitStartup(source);
+        if (startup is not null)
+        {
+            WriteAtomicSource(args[3], startup);
+            Console.WriteLine("Emitted verified integer actor startup C#");
+            return 0;
+        }
         var protocolActorSource = OresParser.TryEmitVerifiedProtocolActors(source);
         var generated = protocolActorSource ?? ActorIncrementSourceEmitter.EmitCSharp(
             OresParser.InspectSynchronousActorIncrement(source));
