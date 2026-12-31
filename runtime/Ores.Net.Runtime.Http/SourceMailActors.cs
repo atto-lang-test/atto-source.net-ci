@@ -30,6 +30,14 @@ public sealed class SourceMail : SourceLocalActorContext
     internal SourceMail(ActorContext actor, long sequence, object payload, SourceMailActorRef? owner = null) : base(actor)
     { Sequence = sequence; _payload = payload; _owner = owner; }
 
+    /// <summary>Reads a message that waited in native memory. It runs as part
+    /// of the receive, because an actor reference in the message is looked up
+    /// in the running process, and a failure must fail only this receive.</summary>
+    internal void EndWait()
+    {
+        if (_payload is SourceQueuedMessage waiting) _payload = waiting.Take();
+    }
+
     public bool Is<T>() => Payload is T;
     public T Value<T>() => Payload is T value ? value :
         throw new InvalidOperationException("Actor mail has a different message type or was already taken");
@@ -484,12 +492,11 @@ public sealed class SourceMailActorRef
     private void Begin(ActorContext context, long sequence, object payload)
     {
         lock (_gate) --_queued;
-        if (payload is SourceQueuedMessage waiting) payload = waiting.Take();
         var mail = new SourceMail(context, sequence, payload, this);
         var frame = new Frame(this, mail, null);
         _live.Add(frame);
         SourceMailActorBehavior behavior = _behavior!;
-        Begin(context, frame, () => behavior.RunReceive(mail));
+        Begin(context, frame, () => { mail.EndWait(); return behavior.RunReceive(mail); });
     }
 
     private void Begin(ActorContext context, Frame frame, Func<Task> body)
