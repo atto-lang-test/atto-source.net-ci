@@ -1366,8 +1366,9 @@ public static partial class OresStructuredParser
                 Line(0, "}");
                 return;
             }
-            string implements = owner.Interfaces.Count == 0 ? "" :
-                " : " + string.Join(", ", owner.Interfaces.Select(TypeCode));
+            bool stored = SavesActorFrames && Storable(owner);
+            string[] bases = [.. owner.Interfaces.Select(TypeCode), .. stored ? [$"ISourceFrameCells<{TypeIdentifier(owner.Name)}>"] : Array.Empty<string>()];
+            string implements = bases.Length == 0 ? "" : " : " + string.Join(", ", bases);
             Line(0, $"internal sealed class {TypeIdentifier(owner.Name)}{implements}");
             Line(0, "{");
             foreach (Field field in owner.Fields)
@@ -1403,6 +1404,7 @@ public static partial class OresStructuredParser
             }
             foreach (Method member in owner.Methods.Values.SelectMany(overloads => overloads))
                 EmitMethod(member);
+            if (stored) EmitClassCells(owner);
             Line(0, "}");
         }
 

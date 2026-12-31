@@ -13,7 +13,8 @@ public interface ISourceFrameTag<TSelf> : ISourceMessageValue where TSelf : ISou
     static abstract TSelf FromTag(long tag);
 }
 
-/// <summary>An enum value that carries fields.</summary>
+/// <summary>An enum value that carries fields, or a class value whose fields
+/// can all be written as text.</summary>
 public interface ISourceFrameCells<TSelf> : ISourceMessageValue where TSelf : ISourceFrameCells<TSelf>
 {
     SourceMessageCodec ISourceMessageValue.Codec => SourceCellsCodec<TSelf>.Instance;

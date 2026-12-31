@@ -33,7 +33,7 @@ public static partial class OresStructuredParser
         {
             savedAwaits.Add(scopes.Skip(Math.Max(0, taskCaptureScope)).SelectMany(scope => scope.Values)
                 .Where(binding => binding is { Live: true, Loan: null } && !loopElements.Contains(binding))
-                .Select(binding => (binding.Code, Type: TypeCode(binding.Type), Kind: FrameKind(binding.Type)!))
+                .Select(binding => (binding.Code, Type: TypeCode(binding.Type), Kind: FrameKind(binding)!))
                 .Where(value => value.Kind is not null).ToArray());
             int id = savedAwaits.Count - 1;
             return $"\u0001{id}\u0001SourceActorFrame.{save}({arguments})\u0002{id}\u0002";
@@ -82,6 +82,11 @@ public static partial class OresStructuredParser
 
         private string OutputAwait(string task, string mail) => SavesActorFrames
             ? SavedAwait("SaveOutput", task + ", " + mail) : $"await SourceHttpEnvironment.Await({task}, {mail})";
+
+        // A name for a class message in a match arm only reads it, so it can be
+        // copied. An owned class may have a loan elsewhere and stays.
+        private string? FrameKind(Binding binding) => FrameKind(binding.Type) ??
+            (!binding.Owns && !binding.Writable && StorableClass(binding.Type) ? "Cells" : null);
 
         private string? FrameKind(NominalType type) =>
             type.Scalar || IsMailActorReference(type) ? "" : !type.Enum ? null : EnumOf(type).Plain ? "Tag" : "Cells";

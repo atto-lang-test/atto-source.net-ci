@@ -36,7 +36,7 @@ internal sealed class SourceCellsCodec<T> : SourceMessageCodec where T : ISource
     internal override object Decode(string text) => T.Decode(text);
 }
 
-/// <summary>A String or enum message that waits for its receiver. It is in
+/// <summary>A String, enum or class message that waits for its receiver. It is in
 /// native memory of its own: only the receiver's turns may touch the
 /// receiver's heap. The runtime's native budget is charged for it.</summary>
 internal sealed unsafe class SourceQueuedMessage

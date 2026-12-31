@@ -194,8 +194,7 @@ public static partial class OresStructuredParser
                     Line(1, "{");
                     Line(2, "GuestCells.Write(cells, Tag);");
                     foreach (var field in fields)
-                        Line(2, $"if (Tag == {field.Variant}L) " + (field.Type.Enum && !EnumOf(field.Type).Plain ? $"{field.Code}.Write(cells);" :
-                            $"GuestCells.Write(cells, {field.Code}{(field.Type.Enum ? ".Tag" : "")});"));
+                        Line(2, $"if (Tag == {field.Variant}L) {WriteCell(field.Type, field.Code)}");
                     Line(1, "}");
                     Line(1, $"internal static {type} Read(ref ReadOnlySpan<char> cells)");
                     Line(1, "{");
@@ -204,22 +203,18 @@ public static partial class OresStructuredParser
                     Line(2, "{");
                     for (int at = 0; at < declared.Variants.Count; at++)
                     {
-                        string parts = string.Join(", ", fields.Where(field => field.Variant == at).Select(field => field.Code + " = " +
-                            (field.Type.Enum ? EnumOf(field.Type).Plain ? $"new {TypeCode(field.Type)}(GuestCells.ReadInt(ref cells))"
-                                : $"{TypeCode(field.Type)}.Read(ref cells)"
-                                : field.Type == Text ? "GuestCells.ReadText(ref cells)"
-                                : "GuestCells.ReadInt(ref cells)" + (field.Type == Bool ? " != 0" : ""))));
+                        string parts = string.Join(", ", fields.Where(field => field.Variant == at).Select(field =>
+                            field.Code + " = " + ReadCell(field.Type)));
                         Line(3, $"{at}L => new {type}(tag){(parts.Length == 0 ? "" : $" {{ {parts} }}")},");
                     }
                     Line(3, "_ => throw new InvalidOperationException(\"unknown enum value\")");
                     Line(2, "};");
                     Line(1, "}");
-                    Line(1, "public string Encode() { var cells = new StringBuilder(); Write(cells); return cells.ToString(); }");
-                    Line(1, $"public static {type} Decode(string text) {{ ReadOnlySpan<char> cells = text; return Read(ref cells); }}");
+                    EmitCellsText(type);
                 }
                 Line(0, "}");
             }
-            if (enums.Values.All(declared => declared.Plain)) return;
+            if (enums.Values.All(declared => declared.Plain) && !(SavesActorFrames && classes.Values.Any(Storable))) return;
             // `7;` for a number and `2:ab` for text.
             output.AppendLine("""
                 internal static class GuestCells
@@ -246,6 +241,56 @@ public static partial class OresStructuredParser
                     }
                 }
                 """);
+        }
+
+        private string WriteCell(NominalType type, string code) =>
+            type.Owned || type.Enum && !EnumOf(type).Plain ? $"{code}.Write(cells);"
+            : $"GuestCells.Write(cells, {code}{(type.Enum ? ".Tag" : type.ActorReference ? ".Id" : "")});";
+
+        private string ReadCell(NominalType type) =>
+            type.Owned || type.Enum && !EnumOf(type).Plain ? $"{TypeCode(type)}.Read(ref cells)"
+            : type.Enum ? $"new {TypeCode(type)}(GuestCells.ReadInt(ref cells))"
+            : type.ActorReference ? "SourceMailActorRef.OfId(GuestCells.ReadInt(ref cells))"
+            : type == Text ? "GuestCells.ReadText(ref cells)"
+            : "GuestCells.ReadInt(ref cells)" + (type == Bool ? " != 0" : "");
+
+        private void EmitCellsText(string type)
+        {
+            Line(1, "public string Encode() { var cells = new StringBuilder(); Write(cells); return cells.ToString(); }");
+            Line(1, $"public static {type} Decode(string text) {{ ReadOnlySpan<char> cells = text; return Read(ref cells); }}");
+        }
+
+        // A class can be kept as text when every field can: numbers, Strings,
+        // enums, references to general actors, and such classes again. One
+        // that can contain itself cannot.
+        private readonly Dictionary<string, bool> storable = new(StringComparer.Ordinal);
+        private bool Storable(Class owner)
+        {
+            if (storable.TryGetValue(owner.Name, out bool known)) return known;
+            storable.Add(owner.Name, false);
+            return storable[owner.Name] = !owner.Interface && !owner.ActorState && !owner.NativeState && owner.Fields.All(field =>
+                field.Default != "default!" && (field.Type.Scalar || field.Type.Enum || IsMailActorReference(field.Type) ||
+                    StorableClass(field.Type)));
+        }
+
+        private bool StorableClass(NominalType type) =>
+            type is { Argument: null, Error: null } && classes.TryGetValue(type.Name, out Class? owner) && Storable(owner);
+
+        // Reading runs no source constructor: the object already exists, and
+        // only its place changes.
+        private void EmitClassCells(Class owner)
+        {
+            string type = TypeIdentifier(owner.Name);
+            Line(1, "internal void Write(StringBuilder cells)");
+            Line(1, "{");
+            foreach (Field field in owner.Fields) Line(2, WriteCell(field.Type, "this." + FieldIdentifier(field.Name)));
+            Line(1, "}");
+            Line(1, $"private {type}(ref ReadOnlySpan<char> cells)");
+            Line(1, "{");
+            foreach (Field field in owner.Fields) Line(2, $"this.{FieldIdentifier(field.Name)} = {ReadCell(field.Type)};");
+            Line(1, "}");
+            Line(1, $"internal static {type} Read(ref ReadOnlySpan<char> cells) => new(ref cells);");
+            EmitCellsText(type);
         }
 
         private static bool Matchable(NominalType type) => type.Enum || type == Int || type == Bool;

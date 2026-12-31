@@ -55,6 +55,11 @@ EXPECTED = {
     # main reports the closed mailbox while the actor is still working.
     "restart-stored-state": (0, {"on_start", "101", "saw 1", "106", "saw 5", "tear_down",
                                  "CLOSED: actor Counter is stopping", "TERMINATED: actor Counter has ended"}),
+    "class-mail": (0, {"1é;😀/3:xlowred-3,4,7true", "-2/57;green0,9,7false", "counted 42", "nothing", "int 5"}),
+    "class-mail-reply": (0, {"answer 49", "asker has ended", "answer 81"}),
+    "queued-class-off-gc-heap": (0, ["seen 400"]),
+    "queued-class-dropped": (2, ["got this"]),
+    "saved-class-off-gc-heap": (0, {str(n) for n in range(1, 9)}),
     "queued-mail-off-gc-heap": (0, ["seen 400"]),
     "queued-mail-freed": (0, ["seen 300"]),
     "queued-mail-dropped": (2, ["got this"]),
@@ -73,8 +78,8 @@ EXPECTED = {
     "text-state": (0, ["ab", "abcdefghijklmnopqrstuvwxyz0123456789-é", "abcdefghijklmnopqrstuvwxyz0123456789-é"]),
 }
 # While they wait, these programs may keep at most 6 MiB on the .NET heap. The
-# waiting Strings alone are 8 MB in the first and 24 MB in the second.
-GC_CHECK = """if (args[0] is "saved-frames-off-gc-heap" or "queued-mail-off-gc-heap")
+# Strings that wait in them are 8 MB (saved) and 24 MB (queued).
+GC_CHECK = """if (args[0].EndsWith("-off-gc-heap"))
     _ = System.Threading.Tasks.Task.Run(async () =>
     {
         await System.Threading.Tasks.Task.Delay(1000);
@@ -93,6 +98,7 @@ return 71;
 """
 STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
+    "class-mail-changed": "BORROW", "class-mail-assigned": "OWNERSHIP",
     "actor-message-mismatch": "TYPE", "actor-ref-state-access": "PRIVATE", "bare-receive-type": "",
     "critical-read-mutation": "OWNERSHIP", "critical-state-escape": "STATE", "critical-suspension": "STATE",
     "direct-state-in-mtd": "SEALED", "direct-state-in-receive": "SEALED", "immutable-critical-write": "STATE",

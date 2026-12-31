@@ -21,7 +21,7 @@ public sealed class SourceMail : SourceLocalActorContext
 {
     private readonly SourceMailActorRef? _owner;
     private object? _payload;
-    // While the receive is suspended an int, bool, String or enum message is
+    // While the receive is suspended a message that can be stored is
     // here. The codec is null for an int and a bool.
     private SourceFrameBlock? _saved;
     private char _savedKind;
@@ -170,7 +170,10 @@ public sealed class SourceMailActorRef
         _quiescence = quiescence; _report = report; _enter = enter; _factory = factory;
     }
 
-    internal long Id { get; private init; }
+    public long Id { get; private init; }
+
+    /// <summary>The actor with this number; a released one if it has ended and is gone.</summary>
+    public static SourceMailActorRef OfId(long id) => SourceHttpEnvironment.MailActor(id);
     internal ActorRuntime.ActorWorkersSupervisor? Workers { get; private init; }
     // The actor whose guest code is running on this carrier, if any.
     internal static SourceMailActorRef? Current => (TaskScheduler.Current as Frame)?.Owner;
