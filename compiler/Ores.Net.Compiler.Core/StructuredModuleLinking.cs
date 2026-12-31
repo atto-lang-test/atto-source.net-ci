@@ -4,8 +4,13 @@ using System.Text;
 
 namespace Ores.Net.Compiler;
 
+// `import module a.b as x` binds x only; without an alias the declared name is bound.
+// Name is the bound name. ExportedName is the declared name when an alias differs from it.
 internal sealed record SourceImport(string Kind, string Name, string Specifier, int Offset,
-    string? ExportedName = null, bool Package = false);
+    string? ExportedName = null, bool Package = false)
+{
+    internal string Binding => Name;
+}
 internal sealed record StructuredLinkedUnit(StructuredProgram Program, string? ModuleName,
     IReadOnlyDictionary<string, StructuredFunction> Exports);
 internal sealed record LinkedModuleContext(string UnitIdentity, bool Entry,
@@ -178,7 +183,7 @@ public static class OresSourceModuleCompiler
                         targetPath is not (CoreMath or CoreHash or CoreCell))
                         throw new FormatException("Core namespace wildcard importer lost canonical builtin identity");
                     foreach (var exported in target.Exports)
-                        if (!bindings.TryAdd(import.Name + "." + exported.Key, exported.Value))
+                        if (!bindings.TryAdd(import.Binding + "." + exported.Key, exported.Value))
                             throw new FormatException("Duplicate qualified imported callable");
                 }
             }
