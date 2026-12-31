@@ -21,9 +21,11 @@ public sealed class SourceMail : SourceLocalActorContext
 {
     private readonly SourceMailActorRef? _owner;
     private object? _payload;
-    // While the receive is suspended an int, bool or String message is here.
+    // While the receive is suspended an int, bool, String or enum message is
+    // here. The codec is null for an int and a bool.
     private SourceFrameBlock? _saved;
     private char _savedKind;
+    private SourceMessageCodec? _savedCodec;
     public long Sequence { get; }
     internal SourceMail(ActorContext actor, long sequence, object payload, SourceMailActorRef? owner = null) : base(actor)
     { Sequence = sequence; _payload = payload; _owner = owner; }
@@ -47,7 +49,7 @@ public sealed class SourceMail : SourceLocalActorContext
             {
                 'i' => _saved!.Number(),
                 'b' => _saved!.Number() != 0,
-                _ => _saved!.Text()
+                _ => _savedCodec!.Decode(_saved!.Text())
             };
             DropSaved();
             return _payload;
@@ -56,17 +58,19 @@ public sealed class SourceMail : SourceLocalActorContext
 
     internal void Save()
     {
-        if (_payload is not (long or bool or string)) return;
+        SourceMessageCodec? codec = _payload is null ? null : SourceQueuedMessage.CodecOf(_payload);
+        if (codec is null && _payload is not (long or bool)) return;
         SourceMailActorRef owner = _owner!.OpenFrame(null, false);
         char kind;
         switch (_payload)
         {
             case long number: owner.PutFrame(number); kind = 'i'; break;
             case bool flag: owner.PutFrame(flag ? 1 : 0); kind = 'b'; break;
-            default: owner.PutFrame((string)_payload); kind = 's'; break;
+            default: owner.PutFrame(codec!.Encode(_payload!)); kind = 's'; break;
         }
         _saved = owner.StoreFrame();
         _savedKind = kind;
+        _savedCodec = codec;
         _payload = null;
     }
 
@@ -111,9 +115,8 @@ internal sealed class SourceMailQuiescence
 public sealed class SourceMailActorRef
 {
     internal const int DataCapacity = 512, MaximumLiveReceives = 64, MaximumRestarts = 3;
-    private const int InlineTextBytes = 256 * 1024;
     private static readonly long RestartWindow = 10 * System.Diagnostics.Stopwatch.Frequency;
-    private enum Token : byte { Start, Int, Bool, Text, Object, Resume, Pump, Stop }
+    private enum Token : byte { Start, Int, Bool, Object, Resume, Pump, Stop }
 
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
@@ -295,15 +298,20 @@ public sealed class SourceMailActorRef
             if (_stopping) return Refuse(2, "CLOSED: actor " + _name + " is stopping");
             if (_queued >= _capacity) return Refuse(1, "FULL: mailbox of actor " + _name + " is full");
             long sequence = _nextSequence;
-            Token token = message switch { long => Token.Int, bool => Token.Bool, string => Token.Text, _ => Token.Object };
-            int size = message is string text ? Encoding.UTF8.GetByteCount(text) : 8;
-            if (size > InlineTextBytes) { token = Token.Object; size = 8; }
-            byte[] bytes = new byte[9 + (token == Token.Object ? 0 : size)];
+            Token token = message switch { long => Token.Int, bool => Token.Bool, _ => Token.Object };
+            byte[] bytes = new byte[token switch { Token.Int => 17, Token.Bool => 10, _ => 9 }];
             bytes[0] = (byte)token;
             BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(1), sequence);
-            if (token == Token.Int) BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(9), (long)(object)message);
-            else if (token == Token.Bool) bytes[9] = (bool)(object)message ? (byte)1 : (byte)0;
-            else if (token == Token.Text) Encoding.UTF8.GetBytes((string)(object)message, bytes.AsSpan(9));
+            if (token == Token.Int) BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(9), (long)message);
+            else if (token == Token.Bool) bytes[9] = (bool)message ? (byte)1 : (byte)0;
+            else if (SourceQueuedMessage.CodecOf(message) is { } codec)
+            {
+                try { _objects.Add(sequence, SourceQueuedMessage.Store(message, codec, _runtime)); }
+                catch (Exception error) when (error is InvalidOperationException or OutOfMemoryException or OverflowException)
+                {
+                    return Refuse(1, "FULL: no memory for a message to actor " + _name);
+                }
+            }
             else _objects.Add(sequence, message);
             // Count before publication: the actor may finish at once.
             _quiescence.Add();
@@ -315,7 +323,7 @@ public sealed class SourceMailActorRef
                 try { _runtime.PostHostMessage(_actor, bytes); }
                 catch (InvalidOperationException)
                 {
-                    _objects.Remove(sequence);
+                    DropObject(sequence);
                     _quiescence.Release();
                     return Refuse(1, "FULL: mailbox of actor " + _name + " cannot admit the message");
                 }
@@ -333,16 +341,19 @@ public sealed class SourceMailActorRef
         lock (_gate)
         {
             if (_ended) return;
-            try { _runtime.PostHostMessage(_actor, bytes); }
-            catch (InvalidOperationException) when ((Token)bytes[0] == Token.Text)
-            {
-                // Text beyond the mailbox's byte budget waits beside it.
-                _objects.Add(sequence, Encoding.UTF8.GetString(bytes.AsSpan(9)));
-                byte[] token = bytes[..9];
-                token[0] = (byte)Token.Object;
-                _runtime.PostHostMessage(_actor, token);
-            }
+            _runtime.PostHostMessage(_actor, bytes);
         }
+    }
+
+    private void DropObject(long sequence)
+    {
+        if (_objects.Remove(sequence, out object? message)) (message as SourceQueuedMessage)?.Free();
+    }
+
+    private void FreeObjectsLocked()
+    {
+        foreach (object message in _objects.Values) (message as SourceQueuedMessage)?.Free();
+        _objects.Clear();
     }
 
     private void DiscardReserved(long sequence)
@@ -350,7 +361,7 @@ public sealed class SourceMailActorRef
         lock (_gate)
         {
             if (_ended) return;
-            _objects.Remove(sequence);
+            DropObject(sequence);
             --_queued;
             if (--_outstanding == 0 && _stopping) PostStopLocked();
         }
@@ -422,7 +433,6 @@ public sealed class SourceMailActorRef
             {
                 Token.Int => BinaryPrimitives.ReadInt64LittleEndian(bytes[9..]),
                 Token.Bool => bytes[9] != 0,
-                Token.Text => Encoding.UTF8.GetString(bytes[9..]),
                 _ => _objects.Remove(sequence, out object? moved) ? moved : null
             };
         }
@@ -471,6 +481,7 @@ public sealed class SourceMailActorRef
     private void Begin(ActorContext context, long sequence, object payload)
     {
         lock (_gate) --_queued;
+        if (payload is SourceQueuedMessage waiting) payload = waiting.Take();
         var mail = new SourceMail(context, sequence, payload, this);
         var frame = new Frame(this, mail, null);
         _live.Add(frame);
@@ -610,9 +621,10 @@ public sealed class SourceMailActorRef
             _ended = _stopping = true;
             abandoned = _outstanding;
             _outstanding = _queued = 0;
-            _objects.Clear();
+            FreeObjectsLocked();
             _resumes.Clear();
         }
+        foreach (var (_, message) in _deferred) (message as SourceQueuedMessage)?.Free();
         _deferred.Clear();
         _heldResumes.Clear();
         foreach (Frame frame in _live) frame.Retired = true;
@@ -633,6 +645,7 @@ public sealed class SourceMailActorRef
             abandoned = _outstanding;
             _outstanding = _queued = 0;
             _ended = _stopping = true;
+            FreeObjectsLocked();
         }
         if (abandoned != 0) _quiescence.Release(abandoned);
         DiscardOutbox();

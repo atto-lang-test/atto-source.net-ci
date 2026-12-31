@@ -53,6 +53,10 @@ EXPECTED = {
     # main reports the closed mailbox while the actor is still working.
     "restart-stored-state": (0, {"on_start", "101", "saw 1", "106", "saw 5", "tear_down",
                                  "CLOSED: actor Counter is stopping", "TERMINATED: actor Counter has ended"}),
+    "queued-mail-off-gc-heap": (0, ["seen 400"]),
+    "queued-mail-freed": (0, ["seen 300"]),
+    "queued-mail-dropped": (2, ["got this"]),
+    "saved-enum-mail": (0, {f"é1:2;{level}g" for level in range(70)} | {"clear", "garage", "hall"}),
     "saved-locals": (0, SAVED_LOCALS),
     "saved-text-mail": (0, {"|", "a|a", "é😀|é😀", "0123456789" * 4 + "|" + "0123456789" * 4}),
     "saved-frames-reused": (0, {"5000", "10000", "15000", "20000"}),
@@ -66,9 +70,9 @@ EXPECTED = {
     "supervised-children": (0, ["360"] + ["leaf stops"] * 8 + ["root stops", "tally stops"]),
     "text-state": (0, ["ab", "abcdefghijklmnopqrstuvwxyz0123456789-é", "abcdefghijklmnopqrstuvwxyz0123456789-é"]),
 }
-# While its receives are suspended, this program may keep at most 6 MiB on the
-# .NET heap. Its saved Strings alone are 8 MB.
-GC_CHECK = """if (args[0] == "saved-frames-off-gc-heap")
+# While they wait, these programs may keep at most 6 MiB on the .NET heap. The
+# waiting Strings alone are 8 MB in the first and 24 MB in the second.
+GC_CHECK = """if (args[0] is "saved-frames-off-gc-heap" or "queued-mail-off-gc-heap")
     _ = System.Threading.Tasks.Task.Run(async () =>
     {
         await System.Threading.Tasks.Task.Delay(1000);
@@ -77,6 +81,13 @@ GC_CHECK = """if (args[0] == "saved-frames-off-gc-heap")
         System.Console.Error.WriteLine($"{bytes} bytes on the .NET heap");
         System.Environment.Exit(70);
     });
+"""
+# Every way for an actor and its mail to end must give the native memory back.
+LEAK_CHECK = """
+long left = Ores.Net.Runtime.ActorArenaBudget.Process.ReservedBytes;
+if (left == 0) return code;
+System.Console.Error.WriteLine($"{left} bytes of native memory left");
+return 71;
 """
 STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
@@ -129,8 +140,8 @@ def main():
                 assert "namespace Oreslang.Generated;" in code
                 out.write_text(code.replace("namespace Oreslang.Generated;", f"namespace {space};"), encoding="utf-8")
                 cases.append(f'    "{name}" => await {space}.NominalProgram.RunAsync(),')
-        (work / "Program.cs").write_text(GC_CHECK + "return checked((int)(args[0] switch\n{\n" + "\n".join(cases) +
-                                         "\n    _ => 99L\n}));\n")
+        (work / "Program.cs").write_text(GC_CHECK + "int code = checked((int)(args[0] switch\n{\n" + "\n".join(cases) +
+                                         "\n    _ => 99L\n}));\n" + LEAK_CHECK)
         runtime = REPO / "runtime/Ores.Net.Runtime.Http/Ores.Net.Runtime.Http.csproj"
         (work / "MailActors.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable>

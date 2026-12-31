@@ -6,15 +6,17 @@ using System.Runtime.InteropServices;
 namespace Ores.Net.Runtime.Http;
 
 /// <summary>An enum value that is only a number.</summary>
-public interface ISourceFrameTag<TSelf>
+public interface ISourceFrameTag<TSelf> : ISourceMessageValue where TSelf : ISourceFrameTag<TSelf>
 {
+    SourceMessageCodec ISourceMessageValue.Codec => SourceTagCodec<TSelf>.Instance;
     long Tag { get; }
     static abstract TSelf FromTag(long tag);
 }
 
 /// <summary>An enum value that carries fields.</summary>
-public interface ISourceFrameCells<TSelf>
+public interface ISourceFrameCells<TSelf> : ISourceMessageValue where TSelf : ISourceFrameCells<TSelf>
 {
+    SourceMessageCodec ISourceMessageValue.Codec => SourceCellsCodec<TSelf>.Instance;
     string Encode();
     static abstract TSelf Decode(string cells);
 }
