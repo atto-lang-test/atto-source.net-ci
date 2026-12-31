@@ -264,6 +264,8 @@ public sealed class SourceHttpEnvironment
             try
             {
                 await main();
+                // A slot nobody spawned can never handle the mail it holds.
+                environment.DropReservedActors();
                 // Accepted mail is never dropped by a normal return. Work it
                 // sends is accepted too; only a termination signal cuts it off.
                 await Task.WhenAny(environment._mailQuiescence.WhenIdle(), signal.Task);
@@ -538,7 +540,22 @@ public sealed class SourceHttpEnvironment
     /// <summary>Admits a general actor and returns before its start hook runs.
     /// Mail sent meanwhile waits until the actor is ready.</summary>
     public static SourceMailActorRef SpawnMailActor(ActorKind kind, string name, bool serial,
-        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0)
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0) =>
+        AdmitMailActor(kind, name, serial, factory, supervised, mailboxCapacity);
+
+    /// <summary>Gives out an actor's reference before the actor is spawned.</summary>
+    public static SourceMailActorSlot ReserveMailActor(ActorKind kind, string name, bool serial) =>
+        new(AdmitMailActor(kind, name, serial, null, false, 0));
+
+    private void DropReservedActors()
+    {
+        SourceMailActorRef[] actors;
+        lock (_mailActors) actors = _mailActors.ToArray();
+        foreach (SourceMailActorRef actor in actors) actor.DropReserved();
+    }
+
+    private static SourceMailActorRef AdmitMailActor(ActorKind kind, string name, bool serial,
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory, bool supervised, int mailboxCapacity)
     {
         SourceHttpEnvironment environment = CurrentProcess();
         SourceMailActorRef? parent = SourceMailActorRef.Current;
@@ -569,7 +586,18 @@ public sealed class SourceHttpEnvironment
     {
         SourceHttpEnvironment environment = CurrentProcess();
         lock (environment._mailActors)
-            return environment._mailActors.Find(actor => actor.Id == id) ?? SourceMailActorRef.Released();
+        {
+            // Numbers only grow, so the list stays sorted.
+            int low = 0, high = environment._mailActors.Count - 1;
+            while (low <= high)
+            {
+                int middle = (low + high) / 2;
+                SourceMailActorRef actor = environment._mailActors[middle];
+                if (actor.Id == id) return actor;
+                if (actor.Id < id) low = middle + 1; else high = middle - 1;
+            }
+            return SourceMailActorRef.Released();
+        }
     }
 
     public static async Task<SourceMailActorRef> ReadyAsync(SourceMailActorRef actor)

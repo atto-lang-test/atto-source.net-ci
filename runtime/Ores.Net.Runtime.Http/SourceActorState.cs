@@ -19,6 +19,11 @@ public abstract class SourceActorState
     private readonly bool[] _textWritten;
     private ActorContext? _turn;
     private bool _dirty, _released;
+    private readonly SourceActorTargets?[] _targets;
+    private readonly object[]? _stored;
+
+    /// <summary>The stored values of a failed incarnation are already in place.</summary>
+    public bool Restarted { get; }
 
     // Set by a receive that may span several state guards in one turn.
     internal bool TurnScoped { get; set; }
@@ -33,12 +38,17 @@ public abstract class SourceActorState
         _undo = _turn.AllocatePersistent(Math.Max(1, fields) * CellBytes);
         _text = new ActorArenaHandle?[fields * 2];
         _textWritten = new bool[fields];
+        _targets = new SourceActorTargets?[fields];
+        _stored = context.Stored;
+        Restarted = context.Restarted;
     }
 
     protected void EndConstruction()
     {
         Commit();
+        ActorContext turn = Turn;
         _turn = null;
+        if (_stored is not null) ImportCommitted(turn, _stored);
     }
 
     internal void Enter(ActorContext turn)
@@ -66,6 +76,7 @@ public abstract class SourceActorState
     {
         if (!_dirty) return;
         Copy(turn, _undo, _cells);
+        Array.Clear(_targets);
         Commit();
     }
 
@@ -87,6 +98,16 @@ public abstract class SourceActorState
 
     protected SourceMailActorRef ReadActor(int field) => SourceHttpEnvironment.MailActor(Cell(field).Value);
     protected void WriteActor(int field, SourceMailActorRef value) => WriteInt(field, value.Id);
+
+    // The list is stored as actor numbers. The decoded copy only saves the
+    // lookups; it is immutable and dropped whenever the cells are restored.
+    protected SourceActorTargets ReadTargets(int field) =>
+        _targets[field] ??= SourceActorTargets.Decode(ReadText(field));
+    protected void WriteTargets(int field, SourceActorTargets value)
+    {
+        WriteText(field, value.Encode());
+        _targets[field] = value;
+    }
 
     protected string ReadText(int field)
     {

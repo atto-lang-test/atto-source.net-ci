@@ -1499,7 +1499,7 @@ public static partial class OresStructuredParser
             if (tokenText is "susp" or "⧖" or "∂") tokenText = "suspends";
             if (tokenText == "import" && !moduleMode)
                 throw new FormatException("source imports require verified module graph lowering");
-            if (tokenText == "enum")
+            if (tokenText == "enum" && !ownedNominal)
                 throw new FormatException(
                     $"nominal enum overloads require compiler-bound dispatch (unsupported .NET bootstrap) at offset {offset}");
             previousWasWith = tokenText == "with";

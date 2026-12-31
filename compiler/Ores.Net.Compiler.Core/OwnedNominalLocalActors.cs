@@ -12,7 +12,8 @@ public static partial class OresStructuredParser
             IReadOnlyDictionary<NominalType, NominalType> Contracts, Class? State, Method? Init,
             Method Receive, Method? TearDown, IReadOnlyDictionary<string, Method> Helpers,
             NominalType? StageInput = null, NominalType? StageOutput = null,
-            NominalType? Mail = null, bool Serial = false);
+            NominalType? Mail = null, bool Serial = false, Method? Start = null,
+            IReadOnlySet<string>? InitAssigned = null);
         private readonly Dictionary<string, LocalActor> localActors = new(StringComparer.Ordinal);
         private bool usesLocalActors, usesTasks;
         private int taskCaptureScope = -1;
@@ -42,7 +43,7 @@ public static partial class OresStructuredParser
         private bool InLocalActor => method?.ActorKey is { } key && localActors.ContainsKey(key);
         private bool InStageActor => method?.ActorKey is { } key && IsStageActor(key);
         private bool IsStageActor(string key) => localActors.TryGetValue(key, out var actor) && actor.StageInput is not null;
-        private bool InLocalActorInit => InLocalActor && method!.ActorHook && localActors[method.ActorKey!].Init == method;
+        private bool InLocalActorInit => InLocalActor && method!.ActorHook && (localActors[method.ActorKey!].Init == method || localActors[method.ActorKey!].Start == method);
         private readonly HashSet<string> localActorInitialized = new(StringComparer.Ordinal);
         private int localActorInitConditionalDepth;
         private bool parsingAssignmentTarget;
@@ -50,7 +51,8 @@ public static partial class OresStructuredParser
         private void RequireLocalActorInitialization()
         {
             if (InLocalActorInit && localActors[method!.ActorKey!].State is { } state &&
-                state.Fields.Any(field => (field.Default is "default!" or "null!") && !localActorInitialized.Contains(field.Name)))
+                state.Fields.Any(field => (field.Default is "default!" or "null!") && !localActorInitialized.Contains(field.Name) &&
+                    (!InMailActorInit || localActors[method.ActorKey!].InitAssigned!.Contains(field.Name))))
                 throw Error("INIT", "actor init must initialize every required state field before READY");
         }
 
@@ -81,7 +83,7 @@ public static partial class OresStructuredParser
 
         private void ValidateActorTransfer(NominalType type, HashSet<string>? visited = null)
         {
-            if (type.Scalar || type.ActorReference || type == ErrorValue || type == BytesType) return;
+            if (type.Scalar || type.ActorReference || type.Enum || type == ErrorValue || type == BytesType) return;
             if (type.Channel) { ValidateActorTransfer(type.Argument!, visited); return; }
             if (type.Array || type.Option || type.Result || type.Tuple)
             {

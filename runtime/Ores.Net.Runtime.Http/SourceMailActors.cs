@@ -71,7 +71,8 @@ public sealed class SourceMailActorRef
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
     private readonly string _name;
-    private readonly Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> _factory;
+    // Null while the actor is only reserved: its mail waits.
+    private Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? _factory;
     private readonly SourceMailQuiescence _quiescence;
     private readonly Action<string> _report;
     private readonly Func<Func<Task>, Task> _enter;
@@ -90,7 +91,7 @@ public sealed class SourceMailActorRef
     // implicit output keeps the turn: source order shows no suspension there.
     private Frame? _exclusive, _holder;
     private object[]? _stored;
-    private bool _pumpPosted, _stopRequested;
+    private bool _pumpPosted, _stopRequested, _restarted;
     private readonly Queue<long> _failures = [];
     // Turn-confined: sends of the running turn. Each target already counts
     // them, so room is reserved; they are published when the turn commits.
@@ -100,11 +101,11 @@ public sealed class SourceMailActorRef
     private Exception? _failure;
     private long _nextSequence, _nextResume;
     private int _queued, _outstanding;
-    private bool _stopping, _stopPosted, _ended;
+    private bool _stopping, _stopPosted, _ended, _dropped;
 
     private SourceMailActorRef(ActorRuntime runtime, string name, int maximumLive, int capacity,
         SourceMailQuiescence quiescence, Action<string> report, Func<Func<Task>, Task> enter,
-        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory)
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory)
     {
         _runtime = runtime; _name = name; _maximumLive = maximumLive; _capacity = capacity;
         _quiescence = quiescence; _report = report; _enter = enter; _factory = factory;
@@ -127,7 +128,7 @@ public sealed class SourceMailActorRef
 
     internal static SourceMailActorRef Spawn(long id, ActorRuntime runtime, HostContinuationScheduler scheduler, ActorKind kind,
         string name, bool serial, SourceMailQuiescence quiescence, Action<string> report, Func<Func<Task>, Task> enter,
-        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory,
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory,
         ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0, bool nested = false)
     {
         var actor = new SourceMailActorRef(runtime, name, serial ? 1 : MaximumLiveReceives,
@@ -139,18 +140,44 @@ public sealed class SourceMailActorRef
             : runtime.Spawn(kind, actor.Dispatch);
         Task retirement = runtime.ObserveTermination(actor._actor);
         _ = scheduler.Run(() => actor.ObserveRetirementAsync(retirement));
-        runtime.PostHostMessage(actor._actor, [(byte)Token.Start]);
+        if (factory is not null) runtime.PostHostMessage(actor._actor, [(byte)Token.Start]);
         return actor;
+    }
+
+    internal void StartReserved(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory)
+    {
+        lock (_gate)
+        {
+            if (_factory is not null || _dropped) throw new InvalidOperationException("Actor slot was already spawned or dropped");
+            _factory = factory;
+            if (_ended) return;
+            _runtime.PostHostMessage(_actor, [(byte)Token.Start]);
+        }
+    }
+
+    /// <summary>Ends an actor that was reserved and never spawned. Mail that
+    /// waited for it is discarded.</summary>
+    internal void DropReserved()
+    {
+        lock (_gate)
+        {
+            if (_factory is not null || _dropped) return;
+            _dropped = _stopping = true;
+            if (!_ended) PostStopLocked();
+        }
     }
 
     public Task GetReady() => _ready.Task;
     public Task GetDone() => _done.Task;
 
-    public SourceOperation<SourceSendAck, SourceSendError> Send<T>(T message) where T : notnull
+    public SourceOperation<SourceSendAck, SourceSendError> Send<T>(T message) where T : notnull => Admit(message);
+
+    /// <summary>Tries to put one message into this actor's mailbox.</summary>
+    internal SourceOperation<SourceSendAck, SourceSendError> Admit(object message)
     {
         lock (_gate)
         {
-            if (_ended) return Refuse(3, "TERMINATED: actor " + _name + " has ended");
+            if (_ended || _dropped) return Refuse(3, "TERMINATED: actor " + _name + " has ended");
             if (_stopping) return Refuse(2, "CLOSED: actor " + _name + " is stopping");
             if (_queued >= _capacity) return Refuse(1, "FULL: mailbox of actor " + _name + " is full");
             long sequence = _nextSequence;
@@ -294,8 +321,9 @@ public sealed class SourceMailActorRef
 
     private void Start(ActorContext context)
     {
-        var start = new SourceLocalActorContext(context);
-        BeginExclusive(context, start, async () => _behavior = await _factory(start), Started);
+        var start = new SourceLocalActorContext(context) { Stored = _stored, Restarted = _restarted };
+        _stored = null;
+        BeginExclusive(context, start, async () => _behavior = await _factory!(start), Started);
     }
 
     private void Started(ActorContext context)
@@ -303,10 +331,8 @@ public sealed class SourceMailActorRef
         if (_behavior!.State is { } state)
         {
             state.TurnScoped = true;
-            if (_stored is not null) state.ImportCommitted(context, _stored);
             state.Commit();
         }
-        _stored = null;
         context.StageHostReply(() => _ready.TrySetResult(),
             () => _ready.TrySetException(new InvalidOperationException("Actor " + _name + " start was discarded")));
         if (_stopRequested) BeginTearDown(context);
@@ -448,6 +474,7 @@ public sealed class SourceMailActorRef
         _stored = state?.ExportCommitted(context);
         state?.Release(context);
         _behavior = null;
+        _restarted = true;
         Settle(abandoned);
         Start(context);
     }
