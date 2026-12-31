@@ -96,6 +96,12 @@ internal static class SourceHttpMemberReturnProbe
                 using HttpResponseMessage reply = await pending;
                 Require(reply.IsSuccessStatusCode && reply.Headers.GetValues("X-Member").Single() == scenario &&
                     await reply.Content.ReadAsStringAsync() == "42", "authenticated member result and response");
+                // The peer can read the response before the source actor's
+                // final authenticated response wake retires. Do not turn the
+                // success scenario into a shutdown cancellation race.
+                using var retirementDeadline = new CancellationTokenSource(Deadline);
+                while (listener.Completed != 1)
+                    await Task.Delay(5, retirementDeadline.Token);
                 await listener.ShutdownAsync(1000).WaitAsync(Deadline);
                 Require(listener.Active == 0 && listener.Completed == 1, "member receive retirement");
             }).WaitAsync(TimeSpan.FromSeconds(15));
