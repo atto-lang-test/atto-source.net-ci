@@ -203,7 +203,8 @@ public sealed class ActorImageV1
         try
         {
             var copy = Path.Combine(folder.FullName, "image");
-            await File.WriteAllBytesAsync(copy, bytes, cancellation).ConfigureAwait(false);
+            using (var file = File.OpenHandle(copy, FileMode.CreateNew, FileAccess.Write, options: FileOptions.Asynchronous))
+                await RandomAccess.WriteAsync(file, bytes, 0, cancellation).ConfigureAwait(false);
             return NativeLibrary.Load(copy);
         }
         catch (Exception failure) when (failure is DllNotFoundException or BadImageFormatException)
