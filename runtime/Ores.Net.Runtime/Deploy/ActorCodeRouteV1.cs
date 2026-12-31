@@ -75,9 +75,8 @@ public sealed record ActorCodeUpgradeResultV1(
 /// does not describe its own fields.</para>
 ///
 /// <para>The retired generation is returned to the caller, which releases its
-/// code lease. Unloading is the host's: on a JIT host a generation may live in
-/// a collectible AssemblyLoadContext unloaded after its lease drains; under
-/// NativeAOT there is no unloading and a drained generation is only retired.</para>
+/// code lease. A generation loaded by <see cref="ActorImageV1"/> is unloaded
+/// once nothing refers to it; one linked into the program stays.</para>
 /// </summary>
 public sealed class ActorCodeRouteV1
 {

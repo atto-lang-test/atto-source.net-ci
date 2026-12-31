@@ -18,7 +18,7 @@ internal static class ActorGenerationUpgradeChecks
         if (!condition) throw new Exception("actor generation upgrade: " + label);
     }
 
-    private sealed class Live
+    internal sealed class Live
     {
         private readonly OresVmHost.ActorScheduler _scheduler;
         private readonly OresVmHost.IsolateHandle _isolate;
@@ -40,9 +40,11 @@ internal static class ActorGenerationUpgradeChecks
         public long Send() { Queue(); return Route.DispatchNext(); }
     }
 
-    public static void Run()
+    public static void Run() => Run(Counter_V1.Generation, Counter_V2.Generation, Counter_V3.Generation);
+
+    /// <summary>The same checks on any build of the three versions, linked in or loaded.</summary>
+    public static void Run(ActorCodeGenerationV1 v1, ActorCodeGenerationV1 v2, ActorCodeGenerationV1 v3)
     {
-        var (v1, v2, v3) = (Counter_V1.Generation, Counter_V2.Generation, Counter_V3.Generation);
         Require(v1.StateDescriptor == "atto.actor.state.v1|Counter|0:count:int:mut|", "canonical v1 state");
         Require(v2.StateSchemaId == v3.StateSchemaId && v2.ImageId != v3.ImageId, "v2 and v3 differ in code only");
 
