@@ -57,7 +57,8 @@ public static partial class OresParser
         }
         void StateIntrinsic()
         {
-            Expect("self"); Expect("."); Expect("handle_state"); Expect("(");
+            if (Take("self")) Expect(".");
+            Expect("handle_state"); Expect("(");
         }
 
         Expect("namespace");
