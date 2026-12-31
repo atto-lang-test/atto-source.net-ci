@@ -258,8 +258,11 @@ public unsafe sealed class ActorArena : IDisposable
     private readonly bool _demandBacked;
     private int _persistentCommitted;
     private int _scratchCommitted;
-    private readonly Slot[] _slots;
-    private readonly int[] _freeSlots;
+    // Both grow together, up to _maxAllocations: most actors use a few slots.
+    private const int InitialSlots = 16;
+    private readonly int _maxAllocations;
+    private Slot[] _slots;
+    private int[] _freeSlots;
     // Only exact issued objects carry authority, including lifetime-only tokens.
     private readonly HashSet<ActorScratchHandle> _issuedScratch =
         new(ReferenceEqualityComparer.Instance);
@@ -334,8 +337,9 @@ public unsafe sealed class ActorArena : IDisposable
         _budget = budget ?? ActorArenaBudget.Process;
         _demandBacked = demandBacked;
         _budgetBytes = checked(_persistentPhysicalBytes + _scratchPhysicalBytes);
-        _slots = new Slot[maxAllocations];
-        _freeSlots = new int[maxAllocations];
+        _maxAllocations = maxAllocations;
+        _slots = new Slot[Math.Min(InitialSlots, maxAllocations)];
+        _freeSlots = new int[_slots.Length];
 
         // Dynamic mode admits only the logical quota at construction. Native
         // residency and the tenant/process charge follow actual allocation.
@@ -543,7 +547,18 @@ public unsafe sealed class ActorArena : IDisposable
                 throw new InvalidOperationException("Actor persistent arena capacity exhausted");
 
             if (_freeSlotCount == 0 && _nextSlot == _slots.Length)
-                throw new InvalidOperationException("Actor persistent allocation slots exhausted");
+            {
+                if (_slots.Length == _maxAllocations)
+                    throw new InvalidOperationException("Actor persistent allocation slots exhausted");
+                // Both arrays exist before either is replaced.
+                int count = Math.Min(checked(_slots.Length * 2), _maxAllocations);
+                var slots = new Slot[count];
+                var freeSlots = new int[count];
+                // No slot is free here, so only the live slots carry over.
+                Array.Copy(_slots, slots, _nextSlot);
+                _slots = slots;
+                _freeSlots = freeSlots;
+            }
 
             // Do not consume a free slot or publish a live slot before an exact
             // issued capability has been successfully constructed.
