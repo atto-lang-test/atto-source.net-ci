@@ -31,6 +31,8 @@ public sealed class SourceHttpEnvironment
     private readonly Dictionary<(long Site, long Task), SourceSelectPlan> _staticSelections = [];
     private readonly List<SourceLocalActorRef> _localActors = [];
     private readonly List<SourceStageActorRef> _stageActors = [];
+    private readonly List<SourceMailActorRef> _mailActors = [];
+    private readonly SourceMailQuiescence _mailQuiescence = new();
     private readonly List<ISourceChildTask> _childTasks = [];
     internal static readonly AsyncLocal<CancellationToken> TaskCancellation = new();
     internal static readonly AsyncLocal<long> TaskIdentity = new();
@@ -91,6 +93,11 @@ public sealed class SourceHttpEnvironment
                 }
             }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
             return terminated ? 143L : result;
+        }
+        catch (SourceActorFailureException failure)
+        {
+            await Console.Error.WriteLineAsync(failure.Message).ConfigureAwait(false);
+            return 2;
         }
         catch (ActorRuntime.WorkerTerminalFaultException failure)
         {
@@ -253,7 +260,13 @@ public sealed class SourceHttpEnvironment
         {
             SourceHttpEnvironment? prior = CurrentEnvironment.Value;
             CurrentEnvironment.Value = environment;
-            try { await main(); }
+            try
+            {
+                await main();
+                // Accepted mail is never dropped by a normal return. Work it
+                // sends is accepted too; only a termination signal cuts it off.
+                await Task.WhenAny(environment._mailQuiescence.WhenIdle(), signal.Task);
+            }
             catch (ChannelClosedException) when (Volatile.Read(ref environment._stopping) != 0) { }
             catch (OperationCanceledException) when (Volatile.Read(ref environment._stopping) != 0) { }
             finally
@@ -518,6 +531,48 @@ public sealed class SourceHttpEnvironment
         throw new OperationCanceledException("Source root stopped during actor admission");
     }
 
+    /// <summary>Admits a general actor and returns before its start hook runs.
+    /// Mail sent meanwhile waits until the actor is ready.</summary>
+    public static SourceMailActorRef SpawnMailActor(ActorKind kind, string name, bool serial,
+        Func<SourceLocalActorContext, SourceMailActorBehavior> factory, bool supervised = false, int mailboxCapacity = 0)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        ActorRuntime.ActorWorkersSupervisor? workers = environment.SelectWorkers(supervised, mailboxCapacity, stage: false);
+        lock (environment._mailActors)
+        {
+            if (Volatile.Read(ref environment._stopping) != 0) throw new OperationCanceledException("Source root stopped");
+            environment._mailActors.RemoveAll(child => environment.RetiredChild(child.GetDone()));
+            try
+            {
+                var actor = SourceMailActorRef.Spawn(environment._runtime, environment._scheduler, kind, name, serial,
+                    environment._mailQuiescence, message => _ = environment._stderr?.WriteLineAsync(message, default),
+                    context =>
+                    {
+                        SourceMailActorBehavior behavior = environment.InProcessContext(() => factory(context));
+                        return behavior with
+                        {
+                            Receive = mail => environment.InProcessContext(() => behavior.Receive(mail)),
+                            TearDown = behavior.TearDown is null ? null
+                                : teardown => environment.InProcessContext(() => { behavior.TearDown(teardown); return true; })
+                        };
+                    }, workers, mailboxCapacity);
+                environment._mailActors.Add(actor);
+                return actor;
+            }
+            catch (InvalidOperationException failure) when (failure.Message.StartsWith("E_SPAWN_", StringComparison.Ordinal) ||
+                failure.Message.StartsWith("E_SUPERVISOR_", StringComparison.Ordinal))
+            {
+                throw GuestResults.Throw(new GuestError("SpawnError", failure.Message));
+            }
+        }
+    }
+
+    public static async Task<SourceMailActorRef> ReadyAsync(SourceMailActorRef actor)
+    {
+        await actor.GetReady();
+        return actor;
+    }
+
     public static SourceStageActorRef SpawnStageActor(Type input, Type output,
         Func<SourceLocalActorContext, SourceStageBehavior> factory, bool supervised = false, int mailboxCapacity = 0)
     {
@@ -623,13 +678,20 @@ public sealed class SourceHttpEnvironment
         ISourceChildTask[] tasks;
         SourceLocalActorRef[] actors;
         SourceStageActorRef[] stages;
+        SourceMailActorRef[] mailActors;
+        lock (_mailActors) mailActors = _mailActors.ToArray();
         lock (_stageActors) stages = _stageActors.ToArray();
         lock (_childTasks) tasks = _childTasks.ToArray();
         lock (_localActors) actors = _localActors.ToArray();
         foreach (ISourceChildTask task in tasks) task.Cancel();
         foreach (SourceStageActorRef stage in stages) stage.Stop();
         foreach (SourceLocalActorRef actor in actors) actor.Stop();
-        try { await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))); }
+        foreach (SourceMailActorRef actor in mailActors) actor.Stop();
+        try
+        {
+            await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))
+                .Concat(mailActors.Select(actor => actor.GetDone())));
+        }
         finally
         {
             try { await Task.WhenAll(tasks.Select(task => task.RetireAsync())); }

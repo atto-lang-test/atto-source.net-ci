@@ -17,7 +17,14 @@ public class SourceLocalActorContext
         Actor.ValidateActiveTurn();
         if (_guarded) throw new InvalidOperationException("Nested local actor state guard");
         _guarded = true;
-        try { return callback(state); }
+        // Bind arena-backed state to this physical turn for the guard only.
+        var native = state as SourceActorState;
+        try
+        {
+            native?.Enter(Actor);
+            try { return callback(state); }
+            finally { native?.Exit(); }
+        }
         finally { _guarded = false; }
     }
 
