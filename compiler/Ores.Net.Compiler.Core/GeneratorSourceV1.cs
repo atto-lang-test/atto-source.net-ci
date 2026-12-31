@@ -176,7 +176,7 @@ public static class OresGeneratorV1Compiler
             "import" or "from" or "as" or "extends" or "implements" or
             "try" or "catch" or "throw" or "raise" or "panic" or "recover" or "finally" or
             "end" or "fi" or "if" or "do" or "else" or "then" or "new" or
-            "spawn" or "stop" or "done" or "await" or "rt" or
+            "spawn" or "done" or "await" or "rt" or
             "async" or "suspend" or "suspends" or "critical" or
             "gen" or "generator" or "nlex" or "trap" or "actor" or "isoactor" or
             "def" or "fnc" or "routine" or "while" or "for" or "of" or "loop" or

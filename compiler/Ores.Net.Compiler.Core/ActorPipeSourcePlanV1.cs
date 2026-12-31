@@ -265,7 +265,11 @@ public static partial class OresStructuredParser
 
             foreach (var stage in stages)
             {
+                int stopAt = Current.Offset;
                 Expect("stop");
+                if (Current.Text != "!" || Current.Offset != stopAt + 4)
+                    throw Error("the actor stop operation is written 'stop! name;'", stopAt);
+                Expect("!");
                 if (Name() != stage.Binding)
                     throw Error("actors must stop in forward pipeline order");
                 Expect(";");

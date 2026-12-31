@@ -85,8 +85,10 @@ internal static class ActorPipeSourcePlanV1SelfTest
             (guest.Replace("producer.send(2);",
                 "producer.send(2); producer.send(3);", StringComparison.Ordinal),
                 "multiple ingress messages"),
-            (guest.Replace("stop producer;", "stop consumer;",
+            (guest.Replace("stop! producer;", "stop! consumer;",
                 StringComparison.Ordinal), "invalid stop order"),
+            (guest.Replace("stop! producer;", "stop producer;",
+                StringComparison.Ordinal), "stop without its bang"),
             (guest.Replace("on_message(int n): int { return n + 1; }",
                 "on_message(int n): bool { return true; }", StringComparison.Ordinal),
                 "pipe nominal type mismatch"),
@@ -150,7 +152,7 @@ internal static class ActorPipeSourcePlanV1SelfTest
                 .Append(string.Join(" pipe ", names))
                 .Append(";\n source.send(20);\n");
             foreach (string name in names)
-                body.Append(" stop ").Append(name).Append(";\n");
+                body.Append(" stop! ").Append(name).Append(";\n");
             body.Append(" return 0;\n}\n");
             return declarations + body;
         }
@@ -208,7 +210,7 @@ internal static class ActorPipeSourcePlanV1SelfTest
                 "duplicated downstream stage"),
             (three.Replace("source.send(20);", "sink.send(20);",
                 StringComparison.Ordinal), "direct sink send"),
-            (three.Replace("stop middle;", "stop source;",
+            (three.Replace("stop! middle;", "stop! source;",
                 StringComparison.Ordinal), "duplicate stop"),
             (three.Replace("on_message(int n): int { return n * 2; }",
                 "on_message(bool n): int { return 1; }", StringComparison.Ordinal),
