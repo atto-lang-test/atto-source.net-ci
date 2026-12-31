@@ -55,7 +55,7 @@ public sealed class ActorMailbox : IDisposable
     // Native backing is never exposed to retainable ReadOnlyMemory handlers.
     // Value metadata lives inside the bounded queue; payload ownership is unchanged.
     private readonly record struct Envelope(byte[]? Payload,
-        NativeFixedBufferPoolV1.MailboxReceipt? NativeLease, int Length, bool IsControl);
+        NativeFixedBufferPoolV1.MailboxReceipt? NativeLease, int Length, bool IsControl, long Mail = 0);
     private readonly Queue<Envelope> _messages = new();
     private readonly ulong _id;
     private readonly int _maxMessages;
@@ -201,12 +201,12 @@ public sealed class ActorMailbox : IDisposable
     /// An empty user Send is always USER DATA, never scheduler authority.
     /// Control tokens participate in the same bounded FIFO message quota.
     /// </summary>
-    internal void EnqueueTrustedDispatch(ActorRef destination)
+    internal void EnqueueTrustedDispatch(ActorRef destination, long mail = 0)
     {
         lock (_gate)
         {
             ValidateSendLocked(destination, 0);
-            _messages.Enqueue(new Envelope(Array.Empty<byte>(), null, 0, IsControl: true));
+            _messages.Enqueue(new Envelope(Array.Empty<byte>(), null, 0, IsControl: true, mail));
         }
     }
 
@@ -513,14 +513,15 @@ public sealed class ActorMailbox : IDisposable
     /// A nonempty user message is never removed, consumed or reclassified
     /// as an actor tick. Called only under the owning host admission lock.
     /// </summary>
-    internal bool TryReceiveEmptyDispatch()
+    internal bool TryReceiveEmptyDispatch(out long mail)
     {
         lock (_gate)
         {
+            mail = 0;
             if (_closed || _messages.Count == 0 ||
                 !_messages.Peek().IsControl)
                 return false;
-            _ = _messages.Dequeue(); // Empty envelope: no user bytes to leak.
+            mail = _messages.Dequeue().Mail; // Empty envelope: no user bytes to leak.
             return true;
         }
     }

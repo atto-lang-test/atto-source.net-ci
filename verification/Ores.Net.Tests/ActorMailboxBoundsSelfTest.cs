@@ -25,7 +25,7 @@ internal static class ActorMailboxBoundsSelfTest
             box.Send(cap, ReadOnlySpan<byte>.Empty);
             output.Fill(0xA5);
             if (box.TryReceiveInto(output, out n) || n != 0 || output[0] != 0xA5 ||
-                box.QueuedMessages != 2 || !box.TryReceiveEmptyDispatch())
+                box.QueuedMessages != 2 || !box.TryReceiveEmptyDispatch(out _))
                 throw new Exception("caller-owned receive stole CONTROL");
             if (!box.TryReceiveInto(Span<byte>.Empty, out n) || n != 0 ||
                 box.TryReceiveInto(output, out n) || n != 0 || output[0] != 0xA5)

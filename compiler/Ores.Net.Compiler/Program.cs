@@ -566,9 +566,12 @@ try
             throw new ArgumentException("Actor generation output requires a .cs file");
         if (args.Length == 8 && !string.Equals(Path.GetExtension(args[7]), ".atto", StringComparison.Ordinal))
             throw new ArgumentException("--upgrade-from requires an .atto source");
-        WriteAtomicSource(args[5], ActorGenerationSourceEmitter.EmitCSharp(
-            OresParser.InspectSynchronousActorIncrement(source), args[3],
-            args.Length == 8 ? OresParser.InspectSynchronousActorIncrement(ReadBoundedSource(args[7])) : null));
+        var older = args.Length == 8 ? ReadBoundedSource(args[7]) : null;
+        WriteAtomicSource(args[5], OresParser.IsScalarActor(source)
+            ? ActorGenerationSourceEmitter.EmitCSharp(OresParser.InspectScalarActor(source), args[3],
+                older is null ? null : OresParser.InspectScalarActor(older))
+            : ActorGenerationSourceEmitter.EmitCSharp(OresParser.InspectSynchronousActorIncrement(source), args[3],
+                older is null ? null : OresParser.InspectSynchronousActorIncrement(older)));
         Console.WriteLine($"Emitted prelinked actor generation C#: {Path.GetFullPath(args[5])}");
         return 0;
     }

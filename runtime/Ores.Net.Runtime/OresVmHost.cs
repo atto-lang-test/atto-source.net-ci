@@ -396,9 +396,9 @@ public sealed partial class OresVmHost
     }
 
     // Centralize all ordinary dispatch dequeue paths so no consumer forgets the refund.
-    private bool TryTakeOrdinaryDispatch(TenantState s, ActorTicket actor)
+    private bool TryTakeOrdinaryDispatch(TenantState s, ActorTicket actor, out long mail)
     {
-        if (!actor.Mailbox.TryReceiveEmptyDispatch()) return false;
+        if (!actor.Mailbox.TryReceiveEmptyDispatch(out mail)) return false;
         ReleaseMailRecord(s, actor);
         return true;
     }
