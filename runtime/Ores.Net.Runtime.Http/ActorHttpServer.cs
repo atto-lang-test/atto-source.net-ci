@@ -558,6 +558,7 @@ public sealed class ActorHttpServer : IAsyncDisposable
                     // admission budget until their next bytes arrive.
                     CarrierHttpConnection next = http.NextRequest();
                     await next.FillAsync(idle.Token);
+                    idle.Token.ThrowIfCancellationRequested();
                     http = next;
                 }
                 catch (IOException) { return; }

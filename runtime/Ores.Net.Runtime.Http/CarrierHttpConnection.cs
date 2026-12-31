@@ -222,11 +222,19 @@ internal sealed class CarrierHttpConnection : IDisposable
         var line = new StringBuilder();
         while (true)
         {
-            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            if (_transport.Begin == _transport.End)
+            {
+                await FillAsync(cancellation);
+                cancellation.ThrowIfCancellationRequested();
+            }
             byte next = _transport.Input[_transport.Begin++];
             if (next == '\r')
             {
-                if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+                if (_transport.Begin == _transport.End)
+                {
+                    await FillAsync(cancellation);
+                    cancellation.ThrowIfCancellationRequested();
+                }
                 if (_transport.Input[_transport.Begin++] != '\n') throw new HttpFramingException(400);
                 return line.ToString();
             }
@@ -240,7 +248,11 @@ internal sealed class CarrierHttpConnection : IDisposable
     {
         while (!target.IsEmpty)
         {
-            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            if (_transport.Begin == _transport.End)
+            {
+                await FillAsync(cancellation);
+                cancellation.ThrowIfCancellationRequested();
+            }
             int count = Math.Min(target.Length, _transport.End - _transport.Begin);
             _transport.Input.AsMemory(_transport.Begin, count).CopyTo(target);
             _transport.Begin += count;
@@ -248,11 +260,109 @@ internal sealed class CarrierHttpConnection : IDisposable
         }
     }
 
-    // Complete the carrier-owned refill in the physical-read continuation.
-    // Forward that task directly to the framing caller; no second host
-    // continuation is needed just to publish the private buffer bounds.
-    internal Task FillAsync(CancellationToken cancellation) =>
-        TransferAsync(_transport.Input, false, cancellation);
+    // The readiness publisher may commit private buffer bounds and publish
+    // completion, but cannot enter framing or guest code. The caller's
+    // ordinary asynchronous continuation remains on its host scheduler.
+    internal Task FillAsync(CancellationToken cancellation)
+    {
+        if (TaskScheduler.Current is not HostContinuationScheduler scheduler ||
+            !ReferenceEquals(scheduler.Reactor, _transport.Reactor))
+            throw new InvalidOperationException("HTTP refill requires its owning host carrier");
+        return new FillOperation(_transport, cancellation, scheduler).Start();
+    }
+
+    private sealed class FillOperation(Transport transport, CancellationToken cancellation,
+        HostContinuationScheduler scheduler)
+    {
+        private readonly object _gate = new();
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private SocketReadinessReactor.Watch? _watch;
+        private CancellationTokenRegistration _registration;
+
+        internal Task Start()
+        {
+            lock (_gate)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                Arm();
+                // A readiness publisher racing this registration cannot
+                // retire the operation before the exact watch is bound.
+                _registration = cancellation.UnsafeRegister(static state => ((FillOperation)state!).Cancel(), this);
+            }
+            return _completion.Task;
+        }
+
+        private void Cancel()
+        {
+            lock (_gate)
+            {
+                if (_watch is { } watch) transport.Reactor.Cancel(watch);
+            }
+        }
+
+        private void Arm() =>
+            _watch = transport.Reactor.TryRead(transport.Socket, transport.Input, Timeout.InfiniteTimeSpan, Publish)
+                ?? throw new IOException("HTTP readiness admission exhausted");
+
+        private void Publish(SocketReadiness state, int count)
+        {
+            Exception? failure = null;
+            lock (_gate)
+            {
+                _watch = null;
+                try
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (state == SocketReadiness.Retry)
+                    {
+                        // Rearm an advisory readiness miss on the same host
+                        // scheduler as before. The delivering watch still
+                        // occupies its reservation until this publisher exits.
+                        _ = scheduler.Run(RearmAsync);
+                        return;
+                    }
+                    if (state != SocketReadiness.Ready)
+                        throw new IOException($"HTTP socket readiness ended: {state}");
+                    transport.Begin = 0;
+                    transport.End = count;
+                    if (count == 0) throw new EndOfStreamException("HTTP peer closed during framing");
+                }
+                catch (Exception error) { failure = error; }
+            }
+            Complete(failure);
+        }
+
+        private Task RearmAsync()
+        {
+            Exception? failure;
+            lock (_gate)
+            {
+                try
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    Arm();
+                    return Task.CompletedTask;
+                }
+                catch (Exception error) { failure = error; }
+            }
+            Complete(failure);
+            return Task.CompletedTask;
+        }
+
+        private void Complete(Exception? failure)
+        {
+            // Cancellation can race the last publisher. Unregister without
+            // waiting on its callback; the callback can only cancel the
+            // exact watch under the gate, which is already cleared here.
+            _registration.Unregister();
+            if (failure is OperationCanceledException && cancellation.IsCancellationRequested)
+                _completion.TrySetCanceled(cancellation);
+            else if (failure is not null)
+                _completion.TrySetException(failure);
+            else
+                _completion.TrySetResult();
+        }
+    }
 
     internal async Task WriteResponseAsync(int status, string contentType, ReadOnlyMemory<byte> body,
         IReadOnlyDictionary<string, string> headers, CancellationToken cancellation)
@@ -350,39 +460,28 @@ internal sealed class CarrierHttpConnection : IDisposable
         }
         while (!bytes.IsEmpty)
         {
-            int written = await TransferAsync(bytes[..Math.Min(bytes.Length, 65536)], true, cancellation);
+            int written = await TransferWriteAsync(bytes[..Math.Min(bytes.Length, 65536)], cancellation);
             if (written == 0) throw new IOException("HTTP peer stopped accepting response bytes");
             bytes = bytes[written..];
         }
     }
 
-    private async Task<int> TransferAsync(ReadOnlyMemory<byte> bytes, bool writing, CancellationToken cancellation)
+    private async Task<int> TransferWriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
     {
-        // The read path always owns the private _transport.Input buffer. The response
-        // path retains its owned payload until the final readiness publisher.
+        // The response path retains its owned payload until the final readiness publisher.
         while (true)
         {
             cancellation.ThrowIfCancellationRequested();
             var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             void Publish(SocketReadiness state, int count) => completion.TrySetResult((state, count));
-            SocketReadinessReactor.Watch? watch = writing
-                ? _transport.Reactor.TryWrite(_transport.Socket, bytes, Timeout.InfiniteTimeSpan, Publish)
-                : _transport.Reactor.TryRead(_transport.Socket, _transport.Input, Timeout.InfiniteTimeSpan, Publish);
+            SocketReadinessReactor.Watch? watch =
+                _transport.Reactor.TryWrite(_transport.Socket, bytes, Timeout.InfiniteTimeSpan, Publish);
             if (watch is null) throw new IOException("HTTP readiness admission exhausted");
             using var registration = cancellation.Register(() => _transport.Reactor.Cancel(watch));
             var result = await completion.Task;
             cancellation.ThrowIfCancellationRequested();
-            if (result.State == SocketReadiness.Ready)
-            {
-                if (!writing)
-                {
-                    _transport.Begin = 0;
-                    _transport.End = result.Count;
-                    if (result.Count == 0) throw new EndOfStreamException("HTTP peer closed during framing");
-                }
-                return result.Count;
-            }
+            if (result.State == SocketReadiness.Ready) return result.Count;
             if (result.State != SocketReadiness.Retry)
                 throw new IOException($"HTTP socket readiness ended: {result.State}");
         }
