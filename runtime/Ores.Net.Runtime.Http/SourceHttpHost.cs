@@ -134,7 +134,9 @@ public sealed class SourceHttpEnvironment
             runtime = new ActorRuntime(new ActorRuntimeOptions
             {
                 MaxActors = 4096,
-                ActorPersistentBytes = 2 * 1024 * 1024,
+                // A limit, not a reservation: a heap grows with use. LLVM and
+                // Cranelift give an actor the same 64 MiB.
+                ActorPersistentBytes = ActorArena.MaxArenaBytes - 64 * 1024,
                 ActorScratchBytes = 4096,
                 DemandBackedActorHeaps = true,
                 Dispatcher = new ActorDispatcherOptions

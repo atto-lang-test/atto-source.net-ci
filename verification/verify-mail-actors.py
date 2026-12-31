@@ -59,6 +59,7 @@ EXPECTED = {
     "class-mail-reply": (0, {"answer 49", "asker has ended", "answer 81"}),
     "class-mail-containers": (0, ["-12 2b;falsefalse", "494500 3truetrue"]),
     "saved-owned-values": (0, ["1lent3lent:11high14,-1,3,3", "no 1 -1é1", "2lent3lent:12high24,-1,3,3", "ok 2 10é2"]),
+    "saved-large-array": (0, ["604999450000", "after"]),
     "saved-owned-off-gc-heap": (0, {str(n * 12500) for n in range(1, 5)}),
     "queued-class-off-gc-heap": (0, ["seen 400"]),
     "queued-class-dropped": (2, ["got this"]),
