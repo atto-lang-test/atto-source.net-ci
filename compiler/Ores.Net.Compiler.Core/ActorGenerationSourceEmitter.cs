@@ -23,9 +23,16 @@ public static class ActorGenerationSourceEmitter
     /// Names this version's class, <c>Actor</c>_<c>label</c>, so several versions
     /// can be linked together. It is not part of the version's identity.
     /// </param>
-    public static string EmitCSharp(VerifiedActorIncrement method, string label)
+    /// <param name="upgradeFrom">
+    /// The version a live actor may be running. If its state cannot become this
+    /// version's, nothing is emitted and the FormatException gives every reason.
+    /// </param>
+    public static string EmitCSharp(VerifiedActorIncrement method, string label,
+        VerifiedActorIncrement? upgradeFrom = null)
     {
         ArgumentNullException.ThrowIfNull(method);
+        if (upgradeFrom is not null && ActorUpgradeCheckV1.Refusals(upgradeFrom, method) is { Count: > 0 } refusals)
+            throw new FormatException(string.Join('\n', refusals));
         if (!IsLabel(label))
             throw new ArgumentException("version label must be 1..32 ASCII letters, digits or '_'", nameof(label));
         if (method.ScalarMailParameter is not null)
@@ -37,15 +44,11 @@ public static class ActorGenerationSourceEmitter
             throw new InvalidOperationException("Unverified actor increment IR");
         var layout = ActorStateLayoutPlan.FromSchema(schema).LayoutIdentity;
 
-        // State block fields are assignable, and their grammar requires a
-        // literal default, so every one is `mut` and constant-initialized.
-        var state = new StringBuilder("atto.actor.state.v1|").Append(schema.ActorName).Append('|');
+        var state = ActorUpgradeCheckV1.StateDescriptor(schema);
         var fields = new StringBuilder();
         foreach (var field in schema.Fields)
         {
             var isInt = field.Kind == ActorStateFieldKind.Int64;
-            state.Append(Invariant(field.Index)).Append(':').Append(field.Name)
-                .Append(isInt ? ":int:mut|" : ":bool:mut|");
             fields.Append("            new(OresVmHost.ActorStateScalarKind.");
             if (isInt)
                 fields.Append("Int64, Int64Default: ").Append(field.Int64Default == long.MinValue

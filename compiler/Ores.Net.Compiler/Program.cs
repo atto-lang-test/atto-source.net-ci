@@ -244,7 +244,9 @@ bool validDurableCounter = scalarCodec || (args.Length == 4 && args[0] == "emit-
 bool validEmitActorAwait = args.Length == 4 && args[0] == "emit-actor-await-csharp" && args[2] == "--out";
 bool validEmitActorSource = args.Length == 4 && args[0] == "emit-actor-csharp" && args[2] == "--out";
 // One prelinked version of an actor for in-place hot upgrade.
-bool validEmitActorGeneration = args.Length == 6 && args[0] == "emit-actor-generation-csharp" && args[2] == "--label" && args[4] == "--out";
+// With --upgrade-from, only if a live actor of the older version can become this one.
+bool validEmitActorGeneration = (args.Length == 6 || (args.Length == 8 && args[6] == "--upgrade-from")) &&
+    args[0] == "emit-actor-generation-csharp" && args[2] == "--label" && args[4] == "--out";
 bool validEmitHttpActors = args.Length == 4 && args[0] == "emit-http-actors-csharp" && args[2] == "--out";
 // This separate mode only binds the verified external receive slice of the
 // Counter v2 package; it never claims compiled async main or general actors.
@@ -270,7 +272,7 @@ if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValu
     Console.Error.WriteLine("       oresnet check-udp-task-i64 input.atto | oresnet compile-udp-task-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-async-iterator-i64 input.atto | oresnet compile-async-iterator-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-critical-task-i64 input.atto | oresnet compile-critical-task-i64 input.atto --out path/OresGenerated.dll");
-    Console.Error.WriteLine("usage: oresnet check-channel-task-i64 FILE.atto | oresnet compile-channel-task-i64 FILE.atto --out path/OresGenerated.dll | oresnet check-enum-v1 FILE.atto | oresnet compile-enum-v1 FILE.atto --out path/OresGenerated.dll | oresnet check input.atto|input.ores | oresnet run-async input.ores | oresnet compile input.atto|input.ores --out path/OresGenerated.dll | oresnet check-task-i64 input.ores | oresnet compile-task-i64 input.ores --out path/OresGenerated.dll | oresnet check-structured input.atto|input.ores | oresnet compile-structured input.atto|input.ores --out path/OresGenerated.dll | oresnet emit-csharp input.atto|input.ores --out path/OresProgram.cs | oresnet emit-fsharp input.atto|input.ores --out path/OresProgram.fs | oresnet static-facts input.atto|input.ores | oresnet static-facts-structured input.atto|input.ores | oresnet plan-actor-pipe input.atto (typed plan only, not executable actors) | oresnet emit-actor-csharp Counter.atto --out path/Actor_Counter.g.cs | oresnet emit-actor-generation-csharp Counter.atto --label V1 --out path/Counter_V1.g.cs | oresnet emit-external-counter-csharp ROOT --out path/DeclaredActor_Counter.g.cs | oresnet emit-counter-main-csharp ROOT --out path/GeneratedCounterMainV2.g.cs | oresnet check-declared-receive-syntax receive.atto (syntax only, NOT guest execution)");
+    Console.Error.WriteLine("usage: oresnet check-channel-task-i64 FILE.atto | oresnet compile-channel-task-i64 FILE.atto --out path/OresGenerated.dll | oresnet check-enum-v1 FILE.atto | oresnet compile-enum-v1 FILE.atto --out path/OresGenerated.dll | oresnet check input.atto|input.ores | oresnet run-async input.ores | oresnet compile input.atto|input.ores --out path/OresGenerated.dll | oresnet check-task-i64 input.ores | oresnet compile-task-i64 input.ores --out path/OresGenerated.dll | oresnet check-structured input.atto|input.ores | oresnet compile-structured input.atto|input.ores --out path/OresGenerated.dll | oresnet emit-csharp input.atto|input.ores --out path/OresProgram.cs | oresnet emit-fsharp input.atto|input.ores --out path/OresProgram.fs | oresnet static-facts input.atto|input.ores | oresnet static-facts-structured input.atto|input.ores | oresnet plan-actor-pipe input.atto (typed plan only, not executable actors) | oresnet emit-actor-csharp Counter.atto --out path/Actor_Counter.g.cs | oresnet emit-actor-generation-csharp Counter.atto --label V1 --out path/Counter_V1.g.cs [--upgrade-from OLDER.atto] | oresnet emit-external-counter-csharp ROOT --out path/DeclaredActor_Counter.g.cs | oresnet emit-counter-main-csharp ROOT --out path/GeneratedCounterMainV2.g.cs | oresnet check-declared-receive-syntax receive.atto (syntax only, NOT guest execution)");
     return 2;
 }
 
@@ -562,8 +564,11 @@ try
     {
         if (!string.Equals(Path.GetExtension(args[5]), ".cs", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Actor generation output requires a .cs file");
+        if (args.Length == 8 && !string.Equals(Path.GetExtension(args[7]), ".atto", StringComparison.Ordinal))
+            throw new ArgumentException("--upgrade-from requires an .atto source");
         WriteAtomicSource(args[5], ActorGenerationSourceEmitter.EmitCSharp(
-            OresParser.InspectSynchronousActorIncrement(source), args[3]));
+            OresParser.InspectSynchronousActorIncrement(source), args[3],
+            args.Length == 8 ? OresParser.InspectSynchronousActorIncrement(ReadBoundedSource(args[7])) : null));
         Console.WriteLine($"Emitted prelinked actor generation C#: {Path.GetFullPath(args[5])}");
         return 0;
     }

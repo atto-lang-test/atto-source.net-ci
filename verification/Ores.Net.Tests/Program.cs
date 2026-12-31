@@ -913,6 +913,7 @@ SuiteLedger.Run("AttoActorStateHeapTests.Run", () => AttoActorStateHeapTests.Run
 SuiteLedger.Run("AttoActorStateUpgradeV1Tests.Run", () => AttoActorStateUpgradeV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor state adopt/migrate (CBC21 HU-M)
 SuiteLedger.Run("ActorCodeRouteV1Tests.Run", () => ActorCodeRouteV1Tests.Run()); // atto-spec ch. 27 3.3-3.4 actor code route: in-place generated-code switch
 SuiteLedger.Run("ActorGenerationSourceEmitterTests.Run", () => ActorGenerationSourceEmitterTests.Run()); // hot upgrade between .atto versions linked ahead of time
+SuiteLedger.Run("ActorUpgradeCheckV1Tests.Run", () => ActorUpgradeCheckV1Tests.Run()); // build-time upgrade verdict equals the live one (atto-cbc21 HU02)
 SuiteLedger.Run("AttoActorCohortV1Tests.Run", () => AttoActorCohortV1Tests.Run()); // same-process canary, rollback, fault and restart over ActorCodeRouteV1
 SuiteLedger.Run("ShiftOperatorTests.Run", () => ShiftOperatorTests.Run()); // atto-spec bitwise-and-stream-operators-v1 shifts on the real CLR
 SuiteLedger.Run("DeclaredActorCounterV2Tests.Run", () => DeclaredActorCounterV2Tests.Run());
