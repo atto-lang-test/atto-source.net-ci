@@ -187,12 +187,16 @@ public sealed partial class OresVmHost
         private bool _live = true;
 
         internal ActorDispatchScope(OresVmHost host, IsolateHandle isolate,
-            ActorTicket actor, ActorTurnTicket turn, ActorStateLoan loan)
+            ActorTicket actor, ActorTurnTicket turn, ActorStateLoan loan, long mail = 0)
         {
+            Mail = mail;
             _host = host; _isolate = isolate; _actor = actor;
             _turn = turn; _loan = loan;
             _ownerThreadId = Environment.CurrentManagedThreadId;
         }
+
+        /// <summary>The value of the message this dispatch consumed; 0 if it was sent without one.</summary>
+        public long Mail { get; }
 
         private void CheckLive()
         {
@@ -358,6 +362,10 @@ public sealed partial class OresVmHost
         public void Enqueue(IsolateHandle isolate, ActorTicket actor)
             => Host.EnqueueScheduledActor(this, isolate, actor);
 
+        /// <summary>Admit one message carrying an int, which the dispatch reads as <see cref="ActorDispatchScope.Mail"/>.</summary>
+        public void Enqueue(IsolateHandle isolate, ActorTicket actor, long mail)
+            => Host.EnqueueScheduledActor(this, isolate, actor, mail);
+
         /// <summary>
         /// Consume an actual FIFO message before admitting a logical turn.
         /// The host owns scheduling; the guest receives only a state scope.
@@ -424,7 +432,7 @@ public sealed partial class OresVmHost
     }
 
     private void EnqueueScheduledActor(
-        ActorScheduler scheduler, IsolateHandle isolate, ActorTicket actor)
+        ActorScheduler scheduler, IsolateHandle isolate, ActorTicket actor, long mail = 0)
     {
         if (!ReferenceEquals(scheduler.Host, this))
             throw new InvalidOperationException("foreign actor scheduler");
@@ -436,7 +444,7 @@ public sealed partial class OresVmHost
             // Only the trusted host may enqueue typed control envelopes.
             // Empty user Send() cannot forge a dispatch ticket.
             CheckMailRecordAdmission(tenant);
-            actor.Mailbox.EnqueueTrustedDispatch(actor.Mailbox.CurrentRef);
+            actor.Mailbox.EnqueueTrustedDispatch(actor.Mailbox.CurrentRef, mail);
             ChargeMailRecord(tenant, actor);
             SignalActorPump(actor);
         }
@@ -458,6 +466,7 @@ public sealed partial class OresVmHost
         // through the guest scope or an external cancellation callback.
         var carrierLease = new object();
         ActorTurnTicket turn;
+        long mail;
         lock (_gate) {
             var tenant = Check(handle);
             CheckActor(tenant, actor);
@@ -478,7 +487,7 @@ public sealed partial class OresVmHost
             CheckOrdinaryDispatchPriority(tenant, actor);
             // Do not dequeue nonempty messages or start a turn without
             // consuming exactly one admitted, FIFO-head control tick.
-            if (!TryTakeOrdinaryDispatch(tenant, actor))
+            if (!TryTakeOrdinaryDispatch(tenant, actor, out mail))
                 throw new InvalidOperationException(
                     "actor dispatch requires queued empty control message");
             // _gate remains held across dequeue and logical-turn admission.
@@ -492,7 +501,7 @@ public sealed partial class OresVmHost
         ActorStateLoan? loan = null;
         try {
             loan = BeginActorStateLoan(handle, actor, turn, writable: true);
-            scope = new ActorDispatchScope(this, handle, actor, turn, loan);
+            scope = new ActorDispatchScope(this, handle, actor, turn, loan, mail);
             var result = generatedMethod(scope);
             scope.Revoke();
             EndActorStateLoan(handle, actor, turn, loan);

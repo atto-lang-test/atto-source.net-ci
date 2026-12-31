@@ -141,6 +141,9 @@ public sealed class AttoKeyedActorShardsV1 : IDisposable
         var first = nodes[0].Code;
         if (!first.LayoutIdentity.StartsWith(actorType + "|", StringComparison.Ordinal))
             throw new ArgumentException("the code is not for actor type " + actorType, nameof(nodes));
+        // A moving shard re-sends its unread messages, and does not carry their values.
+        if (first.ProtocolCanonical.Contains("|on_message(int)", StringComparison.Ordinal))
+            throw new NotSupportedException("the shard table does not carry int messages yet");
         foreach (var node in nodes) {
             if (node.FirstActorId == 0) throw new ArgumentException("actor ids start at 1", nameof(nodes));
             if (node.Code.ImageId != first.ImageId || node.Code.StateDescriptor != first.StateDescriptor

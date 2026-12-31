@@ -24,6 +24,20 @@ public static class StrictSigned64Arithmetic
         return value < 0 ? -value : value;
     }
 
+    public static long Add(long left, long right) => checked(left + right);
+    public static long Sub(long left, long right) => checked(left - right);
+    public static long Mul(long left, long right) => checked(left * right);
+
+    /// <summary>Quotient toward zero; traps on zero and on MIN/-1.</summary>
+    public static long DivTrunc(long dividend, long divisor)
+    {
+        if (divisor == 0)
+            throw new DivideByZeroException("integer division by zero");
+        if (dividend == long.MinValue && divisor == -1)
+            throw new OverflowException("integer division overflow");
+        return dividend / divisor;
+    }
+
     public static long Rem(long dividend, long divisor)
     {
         if (divisor == 0)

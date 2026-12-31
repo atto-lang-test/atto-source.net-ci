@@ -3,6 +3,17 @@ using Status = Ores.Net.Runtime.OresVmHost.AttoActorStateUpgradeStatus;
 
 namespace Ores.Net.Runtime.Deploy;
 
+/// <summary>Fills <paramref name="to"/> from <paramref name="from"/>; throws ArithmeticException if it cannot.</summary>
+public delegate void ActorStateBlockFunctionV1(ReadOnlySpan<long> from, Span<long> to);
+
+/// <summary>
+/// One compiled <c>upgrade from</c> or <c>downgrade to</c> block: the int
+/// fields it reads, the int fields it builds, and the code, whose spans follow
+/// the order of the two lists.
+/// </summary>
+public sealed record ActorStateBlockV1(
+    IReadOnlyList<string> From, IReadOnlyList<string> To, ActorStateBlockFunctionV1 Compute);
+
 /// <summary>
 /// One generated code generation of a source actor: the identities a hot
 /// upgrade compares, the layout its generated method expects, and the method
@@ -18,6 +29,8 @@ namespace Ores.Net.Runtime.Deploy;
 /// <param name="Dispatch">The generated receive for one admitted message.</param>
 /// <param name="Fields">This generation's state fields, defaults = constant initializers.</param>
 /// <param name="ConstantInitialized">New-field names whose initializer is a compile-time constant.</param>
+/// <param name="UpgradesFrom">This version's <c>upgrade from</c> blocks.</param>
+/// <param name="DowngradesTo">This version's <c>downgrade to</c> blocks.</param>
 public sealed record ActorCodeGenerationV1(
     string ImageId,
     string StateDescriptor,
@@ -26,7 +39,9 @@ public sealed record ActorCodeGenerationV1(
     string ControlCanonical,
     Func<OresVmHost.ActorDispatchScope, long> Dispatch,
     OresVmHost.ActorStateField[] Fields,
-    IReadOnlySet<string> ConstantInitialized)
+    IReadOnlySet<string> ConstantInitialized,
+    IReadOnlyList<ActorStateBlockV1>? UpgradesFrom = null,
+    IReadOnlyList<ActorStateBlockV1>? DowngradesTo = null)
 {
     /// <summary>LLVM-equal state_schema_id.</summary>
     public ulong StateSchemaId => ActorCodeRouteV1.Fnv1a64(StateDescriptor);
@@ -50,8 +65,9 @@ public sealed record ActorCodeUpgradeResultV1(
 /// still answers Busy for a live turn, loan or pump segment begun elsewhere;
 /// retry after the drain. On a switch the state half is the heap session's
 /// AdoptActorStateV1 (same descriptor) or MigrateActorStateV1 (carry, constant
-/// initializers only, no implicit drop, no retype); explicit drops are empty
-/// in v1, as on LLVM and Java.</para>
+/// initializers only, no implicit drop, no retype). A written block that names
+/// exactly the other version's fields replaces that rule: the target's
+/// <c>upgrade from</c>, or else the running version's <c>downgrade to</c>.</para>
 ///
 /// <para>Refused before any state is touched: a changed DATA protocol or
 /// CONTROL contract (<see cref="Status.Identity"/>, the image is not a
@@ -117,17 +133,27 @@ public sealed class ActorCodeRouteV1
 
             bool sameSchema = string.Equals(candidate.StateDescriptor, current.StateDescriptor,
                 StringComparison.Ordinal);
+            var block = sameSchema ? null : BlockBetween(current, candidate);
             var status = sameSchema
                 ? _host.AdoptActorStateV1(_isolate, _actor, current.StateDescriptor, candidate.StateDescriptor)
+                : block is not null
+                ? _host.MigrateActorStateWithBlockV1(_isolate, _actor, current.StateDescriptor,
+                    candidate.StateDescriptor, candidate.Fields, block, budgetBytes)
                 : _host.MigrateActorStateV1(_isolate, _actor, current.StateDescriptor,
                     candidate.StateDescriptor, candidate.Fields, candidate.ConstantInitialized,
                     new HashSet<string>(), budgetBytes);
             if (status != Status.Ok)
-                return Refuse(status, sameSchema ? "adopt refused" : "migration refused");
+                return Refuse(status, sameSchema ? "adopt refused"
+                    : status == Status.Declined ? "migration block failed" : "migration refused");
             _current = candidate;
             return new ActorCodeUpgradeResultV1(Status.Ok, sameSchema ? "adopted" : "migrated", current);
         }
     }
+
+    /// <summary>The block written for this switch, if either version has one.</summary>
+    internal static ActorStateBlockV1? BlockBetween(ActorCodeGenerationV1 from, ActorCodeGenerationV1 to) =>
+        to.UpgradesFrom?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(from.StateDescriptor, block.From))
+        ?? from.DowngradesTo?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(to.StateDescriptor, block.To));
 
     private static ActorCodeUpgradeResultV1 Refuse(Status status, string detail)
         => new(status, detail, null);
