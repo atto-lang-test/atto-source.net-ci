@@ -84,36 +84,6 @@ public static class ActorGenerationSourceEmitter
             """.Replace("\r\n", "\n", StringComparison.Ordinal);
     }
 
-    /// <summary>
-    /// The actor part of a native image a running program can load
-    /// (<see cref="ActorImageV1"/>). scripts/build-actor-image.sh compiles it
-    /// ahead of time with native/actor-image/System.cs in place of the .NET
-    /// class library, so the image contains no .NET runtime.
-    /// </summary>
-    public static string EmitImageCSharp(VerifiedActorIncrement method, VerifiedActorIncrement? upgradeFrom = null)
-    {
-        ArgumentNullException.ThrowIfNull(method);
-        var plan = Plan(method, upgradeFrom);
-        return $$"""
-            // Generated from verified isolated actor IR, for scripts/build-actor-image.sh.
-            using System.Runtime.InteropServices;
-            namespace Atto.Generated;
-            public static unsafe class ActorImage
-            {
-                [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.DescribeSymbol}}")]
-                public static byte* Describe(long* length)
-                {
-                    var text = "{{ActorImageV1.Header}}\n{{plan.State}}\n{{plan.Defaults}}\n{{plan.Protocol}}\n{{plan.Control}}"u8;
-                    *length = text.Length;
-                    return text.Pointer;
-                }
-
-                [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.ReceiveSymbol}}")]
-                public static int Receive(AttoActorHost* host, void* turn, long* reply)
-                {
-                    return host->AddInt64(turn, {{Invariant(method.FieldIndex)}}, {{Invariant(method.Delta)}}L, reply);
-                }
-
     /// <summary>As above, for an actor of the scalar profile.</summary>
     public static string EmitCSharp(VerifiedScalarActor actor, string label, VerifiedScalarActor? upgradeFrom = null)
     {
@@ -197,6 +167,40 @@ public static class ActorGenerationSourceEmitter
             """.Replace("\r\n", "\n", StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// The actor part of a native image a running program can load
+    /// (<see cref="ActorImageV1"/>). scripts/build-actor-image.sh compiles it
+    /// ahead of time with native/actor-image/System.cs in place of the .NET
+    /// class library, so the image contains no .NET runtime.
+    /// </summary>
+    public static string EmitImageCSharp(VerifiedActorIncrement method, VerifiedActorIncrement? upgradeFrom = null)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        var plan = Plan(method, upgradeFrom);
+        return $$"""
+            // Generated from verified isolated actor IR, for scripts/build-actor-image.sh.
+            using System.Runtime.InteropServices;
+            namespace Atto.Generated;
+            public static unsafe class ActorImage
+            {
+                [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.DescribeSymbol}}")]
+                public static byte* Describe(long* length)
+                {
+                    var text = "{{ActorImageV1.Header}}\n{{plan.State}}\n{{plan.Defaults}}\n{{plan.Protocol}}\n{{plan.Control}}"u8;
+                    *length = text.Length;
+                    return text.Pointer;
+                }
+
+                [UnmanagedCallersOnly(EntryPoint = "{{ActorImageV1.ReceiveSymbol}}")]
+                public static int Receive(AttoActorHost* host, void* turn, long* reply)
+                {
+                    return host->AddInt64(turn, {{Invariant(method.FieldIndex)}}, {{Invariant(method.Delta)}}L, reply);
+                }
+            }
+
+            """.Replace("\r\n", "\n", StringComparison.Ordinal);
+    }
+
     private sealed record ActorPlan(string State, string Layout, string Protocol, string Control, string Defaults);
 
     /// <summary>What both outputs state about this version, after every check on it.</summary>
@@ -220,7 +224,6 @@ public static class ActorGenerationSourceEmitter
             string.Join(',', schema.Fields.Select(f => f.Kind == ActorStateFieldKind.Int64
                 ? Invariant(f.Int64Default) : f.BooleanDefault ? "true" : "false")));
     }
-
 
     private static bool IsLabel(string label) => label is { Length: >= 1 and <= 32 } &&
         label.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
