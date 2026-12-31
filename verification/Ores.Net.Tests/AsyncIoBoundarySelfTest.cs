@@ -78,7 +78,7 @@ internal static class AsyncIoBoundarySelfTest
         // Completed Task state is monotonic. Admit only the exact reviewed
         // helper bodies, not arbitrary waits in the file or a missing guard.
         const string completed = "internal static void ObserveCompleted(Task pending) { ArgumentNullException.ThrowIfNull(pending); if (!pending.IsCompleted) throw new InvalidOperationException(); pending.GetAwaiter().GetResult(); }";
-        const string scalar = "internal static long ReadCompletedI64(Task<long> pending) { ArgumentNullException.ThrowIfNull(pending); if (!pending.IsCompleted) throw new InvalidOperationException(); return pending.GetAwaiter().GetResult(); }";
+        const string scalar = "internal static T ReadCompleted<T>(Task<T> pending) { ArgumentNullException.ThrowIfNull(pending); if (!pending.IsCompleted) throw new InvalidOperationException(); return pending.GetAwaiter().GetResult(); }";
         bool ForbiddenWait(string value, string file) =>
             Forbidden.Any(r => r.Pattern.IsMatch(ReviewedCompletedTaskCode(value, file)));
         if (ForbiddenWait(completed + "\n" + scalar, "GuestAwaitResults.cs"))
@@ -93,6 +93,83 @@ internal static class AsyncIoBoundarySelfTest
             if (!ForbiddenWait(code, file))
                 throw new Exception("FAILED: completed-task audit admitted " + name);
         }
+        // The readiness service has two private nonblocking UDP control
+        // endpoints solely for interrupting Select. The guest data-plane
+        // boundary continues to reject every other synchronous call.
+        const string wakeControl = """
+            private readonly Socket _wakeReader;
+            private readonly Socket _wakeWriter;
+            void Start() {
+                _wakeReader = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                _wakeReader.Blocking = false;
+                _wakeWriter = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                _wakeWriter.Blocking = false;
+                _wakeWriter.Connect(_wakeReader.LocalEndPoint!);
+            }
+            void Signal() { _wakeWriter.Send(signal); }
+            void Drain() { _wakeReader.Receive(buffer); }
+            """;
+        const string reactorPath = "runtime/Ores.Net.Runtime/SocketReadinessReactor.cs";
+        if (Forbidden.Any(r => r.Pattern.IsMatch(ReviewedWakeSocketCode(wakeControl, reactorPath))))
+            throw new Exception("FAILED: nonblocking reactor wake channel mistaken for guest data-plane");
+        foreach (string invalid in new[] {
+            wakeControl + socket,
+            wakeControl.Replace("_wakeWriter.Blocking = false", "_wakeWriter.Blocking = true"),
+            wakeControl.Replace("SocketType.Dgram", "SocketType.Stream"),
+            wakeControl + "void Escape() { _wakeWriter.Send(other); }",
+            wakeControl.Replace("_wakeReader.Receive(buffer)", "guestSocket.Receive(buffer)")
+        })
+            if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedWakeSocketCode(invalid, reactorPath))))
+                throw new Exception("FAILED: reactor wake exception admitted unrelated socket I/O");
+        if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedWakeSocketCode(wakeControl, "runtime/Other.cs"))))
+            throw new Exception("FAILED: reactor wake exception escaped reviewed provider");
+        // Kernel readiness is advisory. The production transport may issue
+        // the one bounded nonblocking syscall inside each exact checked helper.
+        // Missing or inverted mode guards and unrelated calls remain forbidden.
+        const string readyTransfer = """
+            private static Socket AcceptReady(Socket socket) {
+                if (socket.Blocking) throw new InvalidOperationException();
+                return socket.Accept();
+            }
+            private static int ReceiveReady(Socket socket, Span<byte> buffer, out SocketError error) {
+                if (socket.Blocking) throw new InvalidOperationException();
+                return socket.Receive(buffer, SocketFlags.None, out error);
+            }
+            private static int SendReady(Socket socket, ReadOnlySpan<byte> buffer, out SocketError error) {
+                if (socket.Blocking) throw new InvalidOperationException();
+                return socket.Send(buffer, SocketFlags.None, out error);
+            }
+            """;
+        if (Forbidden.Any(r => r.Pattern.IsMatch(ReviewedReadySocketCode(readyTransfer, reactorPath))))
+            throw new Exception("FAILED: guarded nonblocking readiness syscalls denied");
+        foreach (string invalid in new[] {
+            readyTransfer + socket,
+            readyTransfer.Replace("if (socket.Blocking)", "if (!socket.Blocking)"),
+            readyTransfer.Replace("if (socket.Blocking) throw new InvalidOperationException();", ""),
+            readyTransfer.Replace("return socket.Send", "return anotherSocket.Send"),
+            readyTransfer.Replace("SocketFlags.None", "SocketFlags.Peek")
+        })
+            if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedReadySocketCode(invalid, reactorPath))))
+                throw new Exception("FAILED: readiness syscall exception escaped reviewed boundary");
+        if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedReadySocketCode(readyTransfer, "runtime/Other.cs"))))
+            throw new Exception("FAILED: readiness syscall exception allowed in unrelated provider");
+        const string connect = """
+            internal bool BeginConnect(Socket socket, System.Net.IPEndPoint endpoint)
+            {
+                if (socket.Blocking) throw new InvalidOperationException("guard");
+                try { socket.Connect(endpoint); return true; }
+                catch (SocketException error) when (error.SocketErrorCode is SocketError.WouldBlock or
+                    SocketError.InProgress or SocketError.AlreadyInProgress) { return false; }
+            }
+            """;
+        if (Forbidden.Any(r => r.Pattern.IsMatch(ReviewedNonblockingConnectCode(connect, reactorPath))))
+            throw new Exception("FAILED: guarded nonblocking connect rejected");
+        foreach (string invalid in new[] { connect.Replace("if (socket.Blocking)", "if (!socket.Blocking)"),
+            connect.Replace("socket.Connect(endpoint)", "other.Connect(endpoint)"), connect + socket, connect + connect })
+            if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedNonblockingConnectCode(invalid, reactorPath))))
+                throw new Exception("FAILED: unreviewed connect escaped socket audit");
+        if (!Forbidden.Any(r => r.Pattern.IsMatch(ReviewedNonblockingConnectCode(connect, "runtime/Other.cs"))))
+            throw new Exception("FAILED: connect exception allowed in unrelated provider");
         string root = FindRepositoryRoot();
         string runtime = Path.Combine(root, "runtime");
         int scanned = 0;
@@ -107,6 +184,10 @@ internal static class AsyncIoBoundarySelfTest
             scanned++;
             string code = StripCommentsAndLiterals(File.ReadAllText(path, Encoding.UTF8));
             code = ReviewedMailboxCode(code, Path.GetFileName(path));
+            string relativePath = Path.GetRelativePath(root, path).Replace('\\', '/');
+            code = ReviewedWakeSocketCode(code, relativePath);
+            code = ReviewedReadySocketCode(code, relativePath);
+            code = ReviewedNonblockingConnectCode(code, relativePath);
             code = ReviewedCompletedTaskCode(code, Path.GetFileName(path));
             foreach (var rule in Forbidden)
             {
@@ -152,6 +233,55 @@ internal static class AsyncIoBoundarySelfTest
             "VerifiedActorMailboxAdmission(", RegexOptions.CultureInvariant);
     }
 
+    private static string ReviewedWakeSocketCode(string code, string relativePath)
+    {
+        if (relativePath != "runtime/Ores.Net.Runtime/SocketReadinessReactor.cs") return code;
+        const string socketConstructor = @"new\s+Socket\s*\(\s*AddressFamily\.InterNetwork\s*,\s*SocketType\.Dgram\s*,\s*ProtocolType\.Udp\s*\)\s*;";
+        foreach (string name in new[] { "_wakeReader", "_wakeWriter" })
+        {
+            if (Regex.Matches(code, @"\bprivate\s+readonly\s+Socket\s+" + name + @"\s*;").Count != 1 ||
+                Regex.Matches(code, @"\b" + name + @"\s*=\s*" + socketConstructor).Count != 1 ||
+                Regex.Matches(code, @"\b" + name + @"\.Blocking\s*=\s*false\s*;").Count != 1 ||
+                Regex.Matches(code, @"\b" + name + @"\.Blocking\s*=").Count != 1)
+                return code;
+        }
+        string[] calls = {
+            @"(?<![\w.])_wakeWriter\.Connect\(\s*_wakeReader\.LocalEndPoint!\s*\)",
+            @"(?<![\w.])_wakeWriter\.Send\(\s*signal\s*\)",
+            @"(?<![\w.])_wakeReader\.Receive\(\s*buffer\s*\)"
+        };
+        foreach (string call in calls)
+        {
+            if (Regex.Matches(code, call).Count != 1) return code;
+            code = Regex.Replace(code, call, "VerifiedNonblockingWakeControl()");
+        }
+        return code;
+    }
+
+    private static string ReviewedReadySocketCode(string code, string relativePath)
+    {
+        if (relativePath != "runtime/Ores.Net.Runtime/SocketReadinessReactor.cs") return code;
+        const string guard = @"\s*\{\s*if\s*\(\s*socket\.Blocking\s*\)\s*throw\s+new\s+InvalidOperationException\s*\(\s*\)\s*;\s*return\s+";
+        const string end = @"\s*;\s*\}";
+        string[] reviewed = {
+            @"\bprivate\s+static\s+Socket\s+AcceptReady\s*\(\s*Socket\s+socket\s*\)" + guard + @"socket\.Accept\s*\(\s*\)" + end,
+            @"\bprivate\s+static\s+int\s+ReceiveReady\s*\(\s*Socket\s+socket\s*,\s*Span<byte>\s+buffer\s*,\s*out\s+SocketError\s+error\s*\)" + guard + @"socket\.Receive\(buffer,\s*SocketFlags\.None,\s*out\s+error\)" + end,
+            @"\bprivate\s+static\s+int\s+SendReady\s*\(\s*Socket\s+socket\s*,\s*ReadOnlySpan<byte>\s+buffer\s*,\s*out\s+SocketError\s+error\s*\)" + guard + @"socket\.Send\(buffer,\s*SocketFlags\.None,\s*out\s+error\)" + end
+        };
+        if (reviewed.Any(helper => Regex.Matches(code, helper).Count != 1)) return code;
+        foreach (string helper in reviewed)
+            code = Regex.Replace(code, helper, "VerifiedNonblockingDataSyscall()");
+        return code;
+    }
+
+    private static string ReviewedNonblockingConnectCode(string code, string relativePath)
+    {
+        if (relativePath != "runtime/Ores.Net.Runtime/SocketReadinessReactor.cs") return code;
+        const string pattern = @"\binternal\s+bool\s+BeginConnect\s*\(\s*Socket\s+socket,\s*System\.Net\.IPEndPoint\s+endpoint\s*\)\s*\{\s*if\s*\(socket\.Blocking\)\s*throw\s+new\s+InvalidOperationException\s*\([^)]*\)\s*;\s*try\s*\{\s*socket\.Connect\(endpoint\)\s*;\s*return\s+true;\s*\}\s*catch\s*\(SocketException\s+error\)\s*when\s*\(error\.SocketErrorCode\s+is\s+SocketError\.WouldBlock\s+or\s+SocketError\.InProgress\s+or\s+SocketError\.AlreadyInProgress\)\s*\{\s*return\s+false;\s*\}\s*\}";
+        return Regex.Matches(code, pattern).Count == 1
+            ? Regex.Replace(code, pattern, "VerifiedNonblockingConnect()") : code;
+    }
+
     internal static string AuditCompletedTaskObservations(string source) =>
         ReviewedCompletedTaskCode(StripCommentsAndLiterals(source), "GuestAwaitResults.cs");
 
@@ -162,7 +292,7 @@ internal static class AsyncIoBoundarySelfTest
         const string observe = @"pending\s*\.\s*GetAwaiter\s*\(\s*\)\s*\.\s*GetResult\s*\(\s*\)\s*;\s*\}";
         var patterns = new[] {
             @"\binternal\s+static\s+void\s+ObserveCompleted\s*\(\s*Task\s+pending\s*\)\s*\{\s*" + guard + observe,
-            @"\binternal\s+static\s+long\s+ReadCompletedI64\s*\(\s*Task\s*<\s*long\s*>\s+pending\s*\)\s*\{\s*" + guard + @"return\s+" + observe
+            @"\binternal\s+static\s+T\s+ReadCompleted\s*<\s*T\s*>\s*\(\s*Task\s*<\s*T\s*>\s+pending\s*\)\s*\{\s*" + guard + @"return\s+" + observe
         };
         // A duplicate reviewed method is itself invalid; never exempt it.
         foreach (var pattern in patterns)

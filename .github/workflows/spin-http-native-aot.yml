@@ -7,6 +7,11 @@ on:
       - 'runtime/Ores.Net.Runtime/**'
       - 'runtime/Ores.Net.Runtime.Http/**'
       - 'verification/Ores.Net.HttpProbe/**'
+      - 'verification/Ores.Net.HttpGuest/**'
+      - 'verification/verify-http-actors-native-aot.sh'
+      - 'verification/verify-owned-nominal-native-aot.py'
+      - 'compiler/Ores.Net.Compiler/**'
+      - 'compiler/Ores.Net.Compiler.Core/**'
       - 'verification/Ores.Net.Tests/**'
       - '.github/workflows/spin-http-native-aot.yml'
   workflow_dispatch:
@@ -55,6 +60,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native HTTP probe failed' }
           $output
           @{source_commit=(git rev-parse HEAD); source_tree=(git rev-parse 'HEAD^{tree}'); rid='${{ matrix.rid }}'; binary_sha256=(Get-FileHash $binary -Algorithm SHA256).Hash.ToLowerInvariant(); probe_output=$output; scope='host-provider-only-not-Oreslang-source-parity'} | ConvertTo-Json -Depth 4 | Set-Content artifacts/http-native/receipt.json
+      - name: Execute compiled HTTP actor and typed nominal Native AOT guests
+        shell: bash
+        run: |
+          bash verification/verify-http-actors-native-aot.sh '${{ matrix.rid }}'
+          python verification/verify-owned-nominal-native-aot.py '${{ matrix.rid }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: spin-http-host-${{ matrix.rid }}

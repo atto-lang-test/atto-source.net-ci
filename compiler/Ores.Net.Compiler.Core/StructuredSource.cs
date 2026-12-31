@@ -289,9 +289,49 @@ public static partial class OresStructuredParser
     internal static IReadOnlyList<SourceImport> ReadLinkedImports(string source,
         bool compilerOwnedCoreNamespace = false)
     {
-        var reader = new Reader(LexLinked(source),
-            allowCoreNamespace: compilerOwnedCoreNamespace);
+        var reader = new Reader(LexLinked(source), allowCoreNamespace: compilerOwnedCoreNamespace);
         return reader.ReadImports();
+    }
+
+    internal static IReadOnlyList<SourceImport> ReadPackageLinkedImports(string source, string expectedNamespace)
+    {
+        var reader = new Reader(LexLinked(source), expectedPackageNamespace: expectedNamespace);
+        return reader.ReadImports();
+    }
+
+    // The nominal frontend parses the complete declaration bodies itself.
+    // Authenticate the header before probing imports without routing body
+    // tokens through the scalar-only ownership admission gate.
+    internal static IReadOnlyList<SourceImport> ReadNominalImportHeader(string source,
+        string? expectedNamespace, bool compilerOwnedCoreNamespace)
+    {
+        ValidateSourceInput(source);
+        var lexer = new Lexer(source, moduleMode: true, attachedStructTarget: true, ownedNominal: true);
+        var header = new List<Token>();
+        Token current = lexer.Read();
+        if (current.Text == "namespace" && expectedNamespace is null)
+            throw new FormatException("E_PACKAGE_NAMESPACE: namespace header requires a declared package namespace");
+        if (current.Text is "namespace" or "use")
+            ReadHeaderDeclaration();
+        while (current.Text == "import")
+            ReadHeaderDeclaration();
+        header.Add(new Token("", current.Offset));
+        return new Reader(header, expectedPackageNamespace: expectedNamespace,
+            allowCoreNamespace: compilerOwnedCoreNamespace,
+            allowNominalNamedNamespace: !compilerOwnedCoreNamespace).ReadImports();
+
+        void ReadHeaderDeclaration()
+        {
+            while (current.Text != ";")
+            {
+                if (current.Text.Length == 0 || header.Count >= MaxTokens)
+                    throw new FormatException("Unterminated or over-budget import header");
+                header.Add(current);
+                current = lexer.Read();
+            }
+            header.Add(current);
+            current = lexer.Read();
+        }
     }
 
     // Import discovery must enforce the same byte, NUL and UTF-16 admission
@@ -1111,7 +1151,8 @@ public static partial class OresStructuredParser
 
     private readonly record struct Token(string Text, int Offset, bool NewlineBefore = false);
     private sealed class Lexer(string source, bool moduleMode = false,
-        bool allowStaticTupleProjection = false, bool attachedStructTarget = false, bool ownedUnwind = false)
+        bool allowStaticTupleProjection = false, bool attachedStructTarget = false, bool ownedUnwind = false,
+        bool ownedNominal = false)
     {
         private int index;
         private bool previousWasWith;
@@ -1248,7 +1289,8 @@ public static partial class OresStructuredParser
                 insideConditionalSelectorList = false;
                 conditionalSelectorBracket = true;
             }
-            if (!conditionalSelectorBracket && !patternBracket && !booleanPackBracket && !(allowStaticTupleProjection && sawTupleDeclaration))
+            if (!ownedNominal && !conditionalSelectorBracket && !patternBracket && !booleanPackBracket &&
+                !(allowStaticTupleProjection && sawTupleDeclaration))
                 SafeCollectionSourceAdmission.RejectUnverifiedBracket(ch, offset);
             // Injection changes ownership and lifetime authority. The scalar
             // CIL bootstrap cannot treat an annotation as harmless metadata.
@@ -1322,7 +1364,7 @@ public static partial class OresStructuredParser
                     index++;
                 if (word == "nb" && StaticSelectAdmission.FollowedByRetiredSelect(source, index))
                     throw StaticSelectAdmission.Retired(offset);
-                if (word == "select" &&
+                if (!ownedNominal && word == "select" &&
                     StaticSelectAdmission.FollowedByStaticSelect(source, offset))
                     throw StaticSelectAdmission.Unsupported(offset);
                 // Ownership spelling is recognized from lexical tokens, not
@@ -1340,7 +1382,7 @@ public static partial class OresStructuredParser
                 {
                     // Only the checked structured scalar profile admits copy.
                     // Borrow, move, share and linked-module ownership still fail closed.
-                    if (!(ownedUnwind && word == "take") && (word != "copy" || moduleMode))
+                    if (!ownedNominal && !(ownedUnwind && word == "take") && (word != "copy" || moduleMode))
                         throw new FormatException(
                             $"OWNERSHIP_BANG_BACKEND_UNSUPPORTED: '{word}!' requires typed ownership and actor-arena Native AOT lowering at offset {offset}");
                     index++;
@@ -1377,6 +1419,7 @@ public static partial class OresStructuredParser
                      source[index + 1] == '>') index += 2;
             else if (ch == '\u2022') index++;
             else if (attachedStructTarget && ch == '<' && index + 1 < source.Length && source[index + 1] == '-') index += 2;
+            else if (ownedNominal && index + 1 < source.Length && source.Substring(index, 2) is "++" or "--") index += 2;
             else if (ch == '~')
                 throw new FormatException(
                     $"TILDE_AGGREGATE_BACKEND_UNSUPPORTED: typed Map/Record literals require a checked AST, key domains, ownership, transactional constructor and NativeAOT layout at offset {offset}");
@@ -1438,7 +1481,7 @@ public static partial class OresStructuredParser
             // Prefix logical not already has typed boolean lowering in Unary.
             // Preserve the earlier != / !eq recognition and the separate
             // fail-closed macro and ownership admission gates.
-            else if (ch is '!' or '¬') index++;
+            else if (ch is '!' or '¬' || ownedNominal && ch == '#') index++;
             else if (ch is '⧖' or '∂') index++;
             else if (conditionalSelectorBracket || patternBracket || booleanPackBracket || "()+-*/{}:;=<>.,?~&".IndexOf(ch) >= 0 ||
                 (ch == '|' && (precededByString || ownedUnwind || scalarAliasLexicalCandidate)) ||
@@ -1461,11 +1504,11 @@ public static partial class OresStructuredParser
                     $"nominal enum overloads require compiler-bound dispatch (unsupported .NET bootstrap) at offset {offset}");
             previousWasWith = tokenText == "with";
             // Linked source retains the existing closed tagged-family boundary.
-            if (moduleMode && tokenText is ("Result" or "Ok" or "Err"))
+            if (moduleMode && !ownedNominal && tokenText is ("Result" or "Ok" or "Err"))
                 throw new FormatException($"E_CORE_TYPE_LOWERING_UNSUPPORTED: linked Result ABI is not verified at offset {offset}");
             if (moduleMode && previousWasSync && tokenText == "task")
                 throw new FormatException($"E_LINKED_SYNC_TASK_UNSUPPORTED: linked inline task ABI is not verified at offset {offset}");
-            if (moduleMode && tokenText is ("trap" or "trap!" or "throw" or "throw!" or
+            if (moduleMode && !ownedNominal && tokenText is ("trap" or "trap!" or "throw" or "throw!" or
                 "raise" or "raise!" or "panic" or "panic!"))
                 throw new FormatException($"E_LINKED_GUEST_EFFECT_UNSUPPORTED: linked guest effect ABI is not verified at offset {offset}");
             previousWasString = tokenText is "String" or "string";
@@ -1488,7 +1531,8 @@ public static partial class OresStructuredParser
 
     private sealed partial class Reader(List<Token> tokens, LinkedModuleContext? linking = null,
         bool allowCoreNamespace = false, bool productionGuard = false,
-        bool strictConditionals = false, bool allowDeferredStdout = false, string? sourceText = null)
+        bool strictConditionals = false, bool allowDeferredStdout = false, string? sourceText = null,
+        string? expectedPackageNamespace = null, bool allowNominalNamedNamespace = false)
     {
         private sealed record LocalBinding(IrValueType Type, StructuredBindingKind Kind,
             long? ConstantValue, string? StorageName = null);
@@ -1636,10 +1680,38 @@ public static partial class OresStructuredParser
         internal IReadOnlyList<SourceImport> ReadImports()
         {
             string? currentNamespace = null;
-            // File-level namespace metadata is not a runtime object or an
-            // ambient import. It is admitted here only for SHA-pinned Core
-            // source identities; all other namespaces remain fail-closed.
-            if (Take("use"))
+            // File-level namespace metadata does not grant runtime objects
+            // or ambient imports. The nominal package header admits a named
+            // user scope while compiler-owned Core and exported file names
+            // retain their authenticated identity checks.
+            string? expectedNamespace = linking?.ExpectedPackageNamespace ?? expectedPackageNamespace;
+            if (expectedNamespace is not null)
+            {
+                Take("use");
+                Expect("namespace");
+                string actual = Name();
+                while (Take(".")) actual += "." + Name();
+                Expect(";");
+                if (actual != expectedNamespace)
+                    throw Error("E_PACKAGE_NAMESPACE: exported file declares a different namespace");
+                currentNamespace = actual;
+            }
+            else if (allowNominalNamedNamespace && Take("use"))
+            {
+                Expect("namespace");
+                string root = Name();
+                if (root is "atto" or "core" or "alloc" or "std")
+                    throw Error("E_PACKAGE_NAMESPACE: compiler-owned namespace requires authenticated source provenance");
+                currentNamespace = root;
+                int components = 1;
+                while (Take("."))
+                {
+                    if (++components > 8) throw Error("E_PACKAGE_NAMESPACE: named scope exceeds component budget");
+                    currentNamespace += "." + Name();
+                }
+                Expect(";");
+            }
+            else if (Take("use"))
             {
                 Expect("namespace");
                 if (Name() != "atto") throw Error("Core namespace root must be atto");
@@ -1694,7 +1766,8 @@ public static partial class OresStructuredParser
                 // Core wildcard lane, never a caller-supplied path.
                 if (Take("namespace"))
                 {
-                    string alias = Name();
+                    string selected = Name();
+                    string alias = Take("as") ? Name() : selected;
                     if (!Take("from"))
                         throw Error("import namespace requires manifest-verified multi-file package linker");
                     string selector = Current.Text;
@@ -1703,11 +1776,16 @@ public static partial class OresStructuredParser
                     if (selector.Length >= 2 && (selector[0] == '"' || selector[0] == '\'') &&
                         selector[^1] == selector[0])
                         selector = selector[1..^1];
-                    else if (selector == "core" && Take("."))
+                    else if ((selector is "core" or "alloc" or "std") && Take("."))
                     {
                         if (Current.Text.Length == 0) throw Error("import namespace requires manifest-verified multi-file package linker");
                         selector += "." + Current.Text;
                         index++;
+                        if (selector == "std.db" && Take("."))
+                        {
+                            selector += "." + Current.Text;
+                            index++;
+                        }
                     }
                     string? canonical = selector switch
                     {
@@ -1716,6 +1794,25 @@ public static partial class OresStructuredParser
                         "core.cell" => "atto.core/cell",
                         _ => null
                     };
+                    if (canonical is null)
+                    {
+                        string[] parts = selector.Split('.');
+                        if ((parts.Length == 2 || selector == "std.db.sqlite") &&
+                            (parts[0] is "core" or "alloc" or "std") && parts[^1] == selected)
+                        {
+                            string path = "atto." + parts[0] + "/" + string.Join('/', parts.Skip(1));
+                            // The same bundled registry authenticates both
+                            // the namespace view and the historical module view.
+                            if (OresSourceModuleCompiler.ResolveLayered(path) is not null)
+                            {
+                                UnsafeStdlibImportAdmission.RequireGuestSafe(path);
+                                Expect(";");
+                                if (imports.Count >= 64) throw Error("Import declaration budget exceeded");
+                                imports.Add(new SourceImport("module", alias, path, offset, selected));
+                                continue;
+                            }
+                        }
+                    }
                     if (canonical is null || Current.Text != ";")
                         throw Error("import namespace requires manifest-verified multi-file package linker");
                     UnsafeStdlibImportAdmission.RequireGuestSafe(canonical);
@@ -1744,7 +1841,12 @@ public static partial class OresStructuredParser
                     index++;
                     name = kind == "module" ? ModuleName() : Name();
                 }
+                string exportedName = name;
+                if (kind != "builtin_namespace" && Take("as")) name = Name();
                 Expect("from");
+                bool packageImport = Take("pkg");
+                if (packageImport && kind != "module")
+                    throw Error("E_PACKAGE_SELECTOR_UNSUPPORTED: declared package exports support module selectors");
                 string quoted = Current.Text;
                 if (quoted.Length < 3 ||
                     (quoted[0] != '"' && quoted[0] != '\'') ||
@@ -1760,7 +1862,7 @@ public static partial class OresStructuredParser
                 index++;
                 Expect(";");
                 if (imports.Count >= 64) throw Error("Import declaration budget exceeded");
-                imports.Add(new SourceImport(kind, name, quoted[1..^1], offset));
+                imports.Add(new SourceImport(kind, name, quoted[1..^1], offset, exportedName, packageImport));
             }
             RejectUnlinkedAliases();
             return imports.AsReadOnly();
@@ -1874,6 +1976,8 @@ public static partial class OresStructuredParser
             else if (Current.Text == "define" && index + 1 < tokens.Count &&
                      tokens[index + 1].Text == "module")
             {
+                if (linking!.ExpectedPackageNamespace is not null)
+                    throw Error("E_PACKAGE_NAMESPACE: package module must be public");
                 index += 2;
                 ReadModuleHeader();
             }

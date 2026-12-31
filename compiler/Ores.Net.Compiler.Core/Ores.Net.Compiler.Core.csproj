@@ -27,8 +27,16 @@
     <EmbeddedResource Include="../../stdlib/std/stream_watermarks.atto" LogicalName="Atto.Lib.Std.StreamWatermarks" />
     <EmbeddedResource Include="../../stdlib/std/fs_text_policy.atto" LogicalName="Atto.Lib.Std.FsTextPolicy" />
     <EmbeddedResource Include="../../stdlib/core/utf8_width_v1.atto" LogicalName="Atto.Lib.Core.Utf8WidthV1" />
-    <EmbeddedResource Include="../../stdlib/alloc/budget_growth_v2.atto" LogicalName="Atto.Lib.Alloc.BudgetGrowthV2" />
-    <EmbeddedResource Include="../../stdlib/std/html_text_width_v1.atto" LogicalName="Atto.Lib.Std.HtmlTextWidthV1" />
+    <EmbeddedResource Include="../../stdlib/core/budget_growth_v2.atto" LogicalName="Atto.Lib.Core.BudgetGrowthV2" />
+    <EmbeddedResource Include="../../stdlib/alloc/string.atto" LogicalName="Atto.Lib.Alloc.String" />
+    <EmbeddedResource Include="../../stdlib/core/html_text_width_v1.atto" LogicalName="Atto.Lib.Core.HtmlTextWidthV1" />
+    <EmbeddedResource Include="../../stdlib/std/json_text_object.atto" LogicalName="Atto.Lib.Std.JsonTextObject" />
+    <EmbeddedResource Include="../../library/std/stream.atto" LogicalName="Atto.Lib.Std.NativeStream" />
+    <EmbeddedResource Include="../../library/std/rx.atto" LogicalName="Atto.Lib.Std.NativeRx" />
+    <EmbeddedResource Include="../../library/std/flow.atto" LogicalName="Atto.Lib.Std.NativeFlow" />
+    <EmbeddedResource Include="../../library/std/http.atto" LogicalName="Atto.Lib.Std.NativeHttp" />
+    <EmbeddedResource Include="../../library/std/fs.atto" LogicalName="Atto.Lib.Std.NativeFs" />
+    <EmbeddedResource Include="../../library/std/db/sqlite.atto" LogicalName="Atto.Lib.Std.NativeSqlite" />
   </ItemGroup>
   <!-- The production Native AOT compiler uses System.Reflection.Metadata only.
        Mono.Cecil remains a verification-only dependency, not a published runtime. -->

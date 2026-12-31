@@ -1,0 +1,2780 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace Ores.Net.Compiler;
+
+/// <summary>
+/// Typed same-root nominal ownership frontend. Stateful classes and
+/// cross-actor Shared transport require additional ownership proofs; this
+/// profile admits immutable fields, implicit constructors, read receivers,
+/// primitive operations and statically fenced frozen identity.
+/// </summary>
+public static partial class OresStructuredParser
+{
+    public static string EmitOwnedNominalCSharp(string source)
+    {
+        ValidateSourceInput(source);
+        if (ReadNominalImportHeader(source, null, false).Count != 0)
+            throw new FormatException("NET_NOMINAL_IMPORT: source imports require declared module graph emission");
+        return new NominalSourceReader([new ResolvedSourceUnit("root", source, true, null, [])]).Emit();
+    }
+
+    public sealed record OwnedNominalModuleCompilation(string CSharp,
+        IReadOnlyList<SourceUnitIdentity> Sources, string GraphSha256);
+
+    public static OwnedNominalModuleCompilation EmitOwnedNominalModules(string entrypoint,
+        IReadOnlyList<string> sourceRoots, bool allowLibrary = false)
+    {
+        ResolvedSourceGraph graph = OresSourceModuleCompiler.LoadGraph(entrypoint, sourceRoots, ownedNominal: true);
+        return new OwnedNominalModuleCompilation(new NominalSourceReader(graph.Units).Emit(allowLibrary),
+            graph.Witnesses, graph.GraphSha256);
+    }
+
+    private static List<Token> LexOwnedNominal(string source)
+    {
+        ValidateSourceInput(source);
+        var lexer = new Lexer(source, moduleMode: true, ownedNominal: true, attachedStructTarget: true);
+        var tokens = new List<Token>();
+        do
+        {
+            tokens.Add(lexer.Read());
+            if (tokens.Count > MaxTokens) throw new FormatException("Nominal source token budget exceeded");
+        } while (tokens[^1].Text.Length != 0);
+        return tokens;
+    }
+
+    private sealed partial class NominalSourceReader
+    {
+        private sealed class SourceScope(ResolvedSourceUnit unit, int ordinal)
+        {
+            internal ResolvedSourceUnit Unit { get; } = unit;
+            internal List<Token> Tokens { get; } = LexOwnedNominal(unit.Source);
+            internal string Canonical(string local) => "u" + ordinal.ToString(CultureInfo.InvariantCulture) + "_" + local;
+            internal Dictionary<string, ResolvedSourceImport> Imports { get; } =
+                BuildImports(unit.Imports);
+            internal string? ModuleName { get; set; }
+            internal bool PublicModule { get; set; }
+        }
+
+        private static Dictionary<string, ResolvedSourceImport> BuildImports(
+            IReadOnlyList<ResolvedSourceImport> imports)
+        {
+            var result = new Dictionary<string, ResolvedSourceImport>(StringComparer.Ordinal);
+            foreach (var import in imports)
+                if (!result.TryAdd(import.Import.Name, import))
+                    throw new FormatException("NET_NOMINAL_IMPORT: duplicate import " + import.Import.Name);
+            return result;
+        }
+
+        private readonly SourceScope[] sourceScopes;
+        private readonly Dictionary<string, SourceScope> sourceByIdentity;
+        private readonly SourceScope entryScope;
+        private SourceScope currentScope;
+        private List<Token> tokens;
+
+        internal NominalSourceReader(IReadOnlyList<ResolvedSourceUnit> units)
+        {
+            sourceScopes = units.Select((unit, ordinal) => new SourceScope(unit, ordinal)).ToArray();
+            sourceByIdentity = sourceScopes.ToDictionary(scope => scope.Unit.Identity, StringComparer.Ordinal);
+            entryScope = sourceScopes.Single(scope => scope.Unit.Entry);
+            currentScope = entryScope;
+            tokens = entryScope.Tokens;
+        }
+
+        private void SwitchScope(SourceScope scope, int at = 0)
+        {
+            currentScope = scope;
+            tokens = scope.Tokens;
+            index = at;
+        }
+
+        private sealed record NominalType(string Name, NominalType? Argument = null, NominalType? Error = null, int Arity = 0)
+        {
+            internal bool Shared => Name == "Shared" && Argument is not null;
+            internal bool Array => Name == "Array" && Argument is not null;
+            internal bool Tuple => Name == "Tuple" && Argument is not null && Arity > 0;
+            internal bool Option => Name == "Option" && Argument is not null;
+            internal bool Result => Name == "Result" && Argument is not null && Error is not null;
+            internal bool Future => Name is "Future" or "TaskFuture" && Argument is not null;
+            internal bool Channel => Name == "Channel" && Argument is not null;
+            internal bool ActorReference => Name.StartsWith("ActorRef:", StringComparison.Ordinal);
+            internal bool Scalar => Argument is null && Name is "int" or "bool" or "String";
+            internal bool Void => Name == "void" && Argument is null;
+            internal bool Copy => Scalar || ActorReference || Channel || Tuple && Argument!.Scalar;
+            internal bool Owned => !Copy && !Void;
+        }
+
+        private static readonly NominalType Int = new("int");
+        private static readonly NominalType Bool = new("bool");
+        private static readonly NominalType Void = new("void");
+        private static readonly NominalType Text = new("String");
+        private static readonly NominalType ErrorValue = new("Error");
+        private static readonly NominalType IoErrorValue = new("IoError");
+        private bool usesProcessIo;
+        private bool UsesSourceRuntime => usesHttp || usesProcessIo || usesLocalActors || usesTasks;
+
+        private enum Access { Value, Place, Owned, Borrow }
+        private enum ParameterMode { Value, Borrow, MutBorrow, Take, ImplicitTake }
+        private sealed record Field(string Name, NominalType Type, bool Public, bool Rebind, bool Writable, string? Default);
+        private sealed record Parameter(string Name, NominalType Type, ParameterMode Mode);
+        private sealed record Method(string Name, string Unit, string? Owner, bool Public, bool MutableReceiver, bool Routine,
+            NominalType Result, IReadOnlyList<Parameter> Parameters, int BodyStart, int BodyEnd,
+            bool Constructor = false, bool Static = false, bool ExpressionBody = false,
+            bool Suspend = false, string? ActorKey = null, bool SignatureOnly = false,
+            bool ActorHook = false, bool StateRead = false, bool StateWrite = false, bool ActorHelper = false);
+        private sealed class Class(string name, string unit, bool isPublic, bool interfaceType = false, bool actorState = false)
+        {
+            internal string Name { get; } = name;
+            internal string Unit { get; } = unit;
+            internal bool Public { get; } = isPublic;
+            internal bool Interface { get; } = interfaceType;
+            internal bool ActorState { get; } = actorState;
+            internal List<Field> Fields { get; } = [];
+            internal List<Method> Constructors { get; } = [];
+            internal List<NominalType> Interfaces { get; } = [];
+            internal Dictionary<string, List<Method>> Methods { get; } = new(StringComparer.Ordinal);
+        }
+
+        private sealed class Binding(string name, NominalType type, bool owns, bool mutable,
+            bool writable, Loan? loan = null, int ordinal = 0, bool responseFuture = false)
+        {
+            internal string Name { get; } = name;
+            internal string Code { get; } = BindingIdentifier(name) + "_" + ordinal.ToString(CultureInfo.InvariantCulture);
+            internal NominalType Type { get; } = type;
+            internal bool Owns { get; } = owns;
+            internal bool Mutable { get; } = mutable;
+            internal bool Writable { get; } = writable;
+            internal Loan? Loan { get; } = loan;
+            internal bool ResponseFuture { get; } = responseFuture;
+            internal bool Live { get; set; } = true;
+            internal bool SelectedValueLive { get; set; } = true;
+            internal HashSet<string> MovedProjections { get; } = new(StringComparer.Ordinal);
+        }
+
+        private sealed record Loan(Binding Root, string Path, bool Mutable);
+
+        private sealed record Value(NominalType Type, Access Mode, string Code, Binding? Binding = null,
+            bool Writable = false, bool Rebind = false, string Path = "", string? ImmediateAwait = null,
+            bool ResponseFuture = false, string? MoveCode = null);
+
+        private readonly Dictionary<string, Class> classes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Method> functions = new(StringComparer.Ordinal);
+        private readonly List<Dictionary<string, Binding>> scopes = [];
+        private readonly List<Loan> callLoans = [];
+        private readonly List<Loan> localLoans = [];
+        private readonly List<bool> loopBreaks = [];
+        private int loopBreakFloor;
+        private NominalType? expectedExpression;
+        private Binding? selfBinding;
+        private readonly HashSet<string> initializedFields = new(StringComparer.Ordinal);
+        private bool initializingField;
+        private int nextBinding;
+        private StringBuilder output = new();
+        private Method? method;
+        private int index;
+        private int depth;
+        private int emittedStatements;
+        private Token Current => tokens[index];
+
+        private FormatException Error(string code, string message) =>
+            new($"NET_NOMINAL_{code}: {currentScope.Unit.Identity}: {message} at offset {Current.Offset}");
+
+        private static string TypeIdentifier(string name) => "Class_" + name;
+        private static string FunctionIdentifier(string name) => "Call_" + name;
+        private static string FieldIdentifier(string name) => "Field_" + name;
+        private static string BindingIdentifier(string name) => "Local_" + name;
+
+        private bool Take(string text)
+        {
+            if (Current.Text != text) return false;
+            index++;
+            return true;
+        }
+
+        private void Expect(string text)
+        {
+            if (!Take(text)) throw Error("SYNTAX", $"expected '{text}', found '{Current.Text}'");
+        }
+
+        private string Name()
+        {
+            string word = Current.Text;
+            if (word.Length is < 1 or > 128 ||
+                !(char.IsAsciiLetter(word[0]) || word[0] == '_') ||
+                word.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '_')) ||
+                word is "self" or "new" or "val" or "let" or "const" or "int" or "bool" or "void" or "String" or "string" or
+                    "define" or "class" or "pub" or "private" or "return" or "fnc" or "mtd" or "as" or
+                    "end" or "mut" or "if" or "then" or "else" or "do" or "fi" or "true" or "false" or
+                    "Shared" or "Array" or "Option" or "Result" or "Some" or "None" or "Ok" or "Err" or "is" or "eq" or "neq" or "set")
+                throw Error("NAME", "expected an unreserved source identifier");
+            index++;
+            return word;
+        }
+
+        private NominalType ReadType()
+        {
+            NominalType type = ReadSingleType();
+            while (Take("|")) type = new NominalType("Union", type, ReadSingleType());
+            return type;
+        }
+
+        private NominalType ReadSingleType()
+        {
+            if (Take("("))
+            {
+                NominalType element = ReadType();
+                if (!element.Scalar) throw Error("TYPE", "fixed homogeneous tuple requires Copy scalar elements");
+                int arity = 1;
+                while (Take(","))
+                {
+                    if (++arity > 64 || ReadType() != element)
+                        throw Error("TYPE", "fixed homogeneous tuple has inconsistent elements or exceeds arity quota");
+                }
+                Expect(")");
+                if (arity < 2) throw Error("TYPE", "tuple type requires at least two elements");
+                fixedTupleArities.Add(arity);
+                return new NominalType("Tuple", element, Arity: arity);
+            }
+            if (Take("int")) return Int;
+            if (Take("bool")) return Bool;
+            if (Take("void")) return Void;
+            if (Take("String") || Take("string")) return Text;
+            if (Take("Error")) return ErrorValue;
+            if (Take("IoError")) return IoErrorValue;
+            if (Take("RequestError")) return RequestErrorType;
+            if (Take("Bytes")) return BytesType;
+            if (Take("NioListener")) return NioListener;
+            if (Take("NioConnection")) return NioConnection;
+            if (Take("NioReader")) return NioReader;
+            if (Take("NioWriter")) return NioWriter;
+            if (TryReadHttpClientType(out NominalType clientType)) return clientType;
+            if (TryReadProcessType(out NominalType processType)) return processType;
+            if (Take("ActorRef"))
+            {
+                Expect("<"); string actor = NominalName(); Expect(">");
+                if (!localActors.ContainsKey(actor)) throw Error("ACTOR", "unknown typed actor reference " + actor);
+                return LocalActorReference(actor);
+            }
+            if (Current.Text is "Array" or "Option" or "Result" or "Future" or "TaskFuture" or "ActorMail" or "UnaryRequest" or "Channel" or "TryWriteResult")
+            {
+                string generic = Current.Text;
+                index++;
+                Expect("<");
+                NominalType first = ReadType();
+                NominalType? second = null;
+                if (generic == "Result")
+                {
+                    Expect(",");
+                    second = ReadType();
+                }
+                Expect(">");
+                return new NominalType(generic, first, second);
+            }
+            if (Current.Text is "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "HttpRequest")
+            {
+                string native = Current.Text;
+                index++;
+                return new NominalType(native);
+            }
+            if (Take("Shared"))
+            {
+                Expect("<");
+                string target = NominalName();
+                Expect(">");
+                return new NominalType("Shared", new NominalType(target));
+            }
+            return new NominalType(NominalName());
+        }
+
+        private string NominalName()
+        {
+            string name = Name();
+            if (!Take(".")) return currentScope.Canonical(name);
+            if (!currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) ||
+                imported.Import.Kind != "module")
+                throw Error("IMPORT", "qualified nominal name requires a declared module import");
+            return sourceByIdentity[imported.TargetIdentity].Canonical(Name());
+        }
+
+        private string TypeCode(NominalType type) => type switch
+        {
+            { Name: "int", Argument: null } => "long",
+            { Name: "bool", Argument: null } => "bool",
+            { Name: "void", Argument: null } => "void",
+            { Name: "String", Argument: null } => "string",
+            { Name: "Error", Argument: null } => "Ores.Net.Runtime.GuestError",
+            { Name: "IoError", Argument: null } => "Ores.Net.Runtime.Http.SourceIoError",
+            { Name: "RequestError" } => "SourceRequestError",
+            { Name: var name } when name.StartsWith("ActorRef:", StringComparison.Ordinal) =>
+                IsStageActor(name["ActorRef:".Length..]) ? "SourceStageActorRef" : "SourceLocalActorRef",
+            { Name: "UnaryRequest", Argument: { } payload } => $"IGuestUnaryRequest<{TypeCode(payload)}>",
+            { Name: "ActorPipeGraph" } => "SourceActorPipeGraph",
+            { Name: "Stream", Argument: { } payload } => $"SourcePullStream<{TypeCode(payload)}>",
+            { Name: "Observable", Argument: { } payload } => $"SourceObservable<{TypeCode(payload)}>",
+            { Name: "Flow", Argument: { } payload } => $"SourceFlow<{TypeCode(payload)}>",
+            { Name: "FlowSubscription", Argument: { } payload } => $"SourceFlowSubscription<{TypeCode(payload)}>",
+            { Name: "Bytes" } => "SourceBytes",
+            { Name: "NioListener" } => "SourceNioListener",
+            { Name: "NioConnection" } => "SourceNioConnection",
+            { Name: "NioReader" } => "SourceNioReader",
+            { Name: "NioWriter" } => "SourceNioWriter",
+            { Name: "NioSplit" } => "SourceNioSplit",
+            { Name: "SourceClientResponse" } => "SourceClientResponse",
+            { Name: "SourceClientBody" } => "SourceClientBody",
+            { Name: "SourceTextTail" } => "SourceTextTail",
+            { Name: "SourceSqliteConnection" } => "SourceSqliteConnection",
+            { Name: "SourceSqliteStatement" } => "SourceSqliteStatement",
+            { Name: "DbError" } => "SourceDbError",
+            { Name: "SelectPlan" } => "SourceSelectPlan",
+            { Name: "SelectResult" } => "GuestSelectResult",
+            { Name: "Shared", Argument: { } target } => $"SharedIdentity<{TypeIdentifier(target.Name)}>",
+            { Name: "Array", Argument: { } element } => $"GuestArray<{TypeCode(element)}>",
+            { Name: "Tuple", Argument: { } element, Arity: > 0 } =>
+                $"GuestTuple{type.Arity}<{TypeCode(element)}>",
+            { Name: "Option", Argument: { } element } => $"GuestOption<{TypeCode(element)}>",
+            { Name: "Result", Argument: { } success, Error: { } failure } =>
+                $"GuestResult<{(success.Void ? "GuestUnit" : TypeCode(success))}, {TypeCode(failure)}>",
+            { Name: "Future", Argument: { } payload } => payload.Void
+                ? "System.Threading.Tasks.Task" : $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>",
+            { Name: "TaskFuture", Argument: { } payload } => $"SourceTaskHandle<{TypeCode(payload)}>",
+            { Name: "TryWriteResult", Argument: { } payload } => $"SourceTryWriteResult<{TypeCode(payload)}>",
+            { Name: "Channel", Argument: { } payload } => $"SourceChannel<{TypeCode(payload)}>",
+            { Name: "HttpExchange" } => "SourceHttpExchange",
+            { Name: "HttpHandler" } => "SourceHttpHandler",
+            { Name: "HttpServer" } => "SourceHttpListener",
+            { Name: "HttpResponse" } => "ActorHttpResponse",
+            { Name: "ActorMail" } when InStageActor => "SourceStageMail",
+            { Name: "ActorMail", Argument: { Name: "HttpRequest" } } => "SourceUnaryHttpMail",
+            { Name: "HttpRequest" } => "SourceUnaryHttpRequest",
+            { Name: "ActorMail", Argument: { Name: "String" } } or { Name: "HttpTicket" } => "SourceHttpMail",
+            { Name: "ActorMail" } => "SourceLocalActorMail",
+            _ => TypeIdentifier(type.Name)
+        };
+
+        private void ValidateType(NominalType type, bool allowVoid = false)
+        {
+            if (IsStreamType(type)) { if (type.Argument is { } payload) ValidateType(payload); usesProcessIo = true; return; }
+            if (type.Channel || type.Name == "TryWriteResult") { ValidateType(type.Argument!); usesProcessIo = true; return; }
+            if (type.Copy || type == ErrorValue || allowVoid && type.Void) return;
+            if (type == IoErrorValue)
+            {
+                usesProcessIo = true;
+                return;
+            }
+            if (type == RequestErrorType || type.Name == "ActorMail" || type.Name == "UnaryRequest" || type.Name == "Union")
+            {
+                if (type == RequestErrorType) { usesLocalActors = true; return; }
+                if (type.Name == "ActorMail" && (type.Argument == Text || type.Argument?.Name == "HttpRequest")) { usesHttp = true; return; }
+                ValidateType(type.Argument!);
+                if (type.Name == "Union") ValidateType(type.Error!);
+                return;
+            }
+            if (type == BytesType) { usesBytes = true; return; }
+            if (IsNioType(type)) { usesNetwork = true; usesProcessIo = true; return; }
+            if (IsHttpClientType(type)) { usesOutboundHttp = true; usesProcessIo = true; return; }
+            if (IsProcessNativeType(type)) { usesProcessIo = true; return; }
+            if (type.Name is "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "HttpRequest" or "HttpTicket")
+            {
+                usesHttp = true;
+                return;
+            }
+            if (type.Name == "ActorMail" && (type.Argument == Text || type.Argument?.Name == "HttpRequest"))
+            {
+                usesHttp = true;
+                return;
+            }
+            if (type.Future)
+            {
+                ValidateType(type.Argument!, allowVoid: true);
+                return;
+            }
+            if (type.Array || type.Option || type.Result)
+            {
+                ValidateType(type.Argument!, allowVoid: type.Result);
+                if (type.Result) ValidateType(type.Error!);
+                return;
+            }
+            NominalType nominal = type.Shared ? type.Argument! : type;
+            if (nominal.Argument is not null || !classes.TryGetValue(nominal.Name, out Class? declaration))
+                throw Error("TYPE", "unknown nominal type " + nominal.Name);
+            if (declaration.ActorState)
+                throw Error("STATE", "sealed actor state is accessible only under handle_state");
+            if (declaration.Unit != currentScope.Unit.Identity && !declaration.Public)
+                throw Error("VISIBILITY", "private imported nominal type " + nominal.Name);
+        }
+
+        private string ReadTextLiteral()
+        {
+            if (!Current.Text.StartsWith('"'))
+                throw Error("TEXT", "expected a quoted String literal");
+            try
+            {
+                var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(Current.Text));
+                if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+                    throw Error("TEXT", "invalid String literal");
+                string literal = reader.GetString()!;
+                index++;
+                return "\"" + JsonEncodedText.Encode(literal) + "\"";
+            }
+            catch (JsonException)
+            {
+                throw Error("TEXT", "invalid String escape");
+            }
+        }
+
+        private string FieldDefault(NominalType type)
+        {
+            if (type.Channel)
+            {
+                if (ReadType() != type) throw Error("INIT", "channel field initializer type mismatch");
+                Expect("."); Expect("bounded"); Expect("(");
+                if (!ReadInteger(false, out string? capacity) ||
+                    !long.TryParse(capacity!.TrimEnd('L'), NumberStyles.None, CultureInfo.InvariantCulture, out long count) ||
+                    count is < 1 or > 65536)
+                    throw Error("INIT", "channel field capacity requires a bounded positive integer literal");
+                Expect(")");
+                return $"SourceHttpEnvironment.CreateChannel<{TypeCode(type.Argument!)}>({capacity})";
+            }
+            if (type.Array && Take("new"))
+            {
+                NominalType allocated = ReadType();
+                if (allocated != type) throw Error("INIT", "array field initializer type mismatch");
+                Expect("("); Expect(")");
+                return $"new {TypeCode(type)}()";
+            }
+            if (type == Text) return ReadTextLiteral();
+            if (type.Array)
+            {
+                Expect("new");
+                if (ReadType() != type) throw Error("TYPE", "array field initializer type differs");
+                Expect("("); Expect(")");
+                return $"new {TypeCode(type)}()";
+            }
+            if (type == Bool)
+            {
+                if (Take("true")) return "true";
+                if (Take("false")) return "false";
+                throw Error("TYPE", "bool field default must be bool");
+            }
+            bool negative = Take("-");
+            if (type != Int || !ReadInteger(negative, out string? value))
+                throw Error("INIT", "immutable field default requires a scalar literal");
+            return value!;
+        }
+
+        private bool ReadInteger(bool negative, out string? result)
+        {
+            string raw = Current.Text.Replace("_", "", StringComparison.Ordinal);
+            if (raw.Length != 0 && raw.All(char.IsAsciiDigit) &&
+                long.TryParse((negative ? "-" : "") + raw, NumberStyles.AllowLeadingSign,
+                    CultureInfo.InvariantCulture, out long number))
+            {
+                index++;
+                result = number == long.MinValue
+                    ? "long.MinValue"
+                    : number.ToString(CultureInfo.InvariantCulture) + "L";
+                return true;
+            }
+            result = null;
+            return false;
+        }
+
+        private void ReadClass(bool isPublic)
+        {
+            Expect("class");
+            string name = currentScope.Canonical(Name());
+            var owner = new Class(name, currentScope.Unit.Identity, isPublic);
+            if (!classes.TryAdd(name, owner)) throw Error("DUPLICATE", "class " + name);
+            if (Take("implements"))
+            {
+                do { owner.Interfaces.Add(ReadType()); } while (Take(","));
+            }
+            Expect("as");
+            while (!Take("end"))
+            {
+                bool publicMember = Take("pub");
+                if (!publicMember) Take("private");
+                bool fixedField = Take("val") || Take("final") || Take("const");
+                bool mutableField = !fixedField && Take("let");
+                if (fixedField || mutableField)
+                {
+                    bool mutableAccess = Take("mut");
+                    NominalType type = ReadType();
+                    string fieldName = Name();
+                    string? initial = Take("=") ? FieldDefault(type) : null;
+                    Expect(";");
+                    if (owner.Fields.Any(field => field.Name == fieldName) || owner.Methods.ContainsKey(fieldName))
+                        throw Error("DUPLICATE", "field " + fieldName);
+                    owner.Fields.Add(new Field(fieldName, type, publicMember, mutableField, mutableAccess || mutableField && type.Owned, initial));
+                    continue;
+                }
+                if (Current.Text == "constructor")
+                {
+                    Method constructor = ReadMethod(owner.Name, publicMember, constructor: true);
+                    if (owner.Constructors.Any(existing => existing.Parameters.Count == constructor.Parameters.Count))
+                        throw Error("OVERLOAD", "same-arity constructor overloads require type-directed resolution");
+                    owner.Constructors.Add(constructor);
+                    continue;
+                }
+                bool suspendsMember = Take("susp") || Take("suspends") || Take("async");
+                bool staticMember = Take("static");
+                if (staticMember) Expect("fnc");
+                else Take("mtd");
+                Method member = ReadMethod(owner.Name, publicMember, staticMethod: staticMember, suspend: suspendsMember);
+                if (owner.Fields.Any(field => field.Name == member.Name))
+                    throw Error("DUPLICATE", "member " + member.Name);
+                if (!owner.Methods.TryGetValue(member.Name, out List<Method>? overloads))
+                    owner.Methods.Add(member.Name, overloads = []);
+                if (overloads.Any(existing => existing.Parameters.Count == member.Parameters.Count))
+                    throw Error("OVERLOAD", "same-arity overloads require type-directed resolution");
+                overloads.Add(member);
+            }
+        }
+
+        private Method ReadMethod(string? owner, bool isPublic, bool routine = false,
+            bool constructor = false, bool staticMethod = false, bool suspend = false,
+            string? actorKey = null, bool signatureOnly = false, bool actorHook = false)
+        {
+            string name;
+            if (constructor) { Expect("constructor"); name = "constructor"; }
+            else name = Name();
+            Expect("(");
+            bool mutableReceiver = constructor;
+            bool receiverOnly = false;
+            if (owner is not null && !constructor && !staticMethod && (Current.Text == "self" ||
+                Current.Text == "mut" && index + 1 < tokens.Count && tokens[index + 1].Text == "self"))
+            {
+                mutableReceiver = Take("mut");
+                Expect("self");
+                if (Take(")"))
+                {
+                    // Both the receiver-then-formals and unified receiver
+                    // forms resolve to the same typed callable.
+                    receiverOnly = !Take("(");
+                }
+                else Expect(",");
+            }
+            var parameters = new List<Parameter>();
+            if (!receiverOnly && !Take(")"))
+            {
+                do
+                {
+                    bool take = Take("take!");
+                    bool borrow = !take && Take("borrow!");
+                    bool mutable = Take("mut");
+                    NominalType type = ReadType();
+                    if (Take("mut")) mutable = true;
+                    if (mutable && (type.Scalar || type.Shared))
+                        throw Error("BORROW", "mutable loan requires an exclusively owned mutable referent");
+                    if (type.Copy && (take || borrow))
+                        throw Error("BORROW", "scalar formals take value copies");
+                    string parameterName = Name();
+                    if (parameters.Any(parameter => parameter.Name == parameterName))
+                        throw Error("DUPLICATE", "parameter " + parameterName);
+                    parameters.Add(new Parameter(parameterName, type,
+                        type.Copy ? ParameterMode.Value : take ? ParameterMode.Take :
+                            mutable ? ParameterMode.MutBorrow : ParameterMode.Borrow));
+                } while (Take(","));
+                Expect(")");
+            }
+            NominalType result = Void;
+            if (!constructor && !(actorHook && name == "init" && Current.Text is "using" or "{"))
+            {
+                if (!Take(":")) Expect("->");
+                result = ReadType();
+            }
+            bool stateRead = false, stateWrite = false;
+            if (Take("using"))
+            {
+                if (actorKey is null) throw Error("STATE", "state authority requires a declared actor hook");
+                do
+                {
+                    Expect("state"); Expect(".");
+                    if (Take("read")) stateRead = true;
+                    else if (Take("write")) stateWrite = true;
+                    else throw Error("STATE", "unknown actor state effect");
+                } while (Take(","));
+            }
+            if (signatureOnly)
+            {
+                Expect(";");
+                return new Method(name, currentScope.Unit.Identity, owner, isPublic, mutableReceiver, routine,
+                    result, parameters, index, index, Suspend: suspend, SignatureOnly: true, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
+            }
+            if (!constructor && Take("->"))
+            {
+                int expressionStart = index;
+                while (Current.Text != ";")
+                {
+                    if (Current.Text.Length == 0)
+                        throw Error("SYNTAX", "unterminated expression body");
+                    index++;
+                }
+                int expressionEnd = index;
+                Expect(";");
+                return new Method(name, currentScope.Unit.Identity, owner, isPublic, mutableReceiver, routine,
+                    result, parameters, expressionStart, expressionEnd, Static: staticMethod, ExpressionBody: true,
+                    Suspend: suspend, ActorKey: actorKey, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
+            }
+            Expect("{");
+            int start = index;
+            int nested = 1;
+            while (nested != 0)
+            {
+                if (Current.Text.Length == 0) throw Error("SYNTAX", "unterminated callable body");
+                if (Take("{"))
+                {
+                    if (++nested > MaxDepth) throw Error("LIMIT", "body nesting");
+                }
+                else if (Take("}")) nested--;
+                else index++;
+            }
+            return new Method(name, currentScope.Unit.Identity, owner, isPublic, mutableReceiver, routine,
+                result, parameters, start, index - 1, Constructor: constructor, Static: staticMethod,
+                Suspend: suspend, ActorKey: actorKey, ActorHook: actorHook, StateRead: stateRead, StateWrite: stateWrite);
+        }
+
+        private readonly HashSet<Method> parksForOutput = [];
+
+        // Discover ordinary-call runtime parking transitively before emitting
+        // method signatures. Direct module calls are resolved to their source
+        // unit; instance calls conservatively include matching member
+        // declarations until the normal typed call resolver selects one.
+        private void DiscoverOutputParking()
+        {
+            if (!UsesSourceRuntime) return;
+            Method[] functionsAndMethods = functions.Values
+                .Concat(classes.Values.SelectMany(owner => owner.Methods.Values.SelectMany(overloads => overloads)))
+                .Concat(classes.Values.SelectMany(owner => owner.Constructors))
+                .Concat(httpActors.Values.SelectMany(actor => actor.Helpers.Values.Append(actor.Receive)
+                    .Concat(actor.OnStart is { } hook ? [hook] : Array.Empty<Method>())))
+                .Where(declaration => !declaration.SignatureOnly).ToArray();
+            IEnumerable<Method> ResolveCandidates(Method declaration, int at)
+            {
+                SourceScope scope = sourceByIdentity[declaration.Unit];
+                string symbol = scope.Tokens[at].Text;
+                if (at > declaration.BodyStart && scope.Tokens[at - 1].Text == ".")
+                {
+                    string receiver = at >= 2 ? scope.Tokens[at - 2].Text : "";
+                    if (scope.Imports.TryGetValue(receiver, out var imported) && imported.Import.Kind == "module")
+                    {
+                        SourceScope target = sourceByIdentity[imported.TargetIdentity];
+                        if (functions.TryGetValue(target.Canonical(symbol), out Method? importedFunction))
+                            return [importedFunction];
+                        return [];
+                    }
+                    if (declaration.Owner is { } ownerName && classes.TryGetValue(ownerName, out Class? owner))
+                    {
+                        if (receiver == "self")
+                            return owner.Methods.TryGetValue(symbol, out List<Method>? own) ? own : [];
+                        if (at >= 4 && scope.Tokens[at - 3].Text == "." && scope.Tokens[at - 4].Text == "self" &&
+                            owner.Fields.Find(field => field.Name == receiver) is { } field)
+                            return classes.TryGetValue(field.Type.Name, out Class? fieldOwner) &&
+                                fieldOwner.Methods.TryGetValue(symbol, out List<Method>? members) ? members : [];
+                    }
+                    if (declaration.Parameters.FirstOrDefault(parameter => parameter.Name == receiver) is { } formal)
+                        return classes.TryGetValue(formal.Type.Name, out Class? formalOwner) &&
+                            formalOwner.Methods.TryGetValue(symbol, out List<Method>? members) ? members : [];
+                    return functionsAndMethods.Where(candidate => candidate.Owner is not null &&
+                            candidate.Name == symbol && (candidate.Unit == declaration.Unit ||
+                                scope.Imports.Values.Any(imported => imported.TargetIdentity == candidate.Unit)))
+                        .Concat(declaration.ActorKey is { } key && httpActors[key].Helpers.TryGetValue(symbol, out Method? helper)
+                            ? [helper] : Array.Empty<Method>());
+                }
+                if (functions.TryGetValue(scope.Canonical(symbol), out Method? local)) return [local];
+                if (scope.Imports.TryGetValue(symbol, out var importedFunctionBinding) &&
+                    importedFunctionBinding.Import.Kind == "fnc")
+                {
+                    SourceScope target = sourceByIdentity[importedFunctionBinding.TargetIdentity];
+                    if (functions.TryGetValue(target.Canonical(importedFunctionBinding.Import.ExportedName ??
+                        importedFunctionBinding.Import.Name), out Method? importedFunction)) return [importedFunction];
+                }
+                return [];
+            }
+
+            bool changed;
+            do
+            {
+                changed = false;
+                foreach (Method declaration in functionsAndMethods)
+                {
+                    if (parksForOutput.Contains(declaration)) continue;
+                    SourceScope scope = sourceByIdentity[declaration.Unit];
+                    for (int at = declaration.BodyStart; at < declaration.BodyEnd - 1; at++)
+                    {
+                        bool directOutput = scope.Tokens[at].Text == "stdio" &&
+                            !scope.Imports.ContainsKey("stdio") && scope.Tokens[at + 1].Text == "." &&
+                            scope.Tokens[at + 2].Text is "println" or "log" or "out" or "err" or "meta";
+                        bool targetParks = scope.Tokens[at + 1].Text == "(" &&
+                            ResolveCandidates(declaration, at).Any(parksForOutput.Contains);
+                        if (!directOutput && !targetParks) continue;
+                        changed |= parksForOutput.Add(declaration);
+                        break;
+                    }
+                }
+            } while (changed);
+            foreach (HttpActor actor in httpActors.Values)
+            {
+                if (actor.OnStart is { } hook && parksForOutput.Contains(hook))
+                    throw Error("EFFECT", "on_start output parking requires a lifecycle continuation");
+                if (!parksForOutput.Contains(actor.Receive) && !actor.Helpers.Values.Any(parksForOutput.Contains))
+                    continue;
+                if (actor.Unary) throw Error("EFFECT", "typed unary output requires a unary continuation");
+                actor.GeneralAsync = true;
+            }
+            if (parksForOutput.Any(declaration => declaration.Constructor))
+                throw Error("EFFECT", "constructor output requires initialization continuation authority");
+        }
+
+        private string ContextMailCode() => method!.ActorKey is not null
+            ? CurrentActorMail().Code : parksForOutput.Contains(method) ? "__source_mail" : "null";
+
+        private void ReadDeclarations(bool allowLibrary)
+        {
+            foreach (SourceScope scope in sourceScopes)
+            {
+                SwitchScope(scope);
+                if (Current.Text is "namespace" or "use")
+                    SkipHeaderDeclaration();
+                int importCount = 0;
+                while (Current.Text == "import")
+                {
+                    SkipHeaderDeclaration();
+                    importCount++;
+                }
+                if (importCount != scope.Unit.Imports.Count)
+                    throw Error("IMPORT", "source header does not match resolved import graph");
+
+                bool module = false;
+                if (Current.Text == "define")
+                {
+                    int start = index;
+                    index++;
+                    bool publicModule = Take("pub");
+                    if (Take("module"))
+                    {
+                        module = true;
+                        scope.ModuleName = Name();
+                        scope.PublicModule = publicModule;
+                        Expect("as");
+                    }
+                    else index = start;
+                }
+                while (Current.Text.Length != 0 && (!module || Current.Text != "end"))
+                {
+                    bool isPublic = Take("pub");
+                    if (Take("define"))
+                    {
+                        if (!isPublic) isPublic = Take("pub");
+                        if (Current.Text is "actor" or "isolated" or "shared" or "serial" or "unary")
+                        {
+                            if (IsLocalActorDeclaration()) ReadLocalActor(isPublic);
+                            else ReadHttpActor();
+                        }
+                        else if (Take("interface")) ReadInterface(isPublic);
+                        else ReadClass(isPublic);
+                    }
+                    else
+                    {
+                        bool suspend = Take("susp") || Take("suspends") || Take("async");
+                        bool routine = Take("routine");
+                        if (!routine) Expect("fnc");
+                        Method declaration = ReadMethod(null, isPublic, routine, suspend: suspend);
+                        if (!functions.TryAdd(scope.Canonical(declaration.Name), declaration))
+                            throw Error("DUPLICATE", "function " + declaration.Name);
+                    }
+                }
+                if (module) Expect("end");
+                if (Current.Text.Length != 0)
+                    throw Error("SYNTAX", "trailing source after module");
+            }
+            foreach (SourceScope scope in sourceScopes)
+            {
+                SwitchScope(scope);
+                foreach (ResolvedSourceImport resolved in scope.Unit.Imports)
+                {
+                    SourceImport import = resolved.Import;
+                    SourceScope target = sourceByIdentity[resolved.TargetIdentity];
+                    string exported = import.ExportedName ?? import.Name;
+                    if (import.Kind == "module")
+                    {
+                        if (target.ModuleName != exported || import.Package && !target.PublicModule)
+                            throw Error("IMPORT", "import does not select the declared public module " + exported);
+                    }
+                    else if (import.Kind == "fnc")
+                    {
+                        if (!functions.TryGetValue(target.Canonical(exported), out Method? function) || !function.Public)
+                            throw Error("VISIBILITY", "import does not select a public function " + exported);
+                    }
+                    else throw Error("IMPORT", "unsupported nominal import selector " + import.Kind);
+                }
+            }
+            foreach (Class owner in classes.Values)
+            {
+                SwitchScope(sourceByIdentity[owner.Unit]);
+                foreach (Field field in owner.Fields)
+                    ValidateType(field.Type);
+                foreach (Method member in owner.Methods.Values.SelectMany(overloads => overloads))
+                    ValidateSignature(member);
+                foreach (Method constructor in owner.Constructors)
+                    ValidateSignature(constructor);
+                foreach (NominalType implemented in owner.Interfaces)
+                {
+                    ValidateType(implemented);
+                    if (implemented.Name == "UnaryRequest") continue;
+                    if (!classes.TryGetValue(implemented.Name, out Class? contract) || !contract.Interface)
+                        throw Error("TYPE", "implements requires nominal interface");
+                    foreach (Method required in contract.Methods.Values.SelectMany(overloads => overloads))
+                    {
+                        if (!owner.Methods.TryGetValue(required.Name, out List<Method>? candidates) ||
+                            !candidates.Any(candidate => candidate.Public && !candidate.Static &&
+                                candidate.Result == required.Result && candidate.MutableReceiver == required.MutableReceiver &&
+                                candidate.Parameters.Select(parameter => (parameter.Type, parameter.Mode))
+                                    .SequenceEqual(required.Parameters.Select(parameter => (parameter.Type, parameter.Mode)))))
+                            throw Error("TYPE", "missing conforming interface method " + required.Name);
+                    }
+                }
+            }
+            foreach (Method function in functions.Values)
+            {
+                SwitchScope(sourceByIdentity[function.Unit]);
+                ValidateSignature(function);
+            }
+            foreach (HttpActor actor in httpActors.Values)
+            {
+                SwitchScope(sourceByIdentity[actor.Receive.Unit]);
+                ValidateSignature(actor.Receive);
+                if (actor.OnStart is { } hook) ValidateSignature(hook);
+                foreach (Method helper in actor.Helpers.Values) ValidateSignature(helper);
+            }
+            foreach (LocalActor actor in localActors.Values)
+            {
+                SwitchScope(sourceByIdentity[actor.Receive.Unit]);
+                if (actor.StageInput is { } input)
+                {
+                    ValidateActorTransfer(input);
+                    ValidateActorTransfer(actor.StageOutput!);
+                }
+                foreach (var contract in actor.Contracts)
+                {
+                    ValidateActorTransfer(contract.Key);
+                    ValidateActorTransfer(contract.Value);
+                }
+                ValidateSignature(actor.Receive);
+                if (actor.Init is { } init) ValidateSignature(init);
+                if (actor.TearDown is { } teardown) ValidateSignature(teardown);
+                foreach (Method helper in actor.Helpers.Values) ValidateSignature(helper);
+            }
+            SwitchScope(entryScope);
+            if (!functions.TryGetValue(entryScope.Canonical("main"), out Method? main))
+            {
+                if (!allowLibrary) throw Error("ENTRY", "expected main(): int or void");
+            }
+            else if (main.Result != Int && main.Result != Void || main.Parameters.Count != 0)
+                throw Error("ENTRY", "expected main(): int or void");
+        }
+
+        private void SkipHeaderDeclaration()
+        {
+            while (!Take(";"))
+            {
+                if (Current.Text.Length == 0)
+                    throw Error("IMPORT", "unterminated source header");
+                index++;
+            }
+        }
+
+        private void ValidateSignature(Method declaration)
+        {
+            ValidateType(declaration.Result, allowVoid: true);
+            foreach (Parameter parameter in declaration.Parameters)
+                ValidateType(parameter.Type);
+        }
+
+        private bool Frozen(Class owner) =>
+            owner.Fields.All(field => !field.Rebind && !field.Writable && (field.Type.Scalar || field.Type.Shared)) &&
+            owner.Methods.Values.SelectMany(overloads => overloads).All(method => !method.MutableReceiver);
+
+        private void Line(int indentation, string text) =>
+            output.Append(' ', indentation * 4).AppendLine(text);
+
+        internal string Emit(bool allowLibrary = false)
+        {
+            ReadDeclarations(allowLibrary);
+            usesNetwork |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "network" or "NioListener" or "NioConnection" or "NioReader" or "NioWriter"));
+            usesBytes |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "Bytes"));
+            usesProcessIo |= usesNetwork;
+            usesOutboundHttp |= sourceScopes.Any(scope => scope.Imports.Values.Any(imported => imported.TargetIdentity == HttpClientModule));
+            usesProcessIo |= usesOutboundHttp;
+            usesTasks |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "task"));
+            usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "readch" or "writech" or "Channel" or "sleep_async") ||
+                Enumerable.Range(0, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "stdio" &&
+                    scope.Tokens[at + 1].Text == "." && scope.Tokens[at + 2].Text is "in" or "out" or "err" or "meta") ||
+                scope.Imports.Values.Any(imported => IsProcessModule(imported.TargetIdentity) || IsStreamModule(imported.TargetIdentity)));
+            DiscoverOutputParking();
+            Line(0, "// Generated from checked Atto nominal ownership and types.");
+            Line(0, "#nullable enable");
+            Line(0, "using System;");
+            Line(0, "using System.Text;");
+            Line(0, "using System.Collections.Generic;");
+            Line(0, "using System.Threading.Tasks;");
+            if (UsesSourceRuntime || usesBytes)
+            {
+                Line(0, "using Ores.Net.Runtime;");
+                Line(0, "using Ores.Net.Runtime.Http;");
+            }
+            Line(0, "namespace Oreslang.Generated;");
+            EmitCoreTypes();
+            if (usesProcessIo) EmitChannelCoreTypes();
+            if (usesOutboundHttp) EmitHttpClientCoreTypes();
+            if (usesBytes) EmitBytesCoreTypes();
+            if (usesNetwork) EmitTcpTaskCoreTypes();
+            Line(0, "internal sealed class SharedIdentity<T> where T : class");
+            Line(0, "{");
+            Line(1, "private readonly T payload;");
+            Line(1, "internal SharedIdentity(T payload) => this.payload = payload;");
+            Line(0, "}");
+            Line(0, "internal static class OwnedMove");
+            Line(0, "{");
+            Line(1, "internal static T Take<T>(ref T source) where T : class");
+            Line(1, "{");
+            Line(2, "T value = source;");
+            Line(2, "source = null!;");
+            Line(2, "return value;");
+            Line(1, "}");
+            Line(0, "}");
+            foreach (Class owner in classes.Values)
+                EmitClass(owner);
+            Line(0, "internal static class NominalProgram");
+            Line(0, "{");
+            if (functions.TryGetValue(entryScope.Canonical("main"), out Method? entry))
+            {
+                string entryCall = FunctionIdentifier(entryScope.Canonical("main")) + "()";
+                if (entry.Suspend || parksForOutput.Contains(entry))
+                {
+                    if (!UsesSourceRuntime)
+                        throw Error("ENTRY", "suspended nominal root requires an admitted source runtime");
+                    string invocation = CallableCode(entry) + (parksForOutput.Contains(entry) ? "(null)" : "()");
+                    if (usesProcessIo)
+                    {
+                        string processEntry = entry.Result.Void
+                            ? $"async () => {{ await {invocation}; return 0L; }}" : $"() => {invocation}";
+                        Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")}{(usesNetwork ? ", tcpNetwork: true" : "")});");
+                    }
+                    else if (entry.Result.Void)
+                        Line(1, $"public static async Task<long> RunAsync() {{ await SourceHttpEnvironment.RunAsync(() => {invocation}); return 0L; }}");
+                    else
+                        Line(1, $"public static async Task<long> RunAsync() {{ long result = 0; await SourceHttpEnvironment.RunAsync(async () => {{ result = await {invocation}; }}); return result; }}");
+                }
+                else if (usesProcessIo)
+                {
+                    // An immediate hosted operation may appear in a non-
+                    // suspending root. It still needs root-owned capabilities.
+                    string processEntry = entry.Result.Void
+                        ? $"() => {{ {entryCall}; return Task.FromResult(0L); }}" : $"() => Task.FromResult({entryCall})";
+                    Line(1, $"public static async Task<long> RunAsync() => await SourceHttpEnvironment.RunProcessAsync({processEntry}{(usesOutboundHttp ? ", outboundHttp: true" : "")}{(usesNetwork ? ", tcpNetwork: true" : "")});");
+                }
+                else if (entry.Result == Void)
+                    Line(1, $"public static long Run() {{ {entryCall}; return 0L; }}");
+                else Line(1, $"public static long Run() => {entryCall};");
+            }
+            foreach (Method function in functions.Values)
+                EmitMethod(function);
+            foreach (HttpActor actor in httpActors.Values)
+            {
+                if (actor.OnStart is { } hook) EmitMethod(hook);
+                foreach (Method helper in actor.Helpers.Values) EmitMethod(helper);
+                EmitMethod(actor.Receive);
+            }
+            foreach (LocalActor actor in localActors.Values)
+            {
+                if (actor.Init is { } init) EmitMethod(init);
+                if (actor.TearDown is { } teardown) EmitMethod(teardown);
+                foreach (Method helper in actor.Helpers.Values) EmitMethod(helper);
+                EmitMethod(actor.Receive);
+                EmitLocalActorSpawner(actor);
+            }
+            if (usesHttp) EmitActorBindings();
+            Line(0, "}");
+            EmitFixedTuples();
+            return output.ToString();
+        }
+
+        private readonly HashSet<int> fixedTupleArities = [];
+
+        // Fixed homogeneous Copy products have statically shaped value
+        // storage. A dynamic projection evaluates its signed index once and
+        // traps on a miss; it never treats the product as a heap Array.
+        private void EmitFixedTuples()
+        {
+            foreach (int arity in fixedTupleArities.Order())
+            {
+                string name = $"GuestTuple{arity}";
+                Line(0, $"internal readonly struct {name}<T>");
+                Line(0, "{");
+                for (int i = 0; i < arity; i++)
+                    Line(1, $"private readonly T slot{i};");
+                string parameters = string.Join(", ", Enumerable.Range(0, arity).Select(i => $"T item{i}"));
+                Line(1, $"internal {name}({parameters})");
+                Line(1, "{");
+                for (int i = 0; i < arity; i++)
+                    Line(2, $"slot{i} = item{i};");
+                Line(1, "}");
+                Line(1, "internal T Get(long index) => index switch");
+                Line(1, "{");
+                for (int i = 0; i < arity; i++)
+                    Line(2, $"{i}L => slot{i},");
+                Line(2, "_ => throw new IndexOutOfRangeException(\"tuple index out of bounds\")");
+                Line(1, "};");
+                Line(0, "}");
+            }
+        }
+
+        private void EmitCoreTypes()
+        {
+            output.AppendLine("""
+                internal static class GuestShift
+                {
+                    internal static int Count(long value) => value is >= 0 and <= 63
+                        ? (int)value : throw new ArgumentOutOfRangeException(nameof(value));
+                }
+
+                internal sealed class GuestArray<T>
+                {
+                    private readonly List<T> items = new();
+                    internal long Size => items.Count;
+                    internal T Get(long index) => items[checked((int)index)];
+                    internal GuestOption<T> GetCopy(long index) => index >= 0 && index < items.Count
+                        ? GuestOption<T>.Some(items[(int)index]) : GuestOption<T>.None();
+                    internal void Add(T value) => items.Add(value);
+                    internal void Set(long index, T value) => items[checked((int)index)] = value;
+                    internal GuestOption<T> Pop()
+                    {
+                        if (items.Count == 0) return GuestOption<T>.None();
+                        int last = items.Count - 1;
+                        T value = items[last];
+                        items.RemoveAt(last);
+                        return GuestOption<T>.Some(value);
+                    }
+                    internal IEnumerable<T> Entries => items;
+                    internal static GuestArray<T> Of(params T[] values)
+                    {
+                        var result = new GuestArray<T>();
+                        foreach (T value in values) result.Add(value);
+                        return result;
+                    }
+                }
+
+                internal sealed class GuestOption<T>
+                {
+                    private bool present;
+                    private T value;
+                    private GuestOption(bool present, T value)
+                    {
+                        this.present = present;
+                        this.value = value;
+                    }
+                    internal static GuestOption<T> Some(T value) => new(true, value);
+                    internal static GuestOption<T> None() => new(false, default!);
+                    internal bool IsNone() => !present;
+                    internal bool IsSome() => present;
+                    internal T UnwrapOr(T fallback) => present ? Unwrap() : fallback;
+                    internal T Unwrap()
+                    {
+                        if (!present) throw new InvalidOperationException("None");
+                        T result = value;
+                        value = default!;
+                        present = false;
+                        return result;
+                    }
+                }
+
+                internal readonly struct GuestUnit { }
+
+                internal sealed class GuestResult<T, E>
+                {
+                    private int tag;
+                    private T value;
+                    private E error;
+                    private GuestResult(int tag, T value, E error)
+                    {
+                        this.tag = tag;
+                        this.value = value;
+                        this.error = error;
+                    }
+                    internal static GuestResult<T, E> Ok(T value) => new(1, value, default!);
+                    internal static GuestResult<T, E> Err(E error) => new(2, default!, error);
+                    internal bool IsErr() => tag == 2;
+                    internal bool IsOk() => tag == 1;
+                    internal T Unwrap()
+                    {
+                        if (tag != 1) throw new InvalidOperationException("Err or consumed Result");
+                        T result = value;
+                        value = default!;
+                        tag = 0;
+                        return result;
+                    }
+                    internal E UnwrapErr()
+                    {
+                        if (tag != 2) throw new InvalidOperationException("Ok or consumed Result");
+                        E result = error;
+                        error = default!;
+                        tag = 0;
+                        return result;
+                    }
+                }
+
+                internal static class GuestText
+                {
+                    internal static GuestArray<long> Codepoints(string value)
+                    {
+                        var result = new GuestArray<long>();
+                        ReadOnlySpan<char> remaining = value.AsSpan();
+                        while (!remaining.IsEmpty)
+                        {
+                            if (Rune.DecodeFromUtf16(remaining, out Rune scalar, out int used) != System.Buffers.OperationStatus.Done)
+                                throw new ArgumentException("String contains an invalid Unicode scalar");
+                            result.Add(scalar.Value);
+                            remaining = remaining[used..];
+                        }
+                        return result;
+                    }
+                    internal static long Length(string value)
+                    {
+                        long count = 0;
+                        foreach (var scalar in value.EnumerateRunes()) count++;
+                        return count;
+                    }
+                    internal static long MonotonicNs() =>
+                        checked((long)((Int128)System.Diagnostics.Stopwatch.GetTimestamp() * 1_000_000_000 /
+                            System.Diagnostics.Stopwatch.Frequency));
+                    internal static void Print(bool value) => Console.WriteLine(value ? "true" : "false");
+                    internal static void Print(long value) => Console.WriteLine(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    internal static void Print(string value) => Console.WriteLine(value);
+                    internal static string Format(long value) => value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    internal static string Format(bool value) => value ? "true" : "false";
+                }
+
+                """);
+            if (sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "from_codepoints")))
+                output.AppendLine("""
+                    internal static class GuestUnicode
+                    {
+                        internal static GuestResult<string, Ores.Net.Runtime.GuestError> FromCodepoints(GuestArray<long> scalars)
+                        {
+                            var text = new StringBuilder();
+                            foreach (long value in scalars.Entries)
+                            {
+                                if (value < 0 || value > 0x10ffff || !Rune.IsValid((int)value))
+                                    return GuestResult<string, Ores.Net.Runtime.GuestError>.Err(Ores.Net.Runtime.GuestResults.CreateError("Invalid Unicode scalar"));
+                                text.Append(new Rune((int)value).ToString());
+                            }
+                            return GuestResult<string, Ores.Net.Runtime.GuestError>.Ok(text.ToString());
+                        }
+                    }
+                    """);
+            if (usesProcessIo)
+            {
+                EmitProcessCoreTypes();
+                EmitStreamCoreTypes();
+            }
+            if (usesLocalActors || usesTasks) EmitLocalActorCoreTypes();
+            if (sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "trap!"))) EmitTrapCoreTypes();
+        }
+
+        private void EmitClass(Class owner)
+        {
+            if (owner.Interface)
+            {
+                Line(0, $"internal interface {TypeIdentifier(owner.Name)}");
+                Line(0, "{");
+                foreach (Method member in owner.Methods.Values.SelectMany(overloads => overloads))
+                {
+                    string arguments = string.Join(", ", member.Parameters.Select(parameter =>
+                        $"{TypeCode(parameter.Type)} {BindingIdentifier(parameter.Name)}"));
+                    Line(1, $"{TypeCode(member.Result)} {CallableCode(member)}({arguments});");
+                }
+                Line(0, "}");
+                return;
+            }
+            string implements = owner.Interfaces.Count == 0 ? "" :
+                " : " + string.Join(", ", owner.Interfaces.Select(TypeCode));
+            Line(0, $"internal sealed class {TypeIdentifier(owner.Name)}{implements}");
+            Line(0, "{");
+            foreach (Field field in owner.Fields)
+            {
+                string visibility = field.Public ? "internal" : "private";
+                if (field.Default == "default!")
+                {
+                    string storage = FieldIdentifier(field.Name);
+                    Line(1, $"private {TypeCode(field.Type)} storage_{storage} = default!;");
+                    Line(1, $"internal bool IsInitialized_{storage} {{ get; private set; }}");
+                    Line(1, $"{visibility} {TypeCode(field.Type)} {storage} {{ get => IsInitialized_{storage} ? storage_{storage} : throw new InvalidOperationException(\"State read before initialization\"); set {{ storage_{storage} = value; IsInitialized_{storage} = true; }} }}");
+                    continue;
+                }
+                string readOnly = field.Rebind || field.Type.Owned ? "" : "readonly ";
+                string initial = field.Default is null ? ";" : " = " + field.Default + ";";
+                Line(1, $"{visibility} {readOnly}{TypeCode(field.Type)} {FieldIdentifier(field.Name)}{initial}");
+            }
+            if (owner.Constructors.Count == 0)
+            {
+                var initialized = owner.Fields.Where(field => field.Default is null).ToArray();
+                string arguments = string.Join(", ", initialized.Select(field =>
+                    $"{TypeCode(field.Type)} {BindingIdentifier(field.Name)}"));
+                Line(1, $"internal {TypeIdentifier(owner.Name)}({arguments})");
+                Line(1, "{");
+                foreach (Field field in initialized)
+                    Line(2, $"this.{FieldIdentifier(field.Name)} = {BindingIdentifier(field.Name)};");
+                Line(1, "}");
+            }
+            else
+            {
+                foreach (Method constructor in owner.Constructors)
+                    EmitMethod(constructor);
+            }
+            foreach (Method member in owner.Methods.Values.SelectMany(overloads => overloads))
+                EmitMethod(member);
+            Line(0, "}");
+        }
+
+        private void EmitMethod(Method declaration)
+        {
+            method = declaration;
+            actorTerminalAwait = false;
+            actorTimerAwait = false;
+            actorClaimUsed = false;
+            SwitchScope(sourceByIdentity[declaration.Unit], declaration.BodyStart);
+            scopes.Clear();
+            nextBinding = 0;
+            localLoans.Clear();
+            callLoans.Clear();
+            loopBreaks.Clear();
+            loopBreakFloor = 0;
+            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            selfBinding = declaration.Owner is null || declaration.Static ? null :
+                new Binding("self", new NominalType(declaration.Owner), false, false, declaration.MutableReceiver);
+            initializedFields.Clear();
+            localActorInitialized.Clear();
+            localActorInitConditionalDepth = 0;
+            parsingAssignmentTarget = false;
+            initializingField = false;
+            if (declaration.Constructor)
+                foreach (Field field in classes[declaration.Owner!].Fields)
+                    if (field.Default is not null) initializedFields.Add(field.Name);
+            foreach (Parameter parameter in declaration.Parameters)
+                Bind(parameter.Name, parameter.Type, parameter.Mode == ParameterMode.Take, false,
+                    parameter.Mode is ParameterMode.Take or ParameterMode.MutBorrow && !parameter.Type.Shared);
+            bool localActor = declaration.ActorKey is { } key && localActors.ContainsKey(key);
+            Binding? hookMail = declaration.ActorHook || declaration.ActorHelper
+                ? Bind("_actor_mail", localActor ? LocalActorContextType : HttpMail, false, false) : null;
+            string staticPart = declaration.Owner is null || declaration.Static ? "static " : "";
+            bool parks = parksForOutput.Contains(declaration);
+            bool asyncMethod = localActor && InStageActor && declaration.Suspend ||
+                declaration.ActorKey is null && (declaration.Suspend || parks) ||
+                declaration.ActorKey is not null && !localActor && !declaration.ActorHook &&
+                (!declaration.ActorHelper || declaration.Suspend || parks) && httpActors[declaration.ActorKey].GeneralAsync;
+            string resultCode = asyncMethod
+                ? declaration.Result.Void ? "Task" : $"Task<{TypeCode(declaration.Result)}>"
+                : TypeCode(declaration.Result);
+            string visibility = declaration.Owner is null || declaration.Public ? "internal" : "private";
+            if (declaration.Owner is { } ownerName && !declaration.Static &&
+                classes[ownerName].Interfaces.Any(contract => classes.TryGetValue(contract.Name, out Class? iface) && iface.Methods.ContainsKey(declaration.Name)))
+                visibility = "public";
+            string arguments = string.Join(", ", declaration.Parameters.Select(parameter =>
+                $"{TypeCode(parameter.Type)} {Lookup(parameter.Name).Code}"));
+            Class? actorState = declaration.ActorKey is { } actorKey
+                ? localActor ? localActors[actorKey].State : httpActors[actorKey].State : null;
+            if (actorState is { } state)
+                arguments = TypeIdentifier(state.Name) + " actorState" +
+                    (arguments.Length == 0 ? "" : ", " + arguments);
+            if (hookMail is not null)
+                arguments += (arguments.Length == 0 ? "" : ", ") + $"{(localActor ? "SourceLocalActorContext" : "SourceHttpMail")} {hookMail.Code}";
+            if (parks && declaration.ActorKey is null)
+                arguments += (arguments.Length == 0 ? "" : ", ") + "SourceHttpMail? __source_mail";
+            string declarationText = declaration.Constructor
+                ? $"{visibility} {TypeIdentifier(declaration.Owner!)}({arguments})"
+                : $"{visibility} {staticPart}{(asyncMethod ? "async " : "")}{resultCode} {CallableCode(declaration)}({arguments})";
+            Line(1, declarationText);
+            Line(1, "{");
+            if (declaration.Suspend && declaration.ActorKey is null && Enumerable.Range(declaration.BodyStart,
+                Math.Max(0, declaration.BodyEnd - declaration.BodyStart)).Any(at => tokens[at].Text == "task"))
+                Line(2, "await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();");
+            bool returns;
+            if (declaration.ExpressionBody)
+            {
+                Value result = Expression(expected: declaration.Result);
+                result = CheckArgument(result, declaration.Result,
+                    declaration.Result.Scalar || declaration.Result.Void ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                RequireLocalActorInitialization();
+                Line(2, declaration.Result.Void ? result.Code + ";" : $"return {result.Code};");
+                returns = true;
+            }
+            else returns = Statements(2, "}");
+            if (declaration.Constructor) RequireCompleteConstructor();
+            if (!returns) RequireLocalActorInitialization();
+            if (declaration.ActorKey is not null && !localActor && !declaration.ActorHook && !declaration.ActorHelper &&
+                !httpActors[declaration.ActorKey].Unary && !httpActors[declaration.ActorKey].GeneralAsync &&
+                !actorTerminalAwait)
+                throw Error("ACTOR", "HTTP actor source receive must await its response");
+            if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
+                throw Error("RETURN", "callable requires its declared terminal return");
+            Line(1, "}");
+            method = null;
+        }
+
+        private Binding Bind(string name, NominalType type, bool owner, bool mutable,
+            bool writable = false, Loan? loan = null, bool responseFuture = false)
+        {
+            if (currentScope.Imports.ContainsKey(name) || scopes.Any(scope => scope.ContainsKey(name)))
+                throw Error("DUPLICATE", "shadowing/duplicate nominal local " + name);
+            var binding = new Binding(name, type, owner, mutable, writable, loan, nextBinding++, responseFuture);
+            scopes[^1].Add(name, binding);
+            if (loan is not null) localLoans.Add(loan);
+            return binding;
+        }
+
+        private void LeaveScope()
+        {
+            foreach (Binding binding in scopes[^1].Values)
+            {
+                if (binding.Loan is not { } loan) continue;
+                localLoans.Remove(loan);
+            }
+            scopes.RemoveAt(scopes.Count - 1);
+        }
+
+        private static bool Overlaps(string first, string second) =>
+            first == second || first.Length == 0 || second.Length == 0 ||
+            second.StartsWith(first + ".", StringComparison.Ordinal) ||
+            first.StartsWith(second + ".", StringComparison.Ordinal) ||
+            second.StartsWith(first + "[]", StringComparison.Ordinal) ||
+            first.StartsWith(second + "[]", StringComparison.Ordinal);
+
+        private bool HasConflictingLoan(Value value, bool mutable) => value.Binding is { } root &&
+            callLoans.Concat(localLoans).Any(loan =>
+                loan.Root == root && Overlaps(loan.Path, value.Path) && (mutable || loan.Mutable));
+
+        private void RequireCompleteConstructor()
+        {
+            if (method!.Constructor && classes[method.Owner!].Fields.Any(field => !initializedFields.Contains(field.Name)))
+                throw Error("INIT", "constructor must initialize every owning and scalar field before publication");
+        }
+
+        private void EnsureReadable(Value value)
+        {
+            if (value.Type == SelectResultType && value.Binding is { SelectedValueLive: false })
+                throw Error("MOVED", "selection result contains a moved value");
+            if (value.Binding is { } owner && owner.MovedProjections.Any(path => Overlaps(path, value.Path)))
+                throw Error("MOVED", "read overlaps a moved projection");
+            if (method!.Constructor && value.Binding == selfBinding && value.Path.Length == 0)
+                RequireCompleteConstructor();
+            if (HasConflictingLoan(value, mutable: false))
+                throw Error("BORROW", "read conflicts with an exclusive active loan");
+        }
+
+        private void EnsureWritable(Value value)
+        {
+            if (!value.Writable)
+                throw Error("BORROW", "operation requires a writable referent");
+            if (HasConflictingLoan(value, mutable: true))
+                throw Error("BORROW", "mutation conflicts with an existing loan");
+        }
+
+        private Binding Lookup(string name, bool allowReinitialize = false)
+        {
+            for (int i = scopes.Count - 1; i >= 0; i--)
+                if (scopes[i].TryGetValue(name, out Binding? binding))
+                {
+                    if (!binding.Live && !(allowReinitialize && binding.Mutable && binding.Owns))
+                        throw Error("MOVED", "owner " + name + " has already moved");
+                    if (taskCaptureScope >= 0 && i < taskCaptureScope && (!binding.Type.Copy || binding.Mutable))
+                        return CaptureMovedTaskOwner(binding, i);
+                    if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
+                        !(InLocalActor && (guardMoveDepth != 0 || guardReadBorrowDepth != 0)) &&
+                        !(InStageActor && binding.Type.Name == "ActorMail" && guardMoveDepth == 0))
+                        throw Error("STATE", "state guard cannot capture an external owning or borrowed referent");
+                    return binding;
+                }
+            throw Error("NAME", "unknown binding " + name);
+        }
+
+        private readonly record struct BindingLiveness(bool Live, bool SelectedValueLive, string[] MovedProjections);
+
+        private Dictionary<Binding, BindingLiveness> LiveBindings() =>
+            scopes.SelectMany(scope => scope.Values).ToDictionary(binding => binding,
+                binding => new BindingLiveness(binding.Live, binding.SelectedValueLive, binding.MovedProjections.ToArray()));
+
+        private static void Restore(Dictionary<Binding, BindingLiveness> state)
+        {
+            foreach (var (binding, live) in state)
+            {
+                binding.Live = live.Live; binding.SelectedValueLive = live.SelectedValueLive;
+                binding.MovedProjections.Clear();
+                binding.MovedProjections.UnionWith(live.MovedProjections ?? []);
+            }
+        }
+
+        private static void Join(Dictionary<Binding, BindingLiveness> previous, Dictionary<Binding, BindingLiveness> branch)
+        {
+            foreach (var (binding, live) in previous)
+            {
+                var other = branch.GetValueOrDefault(binding);
+                binding.Live = live.Live && other.Live;
+                binding.SelectedValueLive = live.SelectedValueLive && other.SelectedValueLive;
+                binding.MovedProjections.Clear();
+                binding.MovedProjections.UnionWith(live.MovedProjections ?? []);
+                binding.MovedProjections.UnionWith(other.MovedProjections ?? []);
+            }
+        }
+
+        private static bool RepeatingMove(Binding binding, BindingLiveness before) =>
+            before.Live && !binding.Live || before.SelectedValueLive && !binding.SelectedValueLive ||
+            binding.MovedProjections.Any(path => !(before.MovedProjections ?? []).Contains(path));
+
+        private bool Statements(int indentation, params string[] terminators)
+        {
+            bool returns = false;
+            while (!terminators.Contains(Current.Text, StringComparer.Ordinal))
+            {
+                if (Current.Text.Length == 0) throw Error("SYNTAX", "unterminated statement block");
+                if (returns) throw Error("FLOW", "unreachable statement");
+                if (++emittedStatements > 32768) throw Error("LIMIT", "statement budget");
+                if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
+                    throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
+                if (method.ActorKey is not null && Current.Text == "self" &&
+                    index + 2 < tokens.Count && tokens[index + 1].Text == "." && tokens[index + 2].Text == "end")
+                {
+                    Expect("self"); Expect("."); Expect("end"); Expect("("); Expect(")"); Expect(";");
+                    if (httpActors[method.ActorKey].GeneralAsync)
+                        Line(indentation, CurrentActorMail().Code + ".End();");
+                    else
+                    {
+                        if (!actorTerminalAwait) throw Error("ACTOR", "HTTP end requires completed response continuation");
+                        httpActors[method.ActorKey].EndAfterResponse = true;
+                    }
+                }
+                else if (Take("return"))
+                {
+                    if (inStateGuard)
+                    {
+                        if (Take(";"))
+                        {
+                            RecordGuardResult(Void);
+                            Line(indentation, "return;");
+                        }
+                        else
+                        {
+                            Value value = Expression();
+                            if (!value.Type.Copy && !(InLocalActor && value.Mode == Access.Owned))
+                                throw Error("STATE", "actor state guard result cannot retain a loan or reference");
+                            RecordGuardResult(value.Type);
+                            Expect(";");
+                            Line(indentation, $"return {value.Code};");
+                        }
+                        returns = true;
+                        continue;
+                    }
+                    if (method!.Constructor) RequireCompleteConstructor();
+                    RequireLocalActorInitialization();
+                    if (method.Result.Void)
+                    {
+                        Expect(";");
+                        Line(indentation, "return;");
+                    }
+                    else
+                    {
+                        Value result = Expression(expected: method.Result);
+                        result = CheckArgument(result, method.Result, method.Result.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                        Expect(";");
+                        Line(indentation, $"return {result.Code};");
+                    }
+                    returns = true;
+                }
+                else if (Take("if"))
+                {
+                    if (method!.Constructor) RequireCompleteConstructor();
+                    localActorInitConditionalDepth++;
+                    try { returns = IfStatement(indentation); }
+                    finally { localActorInitConditionalDepth--; }
+                }
+                else if (Take("do"))
+                {
+                    if (Take("task"))
+                    {
+                        Value child = ReadSourceTask(discard: true);
+                        Take(";");
+                        Line(indentation, $"_ = {child.Code};");
+                        continue;
+                    }
+                    Expect("match");
+                    bool nominalMail = InLocalActor && Current.Text == "<" && index + 5 < tokens.Count &&
+                        tokens[index + 4].Text == "." && tokens[index + 5].Text == "value";
+                    returns = nominalMail ? ReadLocalMailMatch(indentation) : ReadChannelWriteMatch(indentation);
+                }
+                else if (Current.Text == "val" && index + 1 < tokens.Count && tokens[index + 1].Text == "(")
+                    ReadTupleDestructure(indentation);
+                else if (Current.Text is "val" or "let" or "const")
+                    Local(indentation);
+                else if (Take("writech"))
+                {
+                    if (!method.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+                        throw Error("EFFECT", "channel write requires a suspended task without active loans");
+                    Value channel = Prefix();
+                    if (!channel.Type.Channel) throw Error("TYPE", "writech requires a typed channel");
+                    Expect(",");
+                    NominalType payload = channel.Type.Argument!;
+                    Value value = CheckArgument(Expression(expected: payload), payload,
+                        payload.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                    Expect(";");
+                    Line(indentation, $"await {channel.Code}.WriteAsync({value.Code}, SourceHttpEnvironment.CurrentSourceCancellation());");
+                }
+                else if (Take("set"))
+                {
+                    Line(indentation, Assignment() + ";");
+                    Expect(";");
+                }
+                else if (Take("for"))
+                {
+                    if (method!.Constructor) RequireCompleteConstructor();
+                    ForStatement(indentation);
+                }
+                else if (Take("rt"))
+                {
+                    Expect("cooperate");
+                    Take(";");
+                    if (method.ActorKey is null || !method.Suspend || !httpActors[method.ActorKey].GeneralAsync ||
+                        localLoans.Count != 0 || callLoans.Count != 0 || inStateGuard)
+                        throw Error("EFFECT", "cooperation requires an admitted suspendable actor frame without live loans");
+                    Line(indentation, $"await {CurrentActorMail().Code}.Cooperate();");
+                }
+                else if (Take("while"))
+                {
+                    Dictionary<Binding, BindingLiveness> before = LiveBindings();
+                    Value condition = Expression();
+                    RequireType(condition, Bool);
+                    Expect("do");
+                    Line(indentation, $"while ({condition.Code})");
+                    Line(indentation, "{");
+                    scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+                    loopBreaks.Add(false);
+                    Statements(indentation + 1, "done");
+                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
+                    Expect("done");
+                    LeaveScope();
+                    Line(indentation, "}");
+                    foreach (var (binding, live) in before)
+                        if (RepeatingMove(binding, live))
+                            throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+                }
+                else if (Take("loop"))
+                {
+                    if (method!.ActorKey is not null && (InLocalActor || !httpActors[method.ActorKey].GeneralAsync))
+                        throw Error("EFFECT", "actor loop requires a general actor receive frame");
+                    if (method.Constructor) RequireCompleteConstructor();
+                    Dictionary<Binding, BindingLiveness> before = LiveBindings();
+                    Expect("{");
+                    Line(indentation, "while (true)");
+                    Line(indentation, "{");
+                    scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+                    loopBreaks.Add(false);
+                    Statements(indentation + 1, "}");
+                    bool hasBreak = loopBreaks[^1];
+                    loopBreaks.RemoveAt(loopBreaks.Count - 1);
+                    Expect("}");
+                    // Preserve checked trailing code in the historical loop profile,
+                    // while a final non-breaking loop has no callable fallthrough.
+                    returns = !hasBreak && terminators.Contains(Current.Text, StringComparer.Ordinal);
+                    LeaveScope();
+                    Line(indentation, "}");
+                    foreach (var (binding, live) in before)
+                        if (RepeatingMove(binding, live))
+                            throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+                }
+                else if (Take("break"))
+                {
+                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "break requires a local loop");
+                    loopBreaks[^1] = true;
+                    Expect(";");
+                    Line(indentation, "break;");
+                    returns = true;
+                }
+                else if (Take("continue"))
+                {
+                    if (loopBreaks.Count <= loopBreakFloor) throw Error("FLOW", "continue requires a local loop");
+                    Expect(";");
+                    Line(indentation, "continue;");
+                    returns = true;
+                }
+                else if (Take("stop!") || Take("stop"))
+                {
+                    if (tokens[index - 1].Text == "stop") Expect("!");
+                    Value actor = Expression();
+                    if (!actor.Type.ActorReference) throw Error("ACTOR", "stop! requires a typed actor reference");
+                    Expect(";");
+                    Line(indentation, actor.Code + ".Stop();");
+                }
+                else if (Take("try"))
+                {
+                    localActorInitConditionalDepth++;
+                    try { returns = TryStatement(indentation); }
+                    finally { localActorInitConditionalDepth--; }
+                }
+                else if (Take("panic") || Take("panic!"))
+                {
+                    Expect("new"); Expect("Error"); Expect("(");
+                    Value message = Expression(expected: Text);
+                    RequireType(message, Text);
+                    Expect(")"); Expect(";");
+                    Line(indentation, $"throw new InvalidOperationException({message.Code});");
+                    returns = true;
+                }
+                else if (Take("throw!"))
+                {
+                    Value error = Expression(expected: ErrorValue);
+                    error = CheckArgument(error, ErrorValue, ParameterMode.ImplicitTake);
+                    Expect(";");
+                    Line(indentation, $"throw Ores.Net.Runtime.GuestResults.Throw({error.Code});");
+                    returns = true;
+                }
+
+                else if (method.ActorKey is not null && Current.Text == "await" &&
+                    index + 1 < tokens.Count && tokens[index + 1].Text == "sleep")
+                {
+                    TimerContinuation(indentation, terminators);
+                    returns = true;
+                }
+                else if (method!.Constructor && Current.Text == "self")
+                {
+                    initializingField = true;
+                    Value place;
+                    try { place = Prefix(); }
+                    finally { initializingField = false; }
+                    if (place.Binding != selfBinding || !place.Path.StartsWith(".", StringComparison.Ordinal) ||
+                        place.Path[1..].Contains('.') || place.Path.EndsWith("[]", StringComparison.Ordinal))
+                        throw Error("INIT", "constructor initialization requires a direct self field");
+                    string fieldName = place.Path[1..];
+                    if (initializedFields.Contains(fieldName))
+                        throw Error("INIT", "field initialized more than once: " + fieldName);
+                    Expect("=");
+                    Value value = Expression(expected: place.Type);
+                    value = CheckArgument(value, place.Type,
+                        place.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                    Expect(";");
+                    initializedFields.Add(fieldName);
+                    Line(indentation, $"{place.Code} = {value.Code};");
+                }
+                else
+                {
+                    Value call = Expression();
+                    Expect(";");
+                    Line(indentation, call.Type.Void ? call.Code + ";" : "_ = " + call.Code + ";");
+                }
+            }
+            return returns;
+        }
+
+        private bool IfStatement(int indentation)
+        {
+            Value condition = Expression();
+            RequireType(condition, Bool);
+            bool braced = Take("{");
+            if (!braced && !Take("do")) Expect("then");
+            Dictionary<Binding, BindingLiveness> before = LiveBindings();
+            Line(indentation, $"if ({condition.Code})");
+            Line(indentation, "{");
+            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            bool trueReturns = braced ? Statements(indentation + 1, "}") :
+                Statements(indentation + 1, "elif", "else", "fi");
+            LeaveScope();
+            Dictionary<Binding, BindingLiveness> afterTrue = LiveBindings();
+            Line(indentation, "}");
+            if (braced) Expect("}");
+            Restore(before);
+            bool falseReturns = false;
+            bool elif = !braced && Take("elif");
+            if (elif)
+            {
+                Line(indentation, "else");
+                Line(indentation, "{");
+                falseReturns = IfStatement(indentation + 1);
+                Line(indentation, "}");
+            }
+            else if (Take("else"))
+            {
+                if (braced) Expect("{");
+                Line(indentation, "else");
+                Line(indentation, "{");
+                scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+                falseReturns = Statements(indentation + 1, braced ? "}" : "fi");
+                LeaveScope();
+                Line(indentation, "}");
+                if (braced) Expect("}");
+            }
+            if (!braced && !elif) Expect("fi");
+            Dictionary<Binding, BindingLiveness> afterFalse = LiveBindings();
+            if (trueReturns) Restore(afterFalse);
+            else if (falseReturns) Restore(afterTrue);
+            else Join(afterTrue, afterFalse);
+            return trueReturns && falseReturns;
+        }
+
+        private void Local(int indentation) => Line(indentation, LocalDeclaration() + ";");
+
+        private string LocalDeclaration()
+        {
+            bool mutable = Take("let");
+            if (!mutable && !Take("val")) Expect("const");
+            bool mutQualifier = Take("mut");
+            NominalType? annotation = null;
+            string name;
+            if (Current.Text is "int" or "bool" or "String" or "string" or "Shared" or "Array" or "Option" or "Result" or
+                "Future" or "TaskFuture" or "ActorRef" or "RequestError" or "Channel" or "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "IoError" or "Error" or "SelectPlan" or "SelectResult" or "TryWriteResult" or "Bytes" or "NioListener" or "NioConnection" or "NioReader" or "NioWriter" ||
+                classes.ContainsKey(currentScope.Canonical(Current.Text)) ||
+                currentScope.Imports.ContainsKey(Current.Text) && index + 1 < tokens.Count && tokens[index + 1].Text == ".")
+            {
+                annotation = ReadType();
+                name = Name();
+            }
+            else
+            {
+                name = Name();
+                if (Take(":") || Take("as")) annotation = ReadType();
+            }
+            Expect("=");
+            Value value = Expression(expected: annotation);
+            NominalType type = annotation ?? value.Type;
+            ValidateType(type);
+            RequireType(value, type);
+            bool owner = type.Owned && value.Mode == Access.Owned;
+            bool borrowed = type.Owned && value.Mode == Access.Borrow;
+            if (type.Owned && !owner && !borrowed)
+                throw Error("OWNERSHIP", "owning local requires new, share! or take!; implicit alias denied");
+            if (borrowed && value.Binding is null)
+                throw Error("BORROW", "loan from a temporary cannot escape its expression");
+            bool writable = !type.Shared && (owner || borrowed && value.Writable);
+            if (mutQualifier && !writable)
+                throw Error("BORROW", "mutable local qualifier requires writable authority");
+            Expect(";");
+            if (borrowed)
+            {
+                if (writable) EnsureWritable(value);
+                else EnsureReadable(value);
+            }
+            Loan? loan = borrowed && value.Binding is { } root ? new Loan(root, value.Path, writable) : null;
+            Binding binding = Bind(name, type, owner, mutable, writable, loan, value.ResponseFuture);
+            return $"{TypeCode(type)} {binding.Code} = {value.Code}";
+        }
+
+        private string Assignment()
+        {
+            Value place;
+            parsingAssignmentTarget = true;
+            try
+            {
+                // A whole mutable owner can be initialized again after a
+                // move. Only a direct binding assignment has this right;
+                // projection and compound targets still require a live base.
+                place = index + 1 < tokens.Count && tokens[index + 1].Text is "<-" or "="
+                    ? BindingPlace(Lookup(Name(), allowReinitialize: true))
+                    : Prefix();
+            }
+            finally { parsingAssignmentTarget = false; }
+            if (!place.Rebind)
+                throw Error("OWNERSHIP", "assignment requires a rebindable place");
+            if (HasConflictingLoan(place, mutable: true))
+                throw Error("BORROW", "assignment conflicts with an active loan");
+            if (Take("++") || Take("--"))
+            {
+                if (place.Type != Int) throw Error("TYPE", "increment requires int");
+                string sign = tokens[index - 1].Text == "++" ? "+" : "-";
+                return $"{place.Code} = checked({place.Code} {sign} 1L)";
+            }
+            if (!Take("<-")) Expect("=");
+            Value value = Expression(expected: place.Type);
+            if (InLocalActorInit && inStateGuard && localActorInitConditionalDepth == 0 && loopBreaks.Count == 0 && place.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
+                place.Path.StartsWith(".", StringComparison.Ordinal) && !place.Path[1..].Contains('.'))
+                localActorInitialized.Add(place.Path[1..]);
+            value = CheckArgument(value, place.Type,
+                place.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
+            if (place.Type.Owned && place.Path.Length == 0 && place.Binding is { } binding)
+            {
+                if (!binding.Owns) throw Error("OWNERSHIP", "replacement requires an owning local");
+                binding.Live = true;
+                binding.SelectedValueLive = true;
+                binding.MovedProjections.Clear();
+            }
+            else if (place.Binding is { } projectionOwner)
+                projectionOwner.MovedProjections.RemoveWhere(path => path == place.Path || path.StartsWith(place.Path + ".", StringComparison.Ordinal));
+            return place.Type == BytesType
+                ? $"GuestBytes.Replace(ref {place.Code}, {value.Code})" : $"{place.Code} = {value.Code}";
+        }
+
+        private void ForStatement(int indentation)
+        {
+            Expect("(");
+            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            Dictionary<Binding, BindingLiveness> beforeLoop;
+            Loan? iterationLoan = null;
+            if (Take("const"))
+            {
+                string elementName = Name();
+                Expect("of");
+                Value array = Expression();
+                if (!array.Type.Array) throw Error("TYPE", "for-of requires Array");
+                Expect(")");
+                Expect("{");
+                var element = array.Type.Argument!;
+                Binding elementBinding = Bind(elementName, element, false, false);
+                EnsureReadable(array);
+                if (array.Binding is { } owner)
+                {
+                    iterationLoan = new Loan(owner, array.Path, false);
+                    localLoans.Add(iterationLoan);
+                }
+                beforeLoop = LiveBindings();
+                Line(indentation, $"foreach ({TypeCode(element)} {elementBinding.Code} in {array.Code}.Entries)");
+            }
+            else
+            {
+                string initializer = LocalDeclaration();
+                beforeLoop = LiveBindings();
+                Value condition = Expression();
+                RequireType(condition, Bool);
+                Expect(";");
+                Expect("set");
+                string update = Assignment();
+                Expect(")");
+                Expect("{");
+                Line(indentation, $"for ({initializer}; {condition.Code}; {update})");
+            }
+            Line(indentation, "{");
+            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            loopBreaks.Add(false);
+            Statements(indentation + 1, "}");
+            loopBreaks.RemoveAt(loopBreaks.Count - 1);
+            Expect("}");
+            LeaveScope();
+            Line(indentation, "}");
+            if (iterationLoan is not null) localLoans.Remove(iterationLoan);
+            foreach (var (binding, live) in beforeLoop)
+                if (RepeatingMove(binding, live))
+                    throw Error("OWNERSHIP", "outer owner consumed inside a repeating loop");
+            LeaveScope();
+        }
+
+        private Value Expression(int precedence = 0, NominalType? expected = null)
+        {
+            if (++depth > MaxDepth) throw Error("LIMIT", "expression nesting");
+            NominalType? previousExpected = expectedExpression;
+            expectedExpression = expected;
+            try
+            {
+                Value left = Prefix();
+                EnsureReadable(left);
+                while (OperatorPriority(NominalOperator()) is int priority && priority > precedence)
+                {
+                    string op = NominalOperator();
+                    index += op is "<<<" or ">>>" ? 3 : 1;
+                    Dictionary<Binding, BindingLiveness>? before = op is "&&" or "||" ? LiveBindings() : null;
+                    Value right = Expression(priority);
+                    if (before is not null) Join(before, LiveBindings());
+                    left = Binary(op, left, right);
+                }
+                if (precedence == 0)
+                {
+                    while (Take("|>")) left = ReadStreamPipe(left);
+                    if (Take("pipe")) left = ReadActorPipe(left);
+                }
+                if (precedence == 0 && Take("?"))
+                {
+                    RequireType(left, Bool);
+                    Dictionary<Binding, BindingLiveness> before = LiveBindings();
+                    Value yes = Expression(expected: expected);
+                    Expect(":");
+                    Dictionary<Binding, BindingLiveness> afterYes = LiveBindings();
+                    Restore(before);
+                    Value no = Expression(expected: expected ?? yes.Type);
+                    RequireType(no, yes.Type);
+                    if (yes.Mode != no.Mode && yes.Type.Owned)
+                        throw Error("OWNERSHIP", "conditional arms have differing ownership modes");
+                    if (yes.Type.Owned && yes.Mode != Access.Owned &&
+                        (yes.Binding is null || yes.Binding != no.Binding || yes.Path != no.Path))
+                        throw Error("BORROW", "conditional loan must preserve a single proven origin");
+                    Join(afterYes, LiveBindings());
+                    return new Value(yes.Type, yes.Mode, $"({left.Code} ? {yes.Code} : {no.Code})",
+                        yes.Type.Owned && yes.Mode != Access.Owned ? yes.Binding : null,
+                        yes.Writable && no.Writable, Path: yes.Path);
+                }
+                return left;
+            }
+            finally { expectedExpression = previousExpected; depth--; }
+        }
+
+        private string NominalOperator()
+        {
+            string token = Current.Text;
+            if (token is "<" or ">" && index + 2 < tokens.Count &&
+                tokens[index + 1].Text == token && tokens[index + 2].Text == token &&
+                tokens[index + 1].Offset == Current.Offset + 1 &&
+                tokens[index + 2].Offset == Current.Offset + 2)
+                return token + token + token;
+            return token;
+        }
+
+        private static int? OperatorPriority(string op) => op switch
+        {
+            "||" => 1,
+            "&&" => 2,
+            "|" => 3,
+            "^^" => 4,
+            "&" => 5,
+            "is" or "eq" or "neq" or "==" or "!=" or "!eq" => 6,
+            "<" or ">" or "<=" or ">=" => 7,
+            "<<<" or ">>>" or "ashr" => 8,
+            "+" or "-" => 9,
+            "*" or "/" => 10,
+            _ => null
+        };
+
+        private Value Prefix()
+        {
+            if (Take("trap!")) return ReadTrapExpression();
+            if (Take("try"))
+            {
+                if (Take("writech")) return ReadImmediateChannelWrite();
+                Expect("readch");
+                if (Current.Text != "stdio") return ReadImmediateChannelRead();
+                if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("EFFECT", "immediate stdin read requires an admitted process continuation without active loans");
+                Expect("stdio"); Expect("."); Expect("in");
+                return new Value(new NominalType("Option", LineResultType), Access.Owned, "GuestProcessIo.TryReadLine()", Writable: true);
+            }
+            if (Take("readch"))
+            {
+                if (!method!.Suspend || method.ActorKey is not null || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("EFFECT", "stdin read requires an admitted suspended root without active loans");
+                if (Take("stdio")) { Expect("."); Expect("in"); }
+                else if (Take("process")) { Expect("."); Expect("stdin"); }
+                else
+                {
+                    Value channel = Prefix();
+                    if (!channel.Type.Channel) throw Error("TYPE", "readch requires a typed channel or stdin");
+                    NominalType value = channel.Type.Argument!;
+                    return new Value(value, value.Owned ? Access.Owned : Access.Value,
+                        $"(await {channel.Code}.ReadAsync(SourceHttpEnvironment.CurrentSourceCancellation()))", Writable: value.Owned);
+                }
+                return new Value(new NominalType("Result", new NominalType("Option", Text), IoErrorValue),
+                    Access.Owned, "(await GuestProcessIo.ReadLineAsync())", Writable: true);
+            }
+            if (Take("await")) return Take("select") ? ReadSelectExpression() : AwaitValue(Prefix());
+            if (Take("!"))
+            {
+                Value operand = Prefix();
+                RequireType(operand, Bool);
+                return new Value(Bool, Access.Value, $"!({operand.Code})");
+            }
+            if (Take("-"))
+            {
+                if (ReadInteger(true, out string? number)) return new Value(Int, Access.Value, number!);
+                Value operand = Prefix();
+                RequireType(operand, Int);
+                return new Value(Int, Access.Value, $"checked(-({operand.Code}))");
+            }
+            if (Take("share!"))
+            {
+                Value operand = Prefix();
+                if (operand.Type.Shared)
+                {
+                    EnsureReadable(operand);
+                    if (operand.Mode is Access.Value or Access.Owned)
+                        throw Error("SHARE", "share! requires an existing shared handle");
+                    return new Value(operand.Type, Access.Owned, operand.Code);
+                }
+                if (operand.Mode != Access.Owned || !classes.TryGetValue(operand.Type.Name, out Class? owner) ||
+                    !Frozen(owner))
+                    throw Error("SHARE", "share! requires a fresh recursively immutable nominal value");
+                var type = new NominalType("Shared", operand.Type);
+                return new Value(type, Access.Owned, $"new {TypeCode(type)}({operand.Code})");
+            }
+            if (Take("take!"))
+            {
+                Value operand;
+                guardMoveDepth++;
+                try { operand = Prefix(); }
+                finally { guardMoveDepth--; }
+                Binding? binding = operand.Binding;
+                if (operand.MoveCode is { } move)
+                {
+                    if (binding is null || !(binding.Owns || inStateGuard && binding.Writable || InStageActor && !inStateGuard && binding.Type.Name == "ActorMail" && operand.Path == ".value") || HasConflictingLoan(operand, mutable: true) ||
+                        binding.MovedProjections.Any(path => Overlaps(path, operand.Path)))
+                        throw Error("OWNERSHIP", "projection move requires its live unborrowed owner or exclusive state place");
+                    if (binding.Type == SelectResultType && operand.Path == ".value")
+                    {
+                        if (!binding.SelectedValueLive) throw Error("MOVED", "selection value already moved");
+                        binding.SelectedValueLive = false;
+                    }
+                    else binding.MovedProjections.Add(operand.Path);
+                    return new Value(operand.Type, Access.Owned, move, Writable: true);
+                }
+                if (binding is null || !binding.Owns || operand.Mode != Access.Place)
+                    throw Error("OWNERSHIP", "take! requires an owning local place");
+                EnsureReadable(operand);
+                if (HasConflictingLoan(operand, mutable: true))
+                    throw Error("BORROW", "cannot move an owner borrowed by an active loan");
+                binding.Live = false;
+                return new Value(operand.Type, Access.Owned, $"OwnedMove.Take(ref {operand.Code})",
+                    Writable: !operand.Type.Shared);
+            }
+            if (Current.Text is "borrow!" or "mut")
+            {
+                bool writable = Take("mut");
+                if (!writable)
+                {
+                    Expect("borrow!");
+                    writable = Take("mut");
+                }
+                Value operand;
+                if (!writable) guardReadBorrowDepth++;
+                try { operand = Prefix(); }
+                finally { if (!writable) guardReadBorrowDepth--; }
+                if (!operand.Type.Owned || operand.Mode == Access.Owned)
+                    throw Error("BORROW", "loan requires a live reference place");
+                if (writable) EnsureWritable(operand);
+                if (!writable) EnsureReadable(operand);
+                return new Value(operand.Type, Access.Borrow, operand.Code, operand.Binding, writable,
+                    Path: operand.Path);
+            }
+            if (Current.Text is "copy!" or "copy!!")
+            {
+                index++;
+                Value operand = Prefix();
+                if (!operand.Type.Copy)
+                    throw Error("COPY", "copy requires a verified Copy trait; Shared uses share!");
+                EnsureReadable(operand);
+                return new Value(operand.Type, Access.Value, operand.Code);
+            }
+            return Postfix(Primary());
+        }
+
+        private Value Primary()
+        {
+            if (Take("("))
+            {
+                Value result = Expression(expected: expectedExpression);
+                Expect(")");
+                return result with { Code = "(" + result.Code + ")" };
+            }
+            if (Take("true")) return new Value(Bool, Access.Value, "true");
+            if (Take("false")) return new Value(Bool, Access.Value, "false");
+            if (ReadInteger(false, out string? number)) return new Value(Int, Access.Value, number!);
+            if (Current.Text.StartsWith('"')) return new Value(Text, Access.Value, ReadTextLiteral());
+            if (Current.Text is "Some" or "None" or "Ok" or "Err")
+                return TaggedConstructor();
+            if (Take("spawn")) return ReadLocalSpawn();
+            if (Take("emit"))
+            {
+                if (!InStageActor || inStateGuard || !method!.Suspend)
+                    throw Error("ACTOR", "emit requires a suspended streaming actor receive outside a state guard");
+                NominalType outputType = localActors[method.ActorKey!].StageOutput!;
+                string args = Arguments([new Parameter("payload", outputType, outputType.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)]);
+                return new Value(new NominalType("Future", Void), Access.Owned, $"{CurrentActorMail().Code}.Emit<{TypeCode(outputType)}>({args})");
+            }
+            if (Take("task")) return ReadSourceTask();
+            if (Take("Channel"))
+            {
+                if (inStateGuard || method!.ActorKey is not null)
+                    throw Error("EFFECT", "source channel creation requires root capability");
+                Expect("<"); NominalType payload = ReadType(); ValidateType(payload); Expect(">");
+                Expect("."); Expect("bounded");
+                string capacity = Arguments([new Parameter("capacity", Int, ParameterMode.Value)]);
+                return new Value(new NominalType("Channel", payload), Access.Value,
+                    $"SourceHttpEnvironment.CreateChannel<{TypeCode(payload)}>({capacity})");
+            }
+            if (Take("SelectPlan")) return ReadSelectPlan();
+            if (Take("String") || Take("string"))
+            {
+                Expect("."); Expect("from_codepoints");
+                string scalars = Arguments([new Parameter("scalars", new NominalType("Array", Int), ParameterMode.Borrow)]);
+                return new Value(new NominalType("Result", Text, ErrorValue), Access.Owned,
+                    $"GuestUnicode.FromCodepoints({scalars})", Writable: true);
+            }
+            if (Take("Bytes")) return BytesConstructor();
+            if (Take("network")) return NetworkOperation();
+            if (Take("Tuple"))
+            {
+                Expect("."); Expect("of");
+                return TupleConstructor();
+            }
+            if (Current.Text == "tuple" && !currentScope.Imports.ContainsKey("tuple") &&
+                !functions.ContainsKey(currentScope.Canonical("tuple")))
+            {
+                index++;
+                return TupleConstructor();
+            }
+            if (Take("Array"))
+            {
+                Expect("."); Expect("of"); Expect("(");
+                var elements = new List<string>();
+                NominalType? elementType = expectedExpression is { Array: true } arrayType ? arrayType.Argument : null;
+                if (!Take(")"))
+                {
+                    do
+                    {
+                        Value element = Expression(expected: elementType);
+                        elementType ??= element.Type;
+                        element = CheckArgument(element, elementType,
+                            elementType.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
+                        elements.Add(element.Code);
+                    } while (Take(","));
+                    Expect(")");
+                }
+                if (elementType is null) throw Error("TYPE", "empty Array.of requires element type");
+                var type = new NominalType("Array", elementType);
+                return new Value(type, Access.Owned,
+                    $"{TypeCode(type)}.Of({string.Join(", ", elements)})", Writable: true);
+            }
+            if (Take("new"))
+            {
+                NominalType type = ReadType();
+                ValidateType(type);
+                if (type == ErrorValue)
+                {
+                    string message = Arguments([new Parameter("message", Text, ParameterMode.Value)]);
+                    return new Value(ErrorValue, Access.Owned,
+                        $"Ores.Net.Runtime.GuestResults.CreateError({message})");
+                }
+                if (type.Array)
+                {
+                    Expect("("); Expect(")");
+                    return new Value(type, Access.Owned, $"new {TypeCode(type)}()", Writable: true);
+                }
+                string name = type.Name;
+                if (!classes.TryGetValue(name, out Class? owner))
+                    throw Error("TYPE", "unknown constructor " + name);
+                IReadOnlyList<Parameter> parameters;
+                if (owner.Constructors.Count == 0)
+                    parameters = owner.Fields.Where(field => field.Default is null)
+                        .Select(field => new Parameter(field.Name, field.Type,
+                            field.Type.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)).ToArray();
+                else
+                {
+                    int arity = CallArity();
+                    Method? constructor = owner.Constructors.Find(candidate => candidate.Parameters.Count == arity);
+                    if (constructor is null) throw Error("CALL", "no matching constructor arity");
+                    if (!constructor.Public && method!.Owner != owner.Name)
+                        throw Error("VISIBILITY", "private constructor");
+                    parameters = constructor.Parameters;
+                }
+                string arguments = Arguments(parameters);
+                return new Value(new NominalType(name), Access.Owned, $"new {TypeIdentifier(name)}({arguments})", Writable: true);
+            }
+            if (Take("self"))
+            {
+                if (method!.ActorKey is not null)
+                    return new Value(ActorSelf, Access.Borrow, CurrentActorMail().Code);
+                if (method.Owner is null || method.Static)
+                    throw Error("RECEIVER", "self requires an instance method");
+                return new Value(new NominalType(method.Owner), Access.Borrow, "this", selfBinding,
+                    method.MutableReceiver);
+            }
+            string identifier = Name();
+            if (identifier == "http" && !currentScope.Imports.ContainsKey(identifier))
+                return HttpIntrinsic();
+            if (identifier == "process" && !currentScope.Imports.ContainsKey(identifier))
+            {
+                if (inStateGuard) throw Error("EFFECT", "process operation cannot enter a state guard");
+                Expect(".");
+                string operation = Name();
+                if (operation == "sleep_async")
+                {
+                    if (!method!.Suspend || method.ActorKey is not null)
+                        throw Error("EFFECT", "process timer requires a source task");
+                    string delay = Arguments([new Parameter("milliseconds", Int, ParameterMode.Value)]);
+                    return new Value(ResponseFuture, Access.Owned, $"SourceHttpEnvironment.SleepAsync({delay})");
+                }
+                if (operation == "arg")
+                {
+                    string at = Arguments([new Parameter("index", Int, ParameterMode.Value)]);
+                    return new Value(Text, Access.Value, $"Ores.Net.Runtime.Http.SourceProcessLaunch.Argument({at})");
+                }
+                Expect("("); Expect(")");
+                return operation switch
+                {
+                    "args_count" => new Value(Int, Access.Value, "Ores.Net.Runtime.Http.SourceProcessLaunch.ArgumentCount"),
+                    "unique_id" => new Value(Text, Access.Value, method!.ActorKey is not null
+                        ? CurrentActorMail().Code + ".UniqueId()" : "Guid.NewGuid().ToString(\"D\")"),
+                    "monotonic_ns" => new Value(Int, Access.Value, "GuestText.MonotonicNs()"),
+                    "unix_ms" => new Value(Int, Access.Value, "DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()"),
+                    _ => throw Error("EFFECT", "unsupported process operation " + operation)
+                };
+            }
+            if (identifier == "to_string" && !currentScope.Imports.ContainsKey(identifier) &&
+                !functions.ContainsKey(currentScope.Canonical(identifier)))
+            {
+                Expect("(");
+                Value scalar = Expression();
+                if (!scalar.Type.Scalar) throw Error("TYPE", "to_string requires a scalar value");
+                Expect(")");
+                return new Value(Text, Access.Value,
+                    scalar.Type == Text ? scalar.Code : $"GuestText.Format({scalar.Code})");
+            }
+            if (identifier == "stdio" && !currentScope.Imports.ContainsKey(identifier))
+            {
+                if (inStateGuard) throw Error("EFFECT", "stdio cannot enter a state guard");
+                Expect(".");
+                string operation = Name();
+                if (operation == "in") { Expect("."); Expect("stream"); return StdinStream(); }
+                bool directEndpoint = operation is "out" or "err" or "meta";
+                if (directEndpoint) { Expect("."); Expect("write_line"); }
+                else if (operation is not ("println" or "log"))
+                    throw Error("EFFECT", "unsupported stdio display operation " + operation);
+                Expect("(");
+                Value value = Expression();
+                if (!value.Type.Scalar || directEndpoint && value.Type != Text)
+                    throw Error("TYPE", "stdio display argument does not match its value type");
+                Expect(")");
+                if (!UsesSourceRuntime) return new Value(Void, Access.Value, $"GuestText.Print({value.Code})");
+                if (!parksForOutput.Contains(method!) || localLoans.Count != 0 || callLoans.Count != 0)
+                    throw Error("EFFECT", "stdout parking requires an admitted continuation without live loans");
+                string mail = ContextMailCode();
+                string formatted = value.Type == Text ? value.Code : $"GuestText.Format({value.Code})";
+                if (operation is "err" or "meta")
+                {
+                    if (method!.ActorKey is not null) throw Error("EFFECT", "process diagnostic output requires the source root");
+                    return new Value(Void, Access.Value,
+                        $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.ErrorLineAsync({formatted}), null)");
+                }
+                return new Value(Void, Access.Value,
+                    $"await SourceHttpEnvironment.Await(SourceHttpEnvironment.PrintAsync({formatted}, {mail}), {mail})");
+            }
+            if (currentScope.Imports.TryGetValue(identifier, out ResolvedSourceImport? imported))
+            {
+                if (IsStreamModule(imported.TargetIdentity))
+                {
+                    Expect(".");
+                    return StreamModuleCall(imported.TargetIdentity, Name());
+                }
+                if (imported.TargetIdentity == HttpClientModule)
+                {
+                    Expect(".");
+                    return HttpClientModuleCall(Name());
+                }
+                if (IsProcessModule(imported.TargetIdentity))
+                {
+                    Expect(".");
+                    return ProcessModuleCall(imported.TargetIdentity, Name());
+                }
+                SourceScope targetScope = sourceByIdentity[imported.TargetIdentity];
+                string member = imported.Import.ExportedName ?? imported.Import.Name;
+                if (imported.Import.Kind == "module")
+                {
+                    Expect(".");
+                    member = Name();
+                }
+                if (Current.Text == "." && classes.TryGetValue(targetScope.Canonical(member), out Class? importedClass))
+                {
+                    if (!importedClass.Public) throw Error("VISIBILITY", "private imported class");
+                    Expect(".");
+                    return StaticCall(importedClass, Name());
+                }
+                if (!functions.TryGetValue(targetScope.Canonical(member), out Method? importedFunction) ||
+                    !importedFunction.Public)
+                    throw Error("VISIBILITY", "unknown or private imported function " + member);
+                return Call(importedFunction, "NominalProgram.", null);
+            }
+            if (Current.Text == "." && classes.TryGetValue(currentScope.Canonical(identifier), out Class? staticOwner))
+            {
+                Expect(".");
+                return StaticCall(staticOwner, Name());
+            }
+            if (Current.Text == "(" && functions.TryGetValue(currentScope.Canonical(identifier), out Method? target))
+                return Call(target, "NominalProgram.", null);
+            if (Current.Text == "(" && InLocalActor && localActors[method!.ActorKey!].Helpers.TryGetValue(identifier, out Method? localHelper))
+                return CallLocalActorHelper(localHelper);
+            return BindingPlace(Lookup(identifier));
+        }
+
+        private static Value BindingPlace(Binding binding) => new(binding.Type,
+            binding.Type.Copy ? Access.Value : binding.Owns ? Access.Place : Access.Borrow,
+            binding.Code, binding, binding.Writable, binding.Mutable, ResponseFuture: binding.ResponseFuture);
+
+        private Value StaticCall(Class owner, string member)
+        {
+            int arity = CallArity();
+            if (!owner.Methods.TryGetValue(member, out List<Method>? overloads))
+                throw Error("CALL", "unknown static method " + member);
+            Method? target = overloads.Find(candidate => candidate.Static && candidate.Parameters.Count == arity);
+            if (target is null || !target.Public && method!.Owner != owner.Name)
+                throw Error("VISIBILITY", "no visible static method " + member);
+            return Call(target, TypeIdentifier(owner.Name) + ".", null);
+        }
+
+        private Value TupleConstructor()
+        {
+            Expect("(");
+            var elements = new List<string>();
+            NominalType? elementType = null;
+            do
+            {
+                if (elements.Count == 64) throw Error("LIMIT", "fixed tuple arity budget");
+                Value element = Expression(expected: elementType);
+                if (!element.Type.Scalar)
+                    throw Error("TYPE", "fixed homogeneous tuple supports Copy scalar elements");
+                elementType ??= element.Type;
+                RequireType(element, elementType);
+                elements.Add(element.Code);
+            } while (Take(","));
+            Expect(")");
+            var type = new NominalType("Tuple", elementType, Arity: elements.Count);
+            fixedTupleArities.Add(elements.Count);
+            return new Value(type, Access.Value, $"new {TypeCode(type)}({string.Join(", ", elements)})");
+        }
+
+        private Value TaggedConstructor()
+        {
+            string variant = Current.Text;
+            index++;
+            NominalType type = expectedExpression ??
+                throw Error("TYPE", "tagged constructor requires an expected Option or Result type");
+            if (variant == "None" && type.Option)
+            {
+                if (Take("(")) Expect(")");
+                return new Value(type, Access.Owned, $"{TypeCode(type)}.None()", Writable: true);
+            }
+            NominalType? payload = variant switch
+            {
+                "Some" when type.Option => type.Argument,
+                "Ok" when type.Result => type.Argument,
+                "Err" when type.Result => type.Error,
+                _ => null
+            };
+            if (payload is null) throw Error("TYPE", $"constructor {variant} does not match expected tagged type");
+            string arguments = Arguments([new Parameter("payload", payload,
+                payload.Scalar ? ParameterMode.Value : ParameterMode.ImplicitTake)]);
+            return new Value(type, Access.Owned, $"{TypeCode(type)}.{variant}({arguments})", Writable: true);
+        }
+
+        private Value Postfix(Value receiver)
+        {
+            while (Current.Text is "." or "[")
+            {
+                if (Take("["))
+                {
+                    if (!receiver.Type.Array && !receiver.Type.Tuple)
+                        throw Error("TYPE", "checked projection requires Array or homogeneous Tuple");
+                    Value indexValue = Expression(expected: Int);
+                    RequireType(indexValue, Int);
+                    Expect("]");
+                    if (receiver.Type.Tuple)
+                    {
+                        EnsureReadable(receiver);
+                        receiver = new Value(receiver.Type.Argument!, Access.Value,
+                            $"{receiver.Code}.Get({indexValue.Code})");
+                    }
+                    else receiver = ArrayRead(receiver, indexValue.Code, projection: true);
+                    continue;
+                }
+                Expect(".");
+                string member;
+                if (receiver.Type.Array && Take("set")) member = "set";
+                else member = Name();
+                if (IsLocalActorNativeType(receiver.Type))
+                {
+                    receiver = LocalActorMember(receiver, member);
+                    continue;
+                }
+                if (IsStreamType(receiver.Type))
+                {
+                    receiver = StreamMember(receiver, member);
+                    continue;
+                }
+                if (receiver.Type == BytesType)
+                {
+                    receiver = BytesMember(receiver, member);
+                    continue;
+                }
+                if (IsNioType(receiver.Type))
+                {
+                    receiver = NioMember(receiver, member);
+                    continue;
+                }
+                if (receiver.Type.Channel)
+                {
+                    receiver = ChannelMember(receiver, member);
+                    continue;
+                }
+                if (IsHttpClientType(receiver.Type))
+                {
+                    receiver = HttpClientMember(receiver, member);
+                    continue;
+                }
+                if (IsProcessNativeType(receiver.Type))
+                {
+                    receiver = ProcessNativeMember(receiver, member);
+                    continue;
+                }
+                if (IsHttpNativeType(receiver.Type))
+                {
+                    receiver = HttpMember(receiver, member);
+                    continue;
+                }
+                if (receiver.Type.Array)
+                {
+                    receiver = ArrayMember(receiver, member);
+                    continue;
+                }
+                if (receiver.Type == Text)
+                {
+                    receiver = StringMember(receiver, member);
+                    continue;
+                }
+                if (receiver.Type.Option || receiver.Type.Result)
+                {
+                    receiver = TaggedMember(receiver, member);
+                    continue;
+                }
+                if (receiver.Type == ErrorValue || receiver.Type == IoErrorValue)
+                {
+                    EnsureReadable(receiver);
+                    string property = member switch
+                    {
+                        "message" => "Message",
+                        "name" when receiver.Type == ErrorValue => "Name",
+                        "code" when receiver.Type == IoErrorValue => "Code",
+                        _ => throw Error("TYPE", "unsupported Error property " + member)
+                    };
+                    receiver = new Value(member == "code" ? Int : Text, Access.Value, receiver.Code + "." + property);
+                    continue;
+                }
+                if (receiver.Type.Shared || !classes.TryGetValue(receiver.Type.Name, out Class? owner))
+                    throw Error("RECEIVER", "receiver is not an accessible nominal class");
+                bool sameOwner = method!.Owner == owner.Name;
+                string code = receiver.Code + ".";
+                if (Current.Text == "(" && owner.Methods.TryGetValue(member, out List<Method>? overloads))
+                {
+                    int arity = CallArity();
+                    Method? target = overloads.Find(candidate => !candidate.Static && candidate.Parameters.Count == arity);
+                    if (target is null) throw Error("CALL", "no matching method arity for " + member);
+                    if (!target.Public && !sameOwner) throw Error("VISIBILITY", "private method " + member);
+                    if (target.MutableReceiver) EnsureWritable(receiver);
+                    else EnsureReadable(receiver);
+                    receiver = Call(target, code, receiver);
+                    continue;
+                }
+                Field? field = owner.Fields.Find(field => field.Name == member);
+                if (field is null || !field.Public && !sameOwner)
+                    throw Error("VISIBILITY", "unknown or private field " + member);
+                if (InLocalActorInit && !parsingAssignmentTarget && receiver.Binding?.Type.Name == localActors[method.ActorKey!].State?.Name &&
+                    receiver.Path.Length == 0 && (field.Default is "default!" or "null!") && !localActorInitialized.Contains(member))
+                    throw Error("INIT", "actor state field read before initialization: " + member);
+                if (method.Constructor && receiver.Binding == selfBinding && receiver.Path.Length == 0 &&
+                    !initializingField && !initializedFields.Contains(member))
+                    throw Error("INIT", "field read before initialization: " + member);
+                receiver = new Value(field.Type, field.Type.Scalar ? Access.Value : Access.Borrow,
+                    code + FieldIdentifier(member), receiver.Binding,
+                    receiver.Writable && field.Writable, receiver.Writable && field.Rebind,
+                    receiver.Path + "." + field.Name,
+                    MoveCode: field.Type.Owned && receiver.Path.Length == 0 &&
+                        (receiver.Binding is { Owns: true } || inStateGuard && receiver.Binding is { Writable: true })
+                            ? $"OwnedMove.Take(ref {code}{FieldIdentifier(member)})" : null);
+            }
+            return receiver;
+        }
+
+        private int CallArity()
+        {
+            int nested = 0, count = 0;
+            for (int cursor = index; cursor < tokens.Count; cursor++)
+            {
+                string text = tokens[cursor].Text;
+                if (text == "(" || text == "[") nested++;
+                else if (text == ")" || text == "]")
+                {
+                    if (--nested == 0)
+                        return cursor == index + 1 ? 0 : count + 1;
+                }
+                else if (text == "," && nested == 1) count++;
+                else if (text.Length == 0) break;
+            }
+            throw Error("CALL", "unterminated argument list");
+        }
+
+        private Value ArrayRead(Value receiver, string indexCode, bool projection)
+        {
+            NominalType element = receiver.Type.Argument!;
+            EnsureReadable(receiver);
+            return new Value(element, element.Copy ? Access.Value : Access.Borrow,
+                $"{receiver.Code}.Get({indexCode})", receiver.Binding,
+                !element.Scalar && projection && receiver.Writable, Path: receiver.Path + "[]");
+        }
+
+        private Value ArrayMember(Value receiver, string member)
+        {
+            switch (member)
+            {
+                case "size":
+                    EnsureReadable(receiver);
+                    return new Value(Int, Access.Value, receiver.Code + ".Size");
+                case "get":
+                    return ArrayRead(receiver, Arguments([new Parameter("index", Int, ParameterMode.Value)],
+                        receiver), projection: false);
+                case "get_copy":
+                    if (!receiver.Type.Argument!.Copy)
+                        throw Error("COPY", "get_copy requires a Copy element");
+                    EnsureReadable(receiver);
+                    string at = Arguments([new Parameter("index", Int, ParameterMode.Value)], receiver);
+                    return new Value(new NominalType("Option", receiver.Type.Argument), Access.Owned,
+                        $"{receiver.Code}.GetCopy({at})", Writable: true);
+                case "add":
+                    EnsureWritable(receiver);
+                    NominalType element = receiver.Type.Argument!;
+                    string added = Arguments([new Parameter("value", element,
+                        element.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)], receiver, mutableReceiver: true);
+                    return new Value(Void, Access.Value, $"{receiver.Code}.Add({added})");
+                case "set":
+                    EnsureWritable(receiver);
+                    NominalType replacedType = receiver.Type.Argument!;
+                    string replaced = Arguments([new Parameter("index", Int, ParameterMode.Value),
+                        new Parameter("value", replacedType,
+                            replacedType.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)], receiver, mutableReceiver: true);
+                    return new Value(Void, Access.Value, replacedType == BytesType
+                        ? $"GuestBytes.ReplaceElement({receiver.Code}, {replaced})" : $"{receiver.Code}.Set({replaced})");
+                case "pop":
+                    EnsureWritable(receiver);
+                    Expect("("); Expect(")");
+                    return new Value(new NominalType("Option", receiver.Type.Argument), Access.Owned,
+                        receiver.Code + ".Pop()", Writable: true);
+                default:
+                    throw Error("ARRAY", "unsupported checked Array operation " + member);
+            }
+        }
+
+        private Value StringMember(Value receiver, string member)
+        {
+            EnsureReadable(receiver);
+            switch (member)
+            {
+                case "length":
+                    return new Value(Int, Access.Value, $"GuestText.Length({receiver.Code})");
+                case "codepoints":
+                    Expect("("); Expect(")");
+                    return new Value(new NominalType("Array", Int), Access.Owned,
+                        $"GuestText.Codepoints({receiver.Code})", Writable: true);
+                case "starts_with":
+                    string prefix = Arguments([new Parameter("prefix", Text, ParameterMode.Value)]);
+                    return new Value(Bool, Access.Value,
+                        $"{receiver.Code}.StartsWith({prefix}, StringComparison.Ordinal)");
+                case "replace_literal":
+                    string replacement = Arguments([new Parameter("from", Text, ParameterMode.Value),
+                        new Parameter("to", Text, ParameterMode.Value)]);
+                    return new Value(Text, Access.Value,
+                        $"{receiver.Code}.Replace({replacement}, StringComparison.Ordinal)");
+                default:
+                    throw Error("TEXT", "unsupported checked String operation " + member);
+            }
+        }
+
+        private Value TaggedMember(Value receiver, string member)
+        {
+            if (member == "unwrap_or" && receiver.Type.Option)
+            {
+                NominalType payload = receiver.Type.Argument!;
+                if (!payload.Scalar)
+                    throw Error("TAGGED", "unwrap_or requires a Copy payload in this profile");
+                string fallback = Arguments([new Parameter("fallback", payload, ParameterMode.Value)]);
+                receiver = ConsumeIntrinsicReceiver(receiver);
+                return new Value(payload, Access.Value, $"{receiver.Code}.UnwrapOr({fallback})");
+            }
+            Expect("("); Expect(")");
+            string query = member switch
+            {
+                "is_none" when receiver.Type.Option => "IsNone",
+                "is_some" when receiver.Type.Option => "IsSome",
+                "is_err" when receiver.Type.Result => "IsErr",
+                "is_ok" when receiver.Type.Result => "IsOk",
+                _ => ""
+            };
+            if (query.Length != 0)
+            {
+                EnsureReadable(receiver);
+                return new Value(Bool, Access.Value, receiver.Code + "." + query + "()");
+            }
+            if (member == "unwrap_err" && receiver.Type.Result)
+            {
+                receiver = ConsumeIntrinsicReceiver(receiver);
+                NominalType failure = receiver.Type.Error!;
+                return new Value(failure, failure.Scalar ? Access.Value : Access.Owned,
+                    receiver.Code + ".UnwrapErr()", Writable: failure.Owned && !failure.Shared);
+            }
+            if (member != "unwrap")
+                throw Error("TAGGED", "unsupported checked tagged operation " + member);
+            receiver = ConsumeIntrinsicReceiver(receiver);
+            NominalType result = receiver.Type.Argument!;
+            return new Value(result, result.Scalar ? Access.Value : Access.Owned,
+                receiver.Code + ".Unwrap()", Writable: result.Owned && !result.Shared);
+        }
+
+        private string CallableCode(Method declaration) => FunctionIdentifier(declaration.Owner is null
+            ? sourceByIdentity[declaration.Unit].Canonical(declaration.Name) : declaration.Name);
+
+        private Value Call(Method target, string receiver, Value? receiverValue)
+        {
+            ValidateType(target.Result, allowVoid: true);
+            if (target.Routine && !method!.Routine)
+                throw Error("EFFECT", "fnc cannot call a blocking routine");
+            List<string>? stageArguments = InStageActor && target.Suspend ? [] : null;
+            string arguments = Arguments(target.Parameters, receiverValue, target.MutableReceiver, stageArguments);
+            bool parking = parksForOutput.Contains(target);
+            string mail = parking ? ContextMailCode() : "null";
+            if (parking)
+            {
+                if (inStateGuard || localLoans.Count != 0 || callLoans.Count != 0 ||
+                    !parksForOutput.Contains(method!))
+                    throw Error("EFFECT", "transitive stdout parking requires a checked caller continuation");
+                arguments += (arguments.Length == 0 ? "" : ", ") + mail;
+            }
+            string code = receiver + CallableCode(target) + "(" + arguments + ")";
+            if (stageArguments is not null)
+            {
+                if (target.Result.Void || target.Owner is not null || parking || inStateGuard || localLoans.Count != 0 || callLoans.Count != 0 ||
+                    target.Parameters.Any(parameter => parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow))
+                    throw Error("EFFECT", "stage suspended function requires transferred or copied arguments and a typed result");
+                string context = CurrentActorMail().Code;
+                if (stageArguments.Count == 0) code = $"{context}.StartOperation(() => {code})";
+                else if (stageArguments.Count == 1)
+                    code = $"{context}.StartOperation({stageArguments[0]}, static value => {receiver}{CallableCode(target)}(value))";
+                else
+                {
+                    string captures = "(" + string.Join(", ", stageArguments) + ")";
+                    string bound = string.Join(", ", Enumerable.Range(1, stageArguments.Count).Select(i => $"args.Item{i}"));
+                    code = $"{context}.StartOperation({captures}, static args => {receiver}{CallableCode(target)}({bound}))";
+                }
+            }
+            if (parking && !target.Suspend)
+            {
+                code = $"await SourceHttpEnvironment.Await({code}, {mail})";
+                if (!target.Result.Void) code = "(" + code + ")";
+            }
+            NominalType result = target.Suspend ? new NominalType("Future", target.Result) : target.Result;
+            if (target.Suspend && !target.Result.Void) code = FutureExpression(target.Result, code);
+            return new Value(result, result.Owned ? Access.Owned : Access.Value, code,
+                Writable: result.Owned && !result.Shared,
+                ResponseFuture: !target.Suspend && result.Future && result.Argument == Void);
+        }
+
+        private string FutureExpression(NominalType payload, string task) =>
+            $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>.FromTask({task})";
+
+        private string Arguments(IReadOnlyList<Parameter> formal, Value? receiver = null, bool mutableReceiver = false, List<string>? stageArguments = null)
+        {
+            Expect("(");
+            var actual = new List<string>();
+            var loans = new List<Loan>();
+            void Borrow(Value? value, bool mutable)
+            {
+                if (value?.Binding is not { } source) return;
+                if (mutable) EnsureWritable(value);
+                else EnsureReadable(value);
+                var loan = new Loan(source, value.Path, mutable);
+                loans.Add(loan);
+                callLoans.Add(loan);
+            }
+            Borrow(receiver, mutableReceiver);
+            try
+            {
+                if (!Take(")"))
+                {
+                    do
+                    {
+                        if (actual.Count >= formal.Count) throw Error("CALL", "too many arguments");
+                        Parameter parameter = formal[actual.Count];
+                        Value value = Expression(expected: parameter.Type);
+                        value = CheckArgument(value, parameter.Type, parameter.Mode);
+                        if (parameter.Mode is ParameterMode.Borrow or ParameterMode.MutBorrow)
+                            Borrow(value, parameter.Mode == ParameterMode.MutBorrow);
+                        actual.Add(value.Code);
+                    } while (Take(","));
+                    Expect(")");
+                }
+                if (actual.Count != formal.Count) throw Error("CALL", "wrong argument count");
+                stageArguments?.AddRange(actual);
+                return string.Join(", ", actual);
+            }
+            finally
+            {
+                foreach (Loan loan in loans) callLoans.Remove(loan);
+            }
+        }
+
+        private Value ConsumeIntrinsicReceiver(Value value)
+        {
+            if (value.Mode == Access.Owned) return value;
+            if (value.Mode != Access.Place || value.Binding is not { Owns: true } binding ||
+                HasConflictingLoan(value, mutable: true))
+                throw Error("OWNERSHIP", "consuming operation requires an unborrowed owning receiver");
+            binding.Live = false;
+            return new Value(value.Type, Access.Owned, $"OwnedMove.Take(ref {value.Code})",
+                Writable: !value.Type.Shared);
+        }
+
+        private Value CheckArgument(Value value, NominalType type, ParameterMode mode)
+        {
+            RequireType(value, type);
+            if (mode is ParameterMode.Take or ParameterMode.ImplicitTake && value.Mode != Access.Owned)
+                throw Error("OWNERSHIP", "consuming position requires a fresh value, take! or share!");
+            if (mode == ParameterMode.MutBorrow) EnsureWritable(value);
+            return value;
+        }
+
+        private void RequireType(Value value, NominalType expected)
+        {
+            if (value.Type == expected) return;
+            if (classes.TryGetValue(value.Type.Name, out Class? concrete) &&
+                concrete.Interfaces.Contains(expected)) return;
+            throw Error("TYPE", $"expected {DescribeType(expected)}, found {DescribeType(value.Type)}");
+        }
+
+        private static string DescribeType(NominalType type) => type.Argument is not { } argument ? type.Name :
+            type.Error is { } error ? $"{type.Name}<{DescribeType(argument)}, {DescribeType(error)}>" :
+            $"{type.Name}<{DescribeType(argument)}>";
+
+        private Value Binary(string op, Value left, Value right)
+        {
+            if (op == "is")
+            {
+                if (!left.Type.Shared || left.Type != right.Type ||
+                    left.Mode == Access.Owned || right.Mode == Access.Owned)
+                    throw Error("IDENTITY", "is requires two live Shared handles of the same nominal type");
+                return new Value(Bool, Access.Value, $"object.ReferenceEquals({left.Code}, {right.Code})");
+            }
+            if (op is "&&" or "||")
+            {
+                RequireType(left, Bool); RequireType(right, Bool);
+                return new Value(Bool, Access.Value, $"({left.Code} {op} {right.Code})");
+            }
+            if (op is "eq" or "neq" or "==" or "!=" or "!eq")
+            {
+                if (!left.Type.Scalar || left.Type != right.Type)
+                    throw Error("EQUALITY", "value equality requires the same scalar type");
+                string comparison = op is "eq" or "==" ? "==" : "!=";
+                return new Value(Bool, Access.Value, $"({left.Code} {comparison} {right.Code})");
+            }
+            if (op == "+" && left.Type == Text && right.Type == Text)
+                return new Value(Text, Access.Value, $"({left.Code} + {right.Code})");
+            RequireType(left, Int); RequireType(right, Int);
+            if (op is "<" or ">" or "<=" or ">=")
+                return new Value(Bool, Access.Value, $"({left.Code} {op} {right.Code})");
+            if (op is "<<<" or ">>>" or "ashr")
+            {
+                string shift = op switch { "<<<" => "<<", ">>>" => ">>>", _ => ">>" };
+                // Checked count conversion and explicit interval reject CLR's
+                // masked shift-distance behavior.
+                return new Value(Int, Access.Value,
+                    $"({left.Code} {shift} GuestShift.Count({right.Code}))");
+            }
+            if (op == "^^") op = "^";
+            return new Value(Int, Access.Value, $"checked({left.Code} {op} {right.Code})");
+        }
+    }
+}

@@ -316,8 +316,8 @@ internal static class OptionResultTrapAdmissionTests
                 "pub fnc main():int { return 42; } /* Result /* trap */ Ok Err */");
             _ = OresSourceModuleCompiler.Compile(linkedEntrypoint, new[] { linkedRoot });
 
-            // Canonical .atto import discovery, explicit legacy fallback, and
-            // fail-closed ambiguity when both suffixes exist.
+            // Canonical .atto import discovery and explicit legacy migration.
+            // Chapter 9 requires .atto selection even beside a legacy twin.
             File.WriteAllText(linkedEntrypoint,
                 "import fnc answer from \"./answer\"; pub fnc main():int { return answer(); }");
             string canonicalAnswer = Path.Combine(linkedRoot, "answer.atto");
@@ -327,41 +327,33 @@ internal static class OptionResultTrapAdmissionTests
             if (OresSourceModuleCompiler.Compile(linkedEntrypoint,
                 new[] { linkedRoot }).Sources.Count != 2)
                 throw new Exception("Canonical .atto import did not resolve two exact source units");
-            File.WriteAllText(legacyAnswer, answerSource);
-            try
-            {
-                _ = OresSourceModuleCompiler.Compile(linkedEntrypoint,
-                    new[] { linkedRoot });
-                throw new Exception("Ambiguous .atto/.ores import was silently resolved");
-            }
-            catch (FormatException error) when (
-                error.Message.Contains("Ambiguous AttoLang source import", StringComparison.Ordinal))
-            {
-                // Correct: require an explicit extension, no implicit selection.
-            }
+            File.WriteAllText(legacyAnswer, "pub fnc answer():int { return 7; }");
+            var twin = OresSourceModuleCompiler.Compile(linkedEntrypoint, new[] { linkedRoot });
+            if (!twin.Sources.Any(unit => unit.Path.EndsWith("answer.atto", StringComparison.Ordinal)) ||
+                twin.Sources.Any(unit => unit.Path.EndsWith("answer.ores", StringComparison.Ordinal)))
+                throw new Exception("Canonical unsuffixed import did not select its .atto source");
             File.Delete(canonicalAnswer);
             if (!OperatingSystem.IsWindows())
             {
-                // Dangling canonical aliases must not silently redirect to a
-                // different legacy source identity.
+                // A dangling canonical path remains a failed source admission.
                 File.CreateSymbolicLink(canonicalAnswer,
                     Path.Combine(linkedRoot, "nonexistent-answer.atto"));
-                try
-                {
-                    _ = OresSourceModuleCompiler.Compile(
-                        linkedEntrypoint, new[] { linkedRoot });
-                    throw new Exception("Dangling canonical alias bypassed import ambiguity gate");
-                }
-                catch (FormatException error) when (
-                    error.Message.Contains("Ambiguous AttoLang source import", StringComparison.Ordinal))
-                {
-                    // Correct: presence is checked without following symlinks.
-                }
+                RequireCanonicalMissing();
                 File.Delete(canonicalAnswer);
             }
-            if (OresSourceModuleCompiler.Compile(linkedEntrypoint,
-                new[] { linkedRoot }).Sources.Count != 2)
-                throw new Exception("Legacy .ores import compatibility was lost");
+            RequireCanonicalMissing();
+            File.WriteAllText(linkedEntrypoint,
+                "import fnc answer from \"./answer.ores\"; pub fnc main():int { return answer(); }");
+            if (OresSourceModuleCompiler.Compile(linkedEntrypoint, new[] { linkedRoot }).Sources.Count != 2)
+                throw new Exception("Explicit legacy .ores import compatibility was lost");
+
+            void RequireCanonicalMissing()
+            {
+                try { _ = OresSourceModuleCompiler.Compile(linkedEntrypoint, new[] { linkedRoot }); }
+                catch (FormatException error) when (error.Message.Contains("Source import is missing", StringComparison.Ordinal) ||
+                    error.Message.Contains("Symlink/reparse", StringComparison.Ordinal)) { return; }
+                throw new Exception("Canonical missing or dangling source fell back to .ores");
+            }
         }
         finally
         {

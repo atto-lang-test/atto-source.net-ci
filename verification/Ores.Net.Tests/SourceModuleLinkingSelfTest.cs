@@ -4,6 +4,49 @@ using Ores.Net.Compiler;
 
 internal static class SourceModuleLinkingSelfTest
 {
+    // The same import must resolve, or fail, identically on every platform.
+    private static void PortableImportPaths(string parent)
+    {
+        string root = Path.Combine(parent, "portable");
+        const string library = "pub fnc twice(int n):int { return n * 2; }";
+        void Put(string name, string text)
+        {
+            string path = Path.Combine(root, name);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, text);
+        }
+        SourceModuleCompilation Link(string source)
+        {
+            Put("src/main.atto", "import fnc twice from \"" + source +
+                "\"; pub fnc main():int { return twice(21); }");
+            return OresSourceModuleCompiler.Compile(Path.Combine(root, "src/main.atto"), new[] { root });
+        }
+        long Run(string source)
+        {
+            string dll = Path.Combine(root, "portable.dll");
+            CilEmitter.EmitLibrary(Link(source).Module, dll);
+            using var image = AssemblyDefinition.ReadAssembly(dll);
+            return CfgCilTestInterpreter.Evaluate(image.MainModule.Types
+                .Single(t => t.Name == "OresProgram").Methods.Single(m => m.Name == "Run"));
+        }
+        Put("src/lib.atto", library);
+        Put("src/deep/lib.atto", library);
+        Put("shared/lib.atto", library);
+        Reject(() => Link("+shared/lib.atto"), "project-root import without a manifest");
+        Put(".atto.pkg.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\n");
+        foreach (string source in new[] { "./lib.atto", "./lib", "./deep/lib.atto", "../shared/lib.atto",
+                     "+shared/lib.atto", "+/shared/lib.atto", "+src/lib" })
+            Require(Run(source) == 42, "portable import runs: " + source);
+        foreach (string source in new[] { "./Lib.atto", "./Lib", "./Deep/lib.atto", "+Shared/lib.atto",
+                     "+shared/../src/lib.atto", "+./shared/lib.atto", "+shared//lib.atto", "+", "+/" })
+            Reject(() => Link(source), "nonportable import rejected: " + source);
+        Put(".ores.pkg.toml", "schema_version = \"1\"\n");
+        Reject(() => Link("+shared/lib.atto"), "ambiguous package manifests");
+        File.Delete(Path.Combine(root, ".ores.pkg.toml"));
+        Put(".atto.pkg.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\n[project]\nroot = \"src\"\n");
+        Reject(() => Link("+shared/lib.atto"), "relocated project root is not silently ignored");
+    }
+
     [ModuleInitializer]
     internal static void Run()
     {
@@ -12,6 +55,32 @@ internal static class SourceModuleLinkingSelfTest
         string outside = root + "-outside.ores";
         try
         {
+        string policyPath = Path.Combine(root, "core-policy-alias.atto");
+        File.WriteAllText(policyPath, """
+            import namespace budget_growth_v2 as core_plan from core.budget_growth_v2;
+            import module budget_growth_v2 as old_plan from "atto.alloc/budget_growth_v2";
+            import namespace html_text_width_v1 as core_width from 'core.html_text_width_v1';
+            import module html_text_width_v1 as old_width from "atto.std/html_text_width_v1";
+            pub fnc main(): int {
+              return core_plan.plan(8,8,1,32,24) + old_plan.plan(8,8,1,32,24)
+                + core_width.octet_width(38) + old_width.octet_width(38);
+            }
+            """);
+        var policies = OresSourceModuleCompiler.Compile(policyPath, new[] { root });
+        Require(policies.Sources.Count == 3, "former policy selectors share canonical core source identities");
+        foreach (string unit in new[] { "budget_growth_v2", "html_text_width_v1" })
+        {
+            string digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+                File.ReadAllBytes(Path.Combine("stdlib", "core", unit + ".atto"))));
+            Require(policies.Sources.Single(source => source.Path == "@atto.core/" + unit + ".atto").Sha256 == digest,
+                "policy must resolve the exact pinned shared source: " + unit);
+        }
+        string policyDll = Path.Combine(root, "core-policy.dll");
+        CilEmitter.EmitLibrary(policies.Module, policyDll);
+        using (var image = AssemblyDefinition.ReadAssembly(policyDll))
+            Require(CfgCilTestInterpreter.Evaluate(image.MainModule.Types.Single(t => t.Name == "OresProgram")
+                .Methods.Single(m => m.Name == "Run")) == 42, "both policy aliases execute the shared source");
+
         // Compile and execute the actual .atto compiler-owned modules through CIL.
         // Native AOT runs the same embedded source and identity-pinned linker.
         string coreSicFixture = File.ReadAllText(Path.Combine("core", "tests", "slice_iter_cmp_smoke.atto"));
@@ -49,6 +118,8 @@ internal static class SourceModuleLinkingSelfTest
                 Path.Combine(root, "core-sic-negative.atto"), new[] { root }),
                 "unknown/traversal compiler-owned core paths must fail closed: " + badPath);
         }
+
+            PortableImportPaths(root);
 
             Write("main.ores", "import module left from \"./left\"; import module right from \"./right\"; pub fnc main():int { return left.value(10) + right.value(11); }");
             Write("left.ores", "import fnc twice from \"./base\"; define module left as pub fnc value(int n) -> int { return twice(n); } end");
@@ -347,22 +418,30 @@ internal static class SourceModuleLinkingSelfTest
             Write("main.atto",
                 "import fnc twice from \"./base\"; fnc main():int{return twice(21);}");
             Write("base.ores","pub fnc twice(int n):int{return n * 2;}");
-            // Main's resolver: .atto is canonical, .ores legacy; when both
-            // spellings exist the unsuffixed import is ambiguous and denied.
-            Reject(() => OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root}),
-                "unsuffixed import with both .atto and .ores candidates", "Ambiguous AttoLang source import");
+            // A canonical importer selects its .atto twin, even if .ores
+            // exists beside it. Legacy importers retain their fallback.
+            Write("base.ores", "pub fnc twice(int n):int{return 7;}");
+            var canonicalTwin = OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root});
+            Require(canonicalTwin.Sources.Any(x=>x.Path.EndsWith("base.atto")) &&
+                    !canonicalTwin.Sources.Any(x=>x.Path.EndsWith("base.ores")),
+                "canonical unsuffixed import must select only .atto");
+            string twinAssembly = Path.Combine(root,"AttoCanonicalTwin.dll");
+            CilEmitter.EmitLibrary(canonicalTwin.Module, twinAssembly);
+            using (var twinImage = AssemblyDefinition.ReadAssembly(twinAssembly))
+                Require(CfgCilTestInterpreter.Evaluate(twinImage.MainModule.Types.Single(t => t.Name == "OresProgram")
+                    .Methods.Single(m => m.Name == "Run")) == 42, "canonical twin guest result");
             File.Delete(Path.Combine(root,"base.atto"));
-            var suffix = OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root});
-            Require(suffix.Sources.Any(x=>x.Path.EndsWith("base.ores")) &&
-                    !suffix.Sources.Any(x=>x.Path.EndsWith("base.atto")),
-                "unsuffixed import resolves the only existing legacy .ores candidate");
+            Reject(() => OresSourceModuleCompiler.Compile(Path.Combine(root,"main.atto"),new[]{root}),
+                "canonical extensionless import cannot fall back to legacy", "Source import is missing");
+            Write("base.ores", "pub fnc twice(int n):int{return n * 2;}");
+            Write("legacy-entry.ores", "import fnc twice from \"./base\"; fnc main():int{return twice(21);}");
+            var legacySuffix = OresSourceModuleCompiler.Compile(Path.Combine(root,"legacy-entry.ores"),new[]{root});
+            Require(legacySuffix.Sources.Any(x=>x.Path.EndsWith("base.ores")), "legacy importer preserves legacy fallback");
             string suffixAssembly = Path.Combine(root,"AttoUnsuffixedLegacy.dll");
-            CilEmitter.EmitLibrary(suffix.Module, suffixAssembly);
+            CilEmitter.EmitLibrary(legacySuffix.Module, suffixAssembly);
             using (var suffixImage = AssemblyDefinition.ReadAssembly(suffixAssembly))
-                Require(CfgCilTestInterpreter.Evaluate(
-                    suffixImage.MainModule.Types.Single(t => t.Name == "OresProgram")
-                        .Methods.Single(m => m.Name == "Run"))==42,
-                    "legacy extension fallback must be executable and preserve called semantics");
+                Require(CfgCilTestInterpreter.Evaluate(suffixImage.MainModule.Types.Single(t => t.Name == "OresProgram")
+                    .Methods.Single(m => m.Name == "Run")) == 42, "legacy fallback guest result");
             string externalAtto = root+"-outside.atto";
             try
             {
@@ -635,6 +714,59 @@ internal static class SourceModuleLinkingSelfTest
                         "Numeric CIL differential checksum disagrees with independent Forge oracle");
                 }
             }
+            string packageApp = Path.Combine(root, "declared-app");
+            string packageProvider = Path.Combine(root, "declared-provider");
+            Directory.CreateDirectory(packageApp);
+            Directory.CreateDirectory(packageProvider);
+            string packageEntry = Path.Combine(packageApp, "main.atto");
+            string providerFile = Path.Combine(packageProvider, "provider.atto");
+            File.WriteAllText(Path.Combine(packageApp, ".atto.pkg.toml"), """
+                [package]
+                name = "@acme.demo.app"
+                version = "1.0.0"
+                [dependencies]
+                "@acme.demo.provider" = { path = "../declared-provider" }
+                """);
+            string providerManifest = """
+                [package]
+                name = "@acme.demo.provider"
+                version = "1.0.0"
+                [namespaces]
+                "routing.api" = "provider.atto"
+                [exports]
+                "public/router" = "routing.api"
+                """;
+            File.WriteAllText(Path.Combine(packageProvider, ".atto.pkg.toml"), providerManifest);
+            const string providerSource = "namespace routing.api; define pub module router as pub fnc twice(int n): int { return n * 2; } fnc hidden(): int { return 1; } end";
+            File.WriteAllText(providerFile, providerSource);
+            const string packageMain = "import module router as route from pkg '@acme.demo.provider/public/router'; pub fnc main(): int { return route.twice(21); }";
+            File.WriteAllText(packageEntry, packageMain);
+            SourceModuleCompilation CompilePackage() => OresSourceModuleCompiler.Compile(packageEntry, new[] { packageApp });
+            var packageCompiled = CompilePackage();
+            Require(packageCompiled.Sources.Count == 4 && packageCompiled.Sources.Any(w => w.Path == "pkg/@acme.demo.provider/.atto.pkg.toml"),
+                "declared path package graph records both source and manifest identities");
+            string packageAssembly = Path.Combine(packageApp, "OresGenerated.dll");
+            CilEmitter.EmitLibrary(packageCompiled.Module, packageAssembly);
+            using (var image = AssemblyDefinition.ReadAssembly(packageAssembly))
+                Require(CfgCilTestInterpreter.Evaluate(image.MainModule.Types.Single(t => t.Name == "OresProgram").Methods.Single(m => m.Name == "Run")) == 42,
+                    "declared package public module alias executes via linked CIL");
+            foreach (var bad in new[] {
+                (source: packageMain.Replace("@acme.demo.provider", "@acme.demo.absent"), diagnostic: "E_PACKAGE_UNDECLARED"),
+                (source: packageMain.Replace("public/router", "provider.atto"), diagnostic: "E_PACKAGE_NAMESPACE"),
+                (source: packageMain.Replace("pkg '@acme.demo.provider/public/router'", "\"../declared-provider/provider.atto\""), diagnostic: "E_PACKAGE_UNDECLARED") })
+            {
+                File.WriteAllText(packageEntry, bad.source);
+                Reject(CompilePackage, "invalid package import", bad.diagnostic);
+            }
+            File.WriteAllText(packageEntry, packageMain);
+            File.WriteAllText(providerFile, providerSource.Replace("pub module", "module"));
+            Reject(CompilePackage, "private package module", "E_PACKAGE_NAMESPACE");
+            File.WriteAllText(providerFile, providerSource.Replace("namespace routing.api", "namespace routing.other"));
+            Reject(CompilePackage, "namespace ownership mismatch", "E_PACKAGE_NAMESPACE");
+            File.WriteAllText(providerFile, providerSource);
+            File.WriteAllText(Path.Combine(packageProvider, ".atto.pkg.toml"), providerManifest + "\n[dependencies]\n\"@acme.demo.app\" = { path = \"../declared-app\" }\n");
+            Reject(CompilePackage, "cyclic declared package graph", "E_PACKAGE_CYCLE");
+            Console.WriteLine("PASS declared path package exports, CIL result and negative graph boundaries");
             Console.WriteLine("PASS compiler-emitted canonical numeric CIL: 30000 parameterized signed-i64 differential results");
             Console.WriteLine("PASS canonical numeric.atto compiler-owned 12 CIL results, six aliases, shadowing and negative imports");
             Console.WriteLine("PASS canonical .atto negative imports, nested package authority, witness and path guards");

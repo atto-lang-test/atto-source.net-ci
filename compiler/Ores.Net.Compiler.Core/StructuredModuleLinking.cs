@@ -4,12 +4,14 @@ using System.Text;
 
 namespace Ores.Net.Compiler;
 
-internal sealed record SourceImport(string Kind, string Name, string Specifier, int Offset);
+internal sealed record SourceImport(string Kind, string Name, string Specifier, int Offset,
+    string? ExportedName = null, bool Package = false);
 internal sealed record StructuredLinkedUnit(StructuredProgram Program, string? ModuleName,
     IReadOnlyDictionary<string, StructuredFunction> Exports);
 internal sealed record LinkedModuleContext(string UnitIdentity, bool Entry,
     IReadOnlyDictionary<string, StructuredFunction> Bindings,
-    IReadOnlyDictionary<string, StructuredFunction> Methods, IReadOnlyList<string> MethodOrder)
+    IReadOnlyDictionary<string, StructuredFunction> Methods, IReadOnlyList<string> MethodOrder,
+    string? ExpectedPackageNamespace = null)
 {
     internal bool AllowsHostedText => !UnitIdentity.StartsWith('@') &&
         UnitIdentity.EndsWith(".atto", StringComparison.Ordinal);
@@ -19,6 +21,12 @@ internal sealed record LinkedModuleContext(string UnitIdentity, bool Entry,
 }
 
 public sealed record SourceUnitIdentity(string Path, string Sha256, int Utf8Bytes);
+
+internal sealed record ResolvedSourceImport(SourceImport Import, string TargetIdentity);
+internal sealed record ResolvedSourceUnit(string Identity, string Source, bool Entry,
+    string? ExpectedNamespace, IReadOnlyList<ResolvedSourceImport> Imports);
+internal sealed record ResolvedSourceGraph(IReadOnlyList<ResolvedSourceUnit> Units,
+    IReadOnlyList<SourceUnitIdentity> Witnesses, string GraphSha256);
 
 /// <summary>Verified static CIL module and identities of the exact admitted bytes.</summary>
 public sealed class SourceModuleCompilation
@@ -76,14 +84,24 @@ public static class OresSourceModuleCompiler
             ["core/mem"] = ("core", "Atto.Lib.Core.Mem", "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4"),
             ["core/byte_budget"] = ("core", "Atto.Lib.Core.ByteBudget", "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876"),
             ["core/borrow_ranges"] = ("core", "Atto.Lib.Core.BorrowRanges", "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44"),
-            ["core/arena_limits"] = ("core", "Atto.Lib.Core.ArenaLimits", "dd7fddf0dfcf33f0c00221969271f55266593327afa126fc2e6042910e21ab36"),
+            ["core/arena_limits"] = ("core", "Atto.Lib.Core.ArenaLimits", "c472fde2c33e6abcd43d62709e1825bb1a1bb22ff13a2669413cf28b3252df5c"),
             ["alloc/arena_lifecycle"] = ("alloc", "Atto.Lib.Alloc.ArenaLifecycle", "6524664ceecad25ff5d61569ef207950b413be4f7712f59dc5e666faf79ce804"),
             ["alloc/capacity_plan"] = ("alloc", "Atto.Lib.Alloc.CapacityPlan", "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428"),
             ["std/stream_watermarks"] = ("std", "Atto.Lib.Std.StreamWatermarks", "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41"),
             ["std/fs_text_policy"] = ("std", "Atto.Lib.Std.FsTextPolicy", "38b20ee2f06f4bfa785e17f62e67c41b3ed00f5595ce0fe779a5b55cc280175d"),
-            ["core/utf8_width_v1"] = ("core", "Atto.Lib.Core.Utf8WidthV1", "77e2b3fc4dc2ef41b261d63dddc92a8ebb8c309f8faca691d6dc78e26deabdbd"),
-            ["alloc/budget_growth_v2"] = ("alloc", "Atto.Lib.Alloc.BudgetGrowthV2", "bfcdc8e8a3facab39f4812f9806095c6b468ee21f5ef759e7abf6418c9ef86cc"),
-            ["std/html_text_width_v1"] = ("std", "Atto.Lib.Std.HtmlTextWidthV1", "86c8419a6d9c9f96fb2939acb8a7e5a92adf0cc1ed59b31d082384778cab34e0"),
+            ["core/utf8_width_v1"] = ("core", "Atto.Lib.Core.Utf8WidthV1", "eb6ec2e83eac3d07a798fb49e4e6c8dd09e2af104d1d9ea733d2ef17b67683bf"),
+            ["core/budget_growth_v2"] = ("core", "Atto.Lib.Core.BudgetGrowthV2", "5d5d6baf82a03f6f46864f3bd461ed24a00b854d0f349606b817af7f3f86eba7"),
+            // Exact atto-common-source 5eea9d73 allocation String source.
+            ["alloc/string"] = ("alloc", "Atto.Lib.Alloc.String", "d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47"),
+            ["core/html_text_width_v1"] = ("core", "Atto.Lib.Core.HtmlTextWidthV1", "5269bef3fc9214df54da131d68ca681ec1f531f0aeb4c4d0eb56d4d1ee5d0459"),
+            // Exact atto-common-source 5eea9d73 text-object JSON source.
+            ["std/json_text_object"] = ("std", "Atto.Lib.Std.JsonTextObject", "15dc738ffc789b0884ff8d4895e542d6f6e299125f8096ae48d188a38f4ab8f2"),
+            ["std/stream"] = ("std", "Atto.Lib.Std.NativeStream", "ff048925228490045d1979582bc1d591ecef3f0e8b8ccdae8336dec7a1f2cc8f"),
+            ["std/rx"] = ("std", "Atto.Lib.Std.NativeRx", "468bef841546327fc6772ec622e06f10d35c11428a8411a0a7e2614b4b99cfba"),
+            ["std/flow"] = ("std", "Atto.Lib.Std.NativeFlow", "6aa0456f69f2285c00f4e7d3ee72c1e5ea5f3a30334d30abc6aafcaac009ec72"),
+            ["std/http"] = ("std", "Atto.Lib.Std.NativeHttp", "0a950fa32297169c49fc59c666c738cff202f1ac0f360947738682b948a25cae"),
+            ["std/fs"] = ("std", "Atto.Lib.Std.NativeFs", "900fa1ad8244dd24a13208a0b0fcbd9e1f87aa86fd4d11af9fb0157748d01b70"),
+            ["std/db/sqlite"] = ("std", "Atto.Lib.Std.NativeSqlite", "9dd8934d6b0366e7d49eec36d5677da7d998c602abe3c0ef6502c581b2b474ba"),
         };
     private static readonly HashSet<string> V1Catalog = new(StringComparer.Ordinal)
     {
@@ -108,9 +126,11 @@ public static class OresSourceModuleCompiler
         string layer = root.Replace("atto.", "", StringComparison.Ordinal).TrimEnd('/');
         string unit = specifier[root.Length..];
         if (unit.EndsWith(".atto", StringComparison.Ordinal)) unit = unit[..^5];
-        bool valid = unit.Length is > 0 and <= 64 && unit[0] is >= 'a' and <= 'z' &&
+        bool valid = layer == "std" && unit == "db/sqlite" ||
+            unit.Length is > 0 and <= 64 && unit[0] is >= 'a' and <= 'z' &&
             unit.All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_');
         string key = layer + "/" + unit;
+        if (key is "alloc/budget_growth_v2" or "std/html_text_width_v1") key = "core/" + unit;
         if (valid && V1Units.ContainsKey(key)) return "@atto." + key + ".atto";
         // Hosted std keeps its historical diagnostic phrase on every root.
         string legacy = layer == "std" ? " (unsupported compiler-owned AttoLang library namespace)" : "";
@@ -124,41 +144,25 @@ public static class OresSourceModuleCompiler
 
     public static SourceModuleCompilation Compile(string entrypoint, IReadOnlyList<string> sourceRoots)
     {
-        ArgumentNullException.ThrowIfNull(entrypoint);
-        ArgumentNullException.ThrowIfNull(sourceRoots);
-        if (sourceRoots.Count is < 1 or > 16) throw new FormatException("Explicit source roots required (maximum 16)");
-        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var roots = sourceRoots.Select(root => Path.TrimEndingDirectorySeparator(Path.GetFullPath(root))).ToArray();
-        if (roots.Distinct(comparer).Count() != roots.Length) throw new FormatException("Duplicate source root");
-        foreach (string root in roots)
-        {
-            if (!Directory.Exists(root)) throw new FormatException("Source root does not exist");
-            RejectReparse(root);
-        }
-        var units = new Dictionary<string, Unit>(comparer);
-        var states = new Dictionary<string, int>(comparer);
-        var ordered = new List<Unit>();
-        int totalBytes = 0;
-        string entry = AdmitPath(Path.GetFullPath(entrypoint));
-        Visit(entry, 0);
-
+        ResolvedSourceGraph graph = LoadGraph(entrypoint, sourceRoots, ownedNominal: false);
         var methods = new Dictionary<string, StructuredFunction>(StringComparer.Ordinal);
         var order = new List<string>();
-        var parsed = new Dictionary<string, StructuredLinkedUnit>(comparer);
+        var parsed = new Dictionary<string, StructuredLinkedUnit>(StringComparer.Ordinal);
         StructuredProgram? rootProgram = null;
-        foreach (var unit in ordered)
+        foreach (var unit in graph.Units)
         {
             var bindings = new Dictionary<string, StructuredFunction>(StringComparer.Ordinal);
             var importedNames = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var import in unit.Imports)
+            foreach (var resolved in unit.Imports)
             {
+                SourceImport import = resolved.Import;
                 if (!importedNames.Add(import.Name)) throw new FormatException($"Duplicate import binding '{import.Name}' in {unit.Identity}");
-                string targetPath = Resolve(unit.PhysicalPath, import.Specifier);
+                string targetPath = resolved.TargetIdentity;
                 var target = parsed[targetPath];
                 if (import.Kind == "fnc")
                 {
-                    if (!target.Exports.TryGetValue(import.Name, out var declaration))
-                        throw new FormatException($"Import '{import.Name}' does not name a public function in {units[targetPath].Identity}");
+                    if (!target.Exports.TryGetValue(import.ExportedName ?? import.Name, out var declaration))
+                        throw new FormatException($"Import '{import.Name}' does not name a public function in {targetPath}");
                     if (!bindings.TryAdd(import.Name, declaration)) throw new FormatException("Duplicate imported callable");
                 }
                 else
@@ -167,8 +171,8 @@ public static class OresSourceModuleCompiler
                     // name. A canonical builtin 'import * as alias' may choose
                     // a local alias but can only target the authenticated pinned
                     // Core namespace identities resolved below.
-                    if (import.Kind != "builtin_namespace" && target.ModuleName != import.Name)
-                        throw new FormatException($"Module import '{import.Name}' does not match declared module in {units[targetPath].Identity}");
+                    if (import.Kind != "builtin_namespace" && target.ModuleName != (import.ExportedName ?? import.Name))
+                        throw new FormatException($"Module import '{import.Name}' does not match declared module in {targetPath}");
                     if (import.Kind == "builtin_namespace" &&
                         targetPath is not (CoreMath or CoreHash or CoreCell))
                         throw new FormatException("Core namespace wildcard importer lost canonical builtin identity");
@@ -181,19 +185,59 @@ public static class OresSourceModuleCompiler
             try
             {
                 linked = OresStructuredParser.ParseLinked(unit.Source,
-                    new LinkedModuleContext(unit.Identity, comparer.Equals(unit.PhysicalPath, entry),
-                        bindings, methods, order));
+                    new LinkedModuleContext(unit.Identity, unit.Entry,
+                        bindings, methods, order, unit.ExpectedNamespace));
             }
             catch (FormatException failure)
             { throw new FormatException($"{unit.Identity}: {failure.Message}", failure); }
-            parsed.Add(unit.PhysicalPath, linked);
+            parsed.Add(unit.Identity, linked);
             methods = new Dictionary<string, StructuredFunction>(linked.Program.Functions!, StringComparer.Ordinal);
             order = new List<string>(linked.Program.FunctionOrder!);
-            if (comparer.Equals(unit.PhysicalPath, entry)) rootProgram = linked.Program;
+            if (unit.Entry) rootProgram = linked.Program;
         }
-        var witnesses = ordered.Select(u => u.Witness).OrderBy(w => w.Path, StringComparer.Ordinal).ToArray();
-        var graphText = string.Concat(witnesses.Select(w => w.Path + "\0" + w.Sha256 + "\n"));
         return new SourceModuleCompilation(OresStructuredCfgLowering.LowerModule(rootProgram!),
+            graph.Witnesses, graph.GraphSha256);
+    }
+
+    internal static ResolvedSourceGraph LoadGraph(string entrypoint, IReadOnlyList<string> sourceRoots,
+        bool ownedNominal)
+    {
+        ArgumentNullException.ThrowIfNull(entrypoint);
+        ArgumentNullException.ThrowIfNull(sourceRoots);
+        if (sourceRoots.Count is < 1 or > 16) throw new FormatException("Explicit source roots required (maximum 16)");
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var roots = sourceRoots.Select(root => Path.TrimEndingDirectorySeparator(Path.GetFullPath(root))).ToArray();
+        if (roots.Distinct(comparer).Count() != roots.Length) throw new FormatException("Duplicate source root");
+        foreach (string root in roots)
+        {
+            if (!Directory.Exists(root)) throw new FormatException("Source root does not exist");
+            RejectReparse(root);
+        }
+        string entryPath = Path.GetFullPath(entrypoint);
+        int entryRoot = RootIndex(entryPath);
+        if (entryRoot < 0) throw new FormatException("Source import escapes explicit source roots");
+        DeclaredPathPackageGraph? packageGraph = DeclaredPathPackageGraph.Discover(entryPath, roots[entryRoot]);
+        if (packageGraph is not null)
+        {
+            roots = roots.Concat(packageGraph.DependencyRoots).Distinct(comparer).ToArray();
+        }
+        var units = new Dictionary<string, Unit>(comparer);
+        var states = new Dictionary<string, int>(comparer);
+        var ordered = new List<Unit>();
+        int totalBytes = 0;
+        string entry = AdmitPath(entryPath);
+        Visit(entry, 0);
+
+        var witnesses = ordered.Select(unit => unit.Witness)
+            .Concat(packageGraph?.ManifestWitnesses ?? Enumerable.Empty<SourceUnitIdentity>())
+            .OrderBy(witness => witness.Path, StringComparer.Ordinal).ToArray();
+        var graphText = string.Concat(witnesses.Select(witness => witness.Path + "\0" + witness.Sha256 + "\n"));
+        var resolvedUnits = ordered.Select(unit => new ResolvedSourceUnit(unit.Identity, unit.Source,
+            comparer.Equals(unit.PhysicalPath, entry), PackageNamespace(unit.PhysicalPath),
+            Array.AsReadOnly(unit.Imports.Select(import =>
+                new ResolvedSourceImport(import, units[Resolve(unit.PhysicalPath, import)].Identity)).ToArray())))
+            .ToArray();
+        return new ResolvedSourceGraph(Array.AsReadOnly(resolvedUnits),
             Array.AsReadOnly(witnesses), Convert.ToHexStringLower(SHA256.HashData(Utf8.GetBytes(graphText))));
 
         void Visit(string path, int depth)
@@ -219,17 +263,30 @@ public static class OresSourceModuleCompiler
                 : Identity(path);
             var unit = new Unit(path, identity, source,
                 new SourceUnitIdentity(identity, Convert.ToHexStringLower(SHA256.HashData(bytes)), bytes.Length),
-                OresStructuredParser.ReadLinkedImports(source,
-                    path is CoreMath or CoreHash or CoreCell));
+                ownedNominal
+                    ? OresStructuredParser.ReadNominalImportHeader(source, PackageNamespace(path), path is CoreMath or CoreHash or CoreCell)
+                    : PackageNamespace(path) is { } expectedNamespace
+                        ? OresStructuredParser.ReadPackageLinkedImports(source, expectedNamespace)
+                        : OresStructuredParser.ReadLinkedImports(source, path is CoreMath or CoreHash or CoreCell));
             units.Add(path, unit);
             states.Add(path, 1);
-            foreach (var import in unit.Imports) Visit(Resolve(path, import.Specifier), depth + 1);
+            foreach (var import in unit.Imports) Visit(Resolve(path, import), depth + 1);
             states[path] = 2;
             ordered.Add(unit);
         }
 
-        string Resolve(string importer, string specifier)
+        string? PackageNamespace(string path) => IsBundled(path) || comparer.Equals(path, entry)
+            ? null : packageGraph?.NamespaceForPath(path);
+
+        string Resolve(string importer, SourceImport import)
         {
+            string specifier = import.Specifier;
+            if (import.Package)
+            {
+                if (packageGraph is null || IsBundled(importer))
+                    throw new FormatException("E_PACKAGE_UNDECLARED: no declared package dependency graph");
+                return AdmitPath(packageGraph.ResolveExport(importer, specifier));
+            }
             if (specifier is "atto.core/identity" or "atto.core/identity.atto" or
                 "atto.core/identity.ores" or "ores.core/identity" or
                 "ores.core/identity.atto" or "ores.core/identity.ores")
@@ -263,16 +320,19 @@ public static class OresSourceModuleCompiler
                 throw new FormatException("unsupported compiler-owned AttoLang library namespace");
             if (importer is CoreIdentity or CoreNumeric or CoreMath or CoreHash or CoreCell or CoreSlice or CoreIter || IsBundled(importer))
                 throw new FormatException("compiler-owned Core module cannot import ambient source files");
-            if (!(specifier.StartsWith("./", StringComparison.Ordinal) || specifier.StartsWith("../", StringComparison.Ordinal)) ||
+            bool fromRoot = specifier.StartsWith('+');
+            if (!(fromRoot || specifier.StartsWith("./", StringComparison.Ordinal) || specifier.StartsWith("../", StringComparison.Ordinal)) ||
                 specifier.Length > 4096 || specifier.EndsWith('/') || specifier.Contains("//", StringComparison.Ordinal) ||
                 specifier.Any(c => char.IsControl(c) || c is '\\' or ':'))
-                throw new FormatException("Module imports require explicit local ./ or ../ source paths");
-            string path = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(importer)!, specifier));
+                throw new FormatException("Module imports require an explicit ./, ../ or project-root + source path");
+            string path = fromRoot
+                ? ProjectRootPath(importer, specifier)
+                : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(importer)!, specifier));
             if (Path.GetExtension(path).Length == 0)
             {
-                // .atto is canonical, .ores is legacy-compatible. Do not let
-                // directory contents silently choose between two existing
-                // files of the same logical import name.
+                // An unsuffixed canonical import selects only .atto. The
+                // legacy importer retains its existing explicit ambiguity
+                // and migration fallback policy.
                 if (RootIndex(path) < 0)
                     throw new FormatException("Source import escapes explicit source roots");
                 string canonical = path + ".atto";
@@ -280,17 +340,50 @@ public static class OresSourceModuleCompiler
                 // A dangling symlink is still a source identity candidate;
                 // File.Exists alone can silently ignore one and choose the
                 // other suffix. Probe without following the candidate.
-                bool hasCanonical = ProjectRootSourceResolver.MarkerExistsNoFollow(canonical);
-                bool hasLegacy = ProjectRootSourceResolver.MarkerExistsNoFollow(legacy);
-                if (hasCanonical && hasLegacy)
-                    throw new FormatException("Ambiguous AttoLang source import: use an explicit .atto or .ores suffix");
-                path = hasCanonical ? canonical : legacy;
+                if (Path.GetExtension(importer) == ".atto")
+                    path = canonical;
+                else
+                {
+                    bool hasCanonical = ProjectRootSourceResolver.MarkerExistsNoFollow(canonical);
+                    bool hasLegacy = ProjectRootSourceResolver.MarkerExistsNoFollow(legacy);
+                    if (hasCanonical && hasLegacy)
+                        throw new FormatException("Ambiguous AttoLang source import: use an explicit .atto or .ores suffix");
+                    path = hasCanonical ? canonical : legacy;
+                }
             }
+            packageGraph?.RequireSameOwner(importer, path);
             return AdmitPath(path);
+        }
+
+        // "+src/x" is canonical; "+/src/x" is the older spelling of the same path.
+        string ProjectRootPath(string importer, string specifier)
+        {
+            string suffix = specifier[(specifier.StartsWith("+/", StringComparison.Ordinal) ? 2 : 1)..];
+            if (suffix.Split('/').Any(part => part is "" or "." or ".."))
+                throw new FormatException("Project-root import has an empty, dot or parent component");
+            if (packageGraph?.Owner(importer) is { } declaredPackage)
+                return Path.GetFullPath(Path.Combine(declaredPackage.Directory, suffix));
+            string root = roots[RootIndex(importer)];
+            string[] manifests = new[] { ".atto.pkg.toml", ".ores.pkg.toml" }
+                .Select(name => Path.Combine(root, name))
+                .Where(ProjectRootSourceResolver.MarkerExistsNoFollow).ToArray();
+            if (manifests.Length != 1)
+                throw new FormatException("Project-root imports require exactly one package manifest in the source root");
+            RejectReparse(manifests[0]);
+            if (new FileInfo(manifests[0]).Length > 65_536)
+                throw new FormatException("project manifest exceeds 64 KiB");
+            // A relocated root is not implemented here. Refuse it instead of
+            // resolving the import against the wrong folder.
+            if (File.ReadLines(manifests[0]).Any(line =>
+                    line.TrimStart().TrimStart('[').TrimStart().TrimStart('"', '\'')
+                        .StartsWith("project", StringComparison.Ordinal)))
+                throw new FormatException("[project] settings are not supported for project-root imports");
+            return Path.GetFullPath(Path.Combine(root, suffix));
         }
 
         string AdmitPath(string path)
         {
+            packageGraph?.AdmitSource(path);
             string extension = Path.GetExtension(path);
             if ((extension != ".atto" && extension != ".ores") || !File.Exists(path))
                 throw new FormatException("Source import is missing or not .atto/.ores");
@@ -299,6 +392,7 @@ public static class OresSourceModuleCompiler
             string cursor = roots[owner];
             foreach (string component in Path.GetRelativePath(cursor, path).Split(Path.DirectorySeparatorChar))
             {
+                ProjectRootSourceResolver.RequireExactSpelling(cursor, component);
                 cursor = Path.Combine(cursor, component);
                 RejectReparse(cursor);
                 if (Directory.Exists(cursor) &&
@@ -325,6 +419,8 @@ public static class OresSourceModuleCompiler
 
         string Identity(string path)
         {
+            if (packageGraph?.Owner(path) is { } package)
+                return packageGraph.Identity(path, package);
             int owner = RootIndex(path);
             return owner.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/" +
                 Path.GetRelativePath(roots[owner], path).Replace('\\', '/');

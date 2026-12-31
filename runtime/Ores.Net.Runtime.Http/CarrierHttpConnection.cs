@@ -1,0 +1,379 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Ores.Net.Runtime.Http;
+
+internal sealed class HttpFramingException(int status) : IOException
+{
+    internal int Status { get; } = status;
+}
+
+/// <summary>Bounded sequential HTTP/1.1 exchanges on a nonblocking socket. Every data
+/// plane operation registers with the root actor runtime's readiness service.
+/// The connection owns the framing bytes and never grants the socket to guest
+/// code. Protocol and admission errors retire the connection; a completed
+/// non-pipelined exchange can admit its next request.</summary>
+internal sealed class CarrierHttpConnection : IDisposable
+{
+    private sealed class Transport(Socket socket, SocketReadinessReactor reactor)
+    {
+        internal Socket Socket { get; } = socket;
+        internal SocketReadinessReactor Reactor { get; } = reactor;
+        internal byte[] Input { get; } = new byte[8192];
+        internal int Begin, End, Disposed;
+    }
+
+    private readonly Transport _transport;
+    internal CarrierHttpConnection(Socket socket, SocketReadinessReactor reactor)
+        : this(new Transport(socket, reactor)) { }
+    private CarrierHttpConnection(Transport transport) => _transport = transport;
+
+    private const int MaxHeaderBytes = 8192;
+    private const int MaxLineBytes = 8192;
+    private const int MaxHeaderFields = 64;
+    private const int MaxChunkCount = 16384;
+    private int _started, _nextCreated;
+    private bool _closeAfterResponse = true, _finished;
+    private int _headerBytes;
+    internal long AdmittedNs { get; private set; }
+    internal void MarkAdmitted() => AdmittedNs = SourceHttpEnvironment.MonotonicNanoseconds();
+    internal string Method { get; private set; } = "";
+    internal string Path { get; private set; } = "/";
+    internal string Target { get; private set; } = "/";
+    internal bool HasStarted => Volatile.Read(ref _started) != 0;
+    internal bool CanReuse => _finished && !_closeAfterResponse;
+    internal void ForceClose() => _closeAfterResponse = true;
+
+    // Each response-complete exchange retains immutable framing metadata
+    // even if its actor has not retired. The next exchange gets a fresh
+    // capability over the same carrier-owned socket and input buffer.
+    internal async Task<CarrierHttpConnection> NextRequestAsync(CancellationToken cancellation)
+    {
+        if (!CanReuse || Interlocked.Exchange(ref _nextCreated, 1) != 0)
+            throw new InvalidOperationException("HTTP exchange cannot be reused");
+        var next = new CarrierHttpConnection(_transport);
+        await next.FillAsync(cancellation);
+        return next;
+    }
+
+    internal Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    internal async Task<byte[]> ReadRequestAsync(int maximumBody, CancellationToken cancellation)
+    {
+        string request = await ReadLineAsync(MaxLineBytes, cancellation);
+        if (request.Length == 0) throw new HttpFramingException(400);
+        string[] parts = request.Split(' ');
+        if (parts.Length != 3 || parts[0].Length == 0 || !parts[0].All(IsToken) ||
+            parts[2] != "HTTP/1.1" || parts[1].Length == 0 || parts[1][0] != '/' ||
+            parts[1].Any(c => c <= ' ' || c >= 127 || c == '#'))
+            throw new HttpFramingException(400);
+        Method = parts[0];
+        Target = parts[1];
+        Path = Target.Split('?', 2)[0];
+        _headerBytes = request.Length + 2;
+        for (int count = 0;; count++)
+        {
+            string line = await ReadLineAsync(MaxLineBytes, cancellation);
+            _headerBytes += line.Length + 2;
+            if (_headerBytes > MaxHeaderBytes) throw new HttpFramingException(400);
+            if (line.Length == 0) break;
+            if (count >= MaxHeaderFields) throw new HttpFramingException(400);
+            int delimiter = line.IndexOf(':');
+            if (delimiter <= 0 || !line[..delimiter].All(IsToken))
+                throw new HttpFramingException(400);
+            string name = line[..delimiter];
+            string value = line[(delimiter + 1)..].Trim(' ', '\t');
+            if (value.Any(c => c < ' ' && c != '\t' || c == 127))
+                throw new HttpFramingException(400);
+            if (Headers.TryGetValue(name, out string? previous))
+            {
+                if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                    throw new HttpFramingException(400);
+                Headers[name] = previous + ", " + value;
+            }
+            else Headers.Add(name, value);
+        }
+        if (!Headers.TryGetValue("Host", out string? host) || !ValidAuthority(host))
+            throw new HttpFramingException(400);
+        bool hasLength = Headers.TryGetValue("Content-Length", out string? lengthText);
+        bool chunked = Headers.TryGetValue("Transfer-Encoding", out string? encoding);
+        if (chunked && (hasLength || !string.Equals(encoding, "chunked", StringComparison.OrdinalIgnoreCase)))
+            throw new HttpFramingException(400);
+        int length = 0;
+        if (hasLength)
+        {
+            if (lengthText!.Length == 0 || !lengthText.All(char.IsAsciiDigit))
+                throw new HttpFramingException(400);
+            if (!int.TryParse(lengthText, NumberStyles.None, CultureInfo.InvariantCulture, out length) ||
+                length > maximumBody)
+                throw new HttpFramingException(413);
+        }
+        if (Headers.TryGetValue("Expect", out string? expect))
+        {
+            if (!string.Equals(expect, "100-continue", StringComparison.OrdinalIgnoreCase))
+                throw new HttpFramingException(417);
+            await WriteAllAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), cancellation);
+        }
+        byte[] body = chunked ? await ReadChunkedAsync(maximumBody, cancellation) : new byte[length];
+        try
+        {
+            if (!chunked) await ReadExactAsync(body, cancellation);
+            bool explicitClose = Headers.TryGetValue("Connection", out string? connection) &&
+                connection.Split(',').Any(part => part.Trim().Equals("close", StringComparison.OrdinalIgnoreCase));
+            // Pipelined extra bytes in this read are never replayed as an
+            // independent request. The sequential keepalive contract begins
+            // only after an unambiguous complete request and response.
+            _closeAfterResponse = explicitClose || _transport.Begin != _transport.End;
+            return body;
+        }
+        catch { CryptographicOperations.ZeroMemory(body); throw; }
+    }
+
+    private async Task<byte[]> ReadChunkedAsync(int maximum, CancellationToken cancellation)
+    {
+        // Store decoded octets only; chunk metadata and trailers have their own
+        // separate line/count bounds, even when the decoded body is empty.
+        var chunks = new List<byte[]>();
+        int decoded = 0;
+        try
+        {
+            for (int count = 0; count < MaxChunkCount; count++)
+            {
+                string line = await ReadLineAsync(1024, cancellation);
+                int extension = line.IndexOf(';');
+                string digits = extension < 0 ? line : line[..extension];
+                if (digits.Length == 0 || !digits.All(char.IsAsciiHexDigit))
+                    throw new HttpFramingException(400);
+                if (extension >= 0 && line[(extension + 1)..].Any(c => c < ' ' || c == 127))
+                    throw new HttpFramingException(400);
+                if (!long.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out long size) ||
+                    size < 0 || size > maximum - decoded)
+                    throw new HttpFramingException(413);
+                if (size == 0)
+                {
+                    int trailerBytes = 0;
+                    for (int trailerCount = 0;; trailerCount++)
+                    {
+                        string trailer = await ReadLineAsync(MaxLineBytes, cancellation);
+                        trailerBytes += trailer.Length + 2;
+                        if (trailerBytes > MaxHeaderBytes || trailerCount > MaxHeaderFields)
+                            throw new HttpFramingException(400);
+                        if (trailer.Length == 0)
+                        {
+                            byte[] body = new byte[decoded];
+                            int offset = 0;
+                            foreach (byte[] chunk in chunks)
+                            {
+                                chunk.CopyTo(body, offset);
+                                offset += chunk.Length;
+                            }
+                            return body;
+                        }
+                        int colon = trailer.IndexOf(':');
+                        if (colon <= 0 || !trailer[..colon].All(IsToken) ||
+                            trailer[(colon + 1)..].Any(c => c < ' ' && c != '\t' || c == 127))
+                            throw new HttpFramingException(400);
+                        string name = trailer[..colon];
+                        if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                            name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                            throw new HttpFramingException(400);
+                    }
+                }
+                byte[] chunkBytes = new byte[(int)size];
+                chunks.Add(chunkBytes);
+                decoded += chunkBytes.Length;
+                await ReadExactAsync(chunkBytes, cancellation);
+                if (await ReadLineAsync(0, cancellation) != "")
+                    throw new HttpFramingException(400);
+            }
+            throw new HttpFramingException(413);
+        }
+        finally
+        {
+            foreach (byte[] chunk in chunks) CryptographicOperations.ZeroMemory(chunk);
+        }
+    }
+
+    private async Task<string> ReadLineAsync(int maximum, CancellationToken cancellation)
+    {
+        var line = new StringBuilder();
+        while (true)
+        {
+            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            byte next = _transport.Input[_transport.Begin++];
+            if (next == '\r')
+            {
+                if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+                if (_transport.Input[_transport.Begin++] != '\n') throw new HttpFramingException(400);
+                return line.ToString();
+            }
+            if (next == '\n' || next == 0) throw new HttpFramingException(400);
+            if (line.Length >= maximum) throw new HttpFramingException(400);
+            line.Append((char)next);
+        }
+    }
+
+    private async Task ReadExactAsync(Memory<byte> target, CancellationToken cancellation)
+    {
+        while (!target.IsEmpty)
+        {
+            if (_transport.Begin == _transport.End) await FillAsync(cancellation);
+            int count = Math.Min(target.Length, _transport.End - _transport.Begin);
+            _transport.Input.AsMemory(_transport.Begin, count).CopyTo(target);
+            _transport.Begin += count;
+            target = target[count..];
+        }
+    }
+
+    private async Task FillAsync(CancellationToken cancellation)
+    {
+        _transport.End = await TransferAsync(_transport.Input, false, cancellation);
+        _transport.Begin = 0;
+        if (_transport.End == 0) throw new EndOfStreamException("HTTP peer closed during framing");
+    }
+
+    internal async Task WriteResponseAsync(int status, string contentType, ReadOnlyMemory<byte> body,
+        IReadOnlyDictionary<string, string> headers, CancellationToken cancellation)
+    {
+        if (Interlocked.Exchange(ref _started, 1) != 0)
+            throw new InvalidOperationException("HTTP response already started");
+        var head = new StringBuilder();
+        head.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture))
+            .Append(' ').Append(Reason(status)).Append("\r\n");
+        if (_closeAfterResponse) head.Append("Connection: close\r\n");
+        if (!string.IsNullOrEmpty(contentType))
+            head.Append("Content-Type: ").Append(contentType).Append("\r\n");
+        if (status is not (204 or 304))
+            head.Append("Content-Length: ").Append((status == 205 ? 0 : body.Length).ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        foreach (var (name, value) in headers)
+            head.Append(name).Append(": ").Append(value).Append("\r\n");
+        head.Append("\r\n");
+        await WriteAllAsync(Encoding.ASCII.GetBytes(head.ToString()), cancellation);
+        if (Method != "HEAD" && status is not (204 or 205 or 304))
+            await WriteAllAsync(body, cancellation);
+        _finished = true;
+    }
+
+    internal async Task StartChunkedAsync(int status, string contentType,
+        IReadOnlyDictionary<string, string> headers, CancellationToken cancellation)
+    {
+        if (Interlocked.Exchange(ref _started, 1) != 0)
+            throw new InvalidOperationException("HTTP response already started");
+        var head = new StringBuilder();
+        head.Append("HTTP/1.1 ").Append(status.ToString(CultureInfo.InvariantCulture)).Append(' ')
+            .Append(Reason(status)).Append("\r\n");
+        if (_closeAfterResponse) head.Append("Connection: close\r\n");
+        head.Append("Content-Type: ").Append(contentType).Append("\r\n");
+        if (Method != "HEAD" && status is not (204 or 205 or 304))
+            head.Append("Transfer-Encoding: chunked\r\n");
+        foreach (var (name, value) in headers)
+            head.Append(name).Append(": ").Append(value).Append("\r\n");
+        head.Append("\r\n");
+        await WriteAllAsync(Encoding.ASCII.GetBytes(head.ToString()), cancellation);
+    }
+
+    internal async Task WriteChunkAsync(ReadOnlyMemory<byte> body, int status, CancellationToken cancellation)
+    {
+        if (body.IsEmpty || Method == "HEAD" || status is 204 or 205 or 304) return;
+        byte[] framing = Encoding.ASCII.GetBytes(body.Length.ToString("X", CultureInfo.InvariantCulture) + "\r\n");
+        await WriteAllAsync(framing, cancellation);
+        await WriteAllAsync(body, cancellation);
+        await WriteAllAsync("\r\n"u8.ToArray(), cancellation);
+    }
+
+    internal async Task FinishChunkedAsync(int status, CancellationToken cancellation)
+    {
+        if (Method != "HEAD" && status is not (204 or 205 or 304))
+            await WriteAllAsync("0\r\n\r\n"u8.ToArray(), cancellation);
+        _finished = true;
+    }
+
+    private async Task WriteAllAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellation)
+    {
+        while (!bytes.IsEmpty)
+        {
+            int written = await TransferAsync(bytes[..Math.Min(bytes.Length, 65536)], true, cancellation);
+            if (written == 0) throw new IOException("HTTP peer stopped accepting response bytes");
+            bytes = bytes[written..];
+        }
+    }
+
+    private async Task<int> TransferAsync(ReadOnlyMemory<byte> bytes, bool writing, CancellationToken cancellation)
+    {
+        // The read path always owns the private _transport.Input buffer. The response
+        // path retains its owned payload until the final readiness publisher.
+        while (true)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var completion = new TaskCompletionSource<(SocketReadiness State, int Count)>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            void Publish(SocketReadiness state, int count) => completion.TrySetResult((state, count));
+            SocketReadinessReactor.Watch? watch = writing
+                ? _transport.Reactor.TryWrite(_transport.Socket, bytes, Timeout.InfiniteTimeSpan, Publish)
+                : _transport.Reactor.TryRead(_transport.Socket, _transport.Input, Timeout.InfiniteTimeSpan, Publish);
+            if (watch is null) throw new IOException("HTTP readiness admission exhausted");
+            using var registration = cancellation.Register(() => _transport.Reactor.Cancel(watch));
+            var result = await completion.Task;
+            cancellation.ThrowIfCancellationRequested();
+            if (result.State == SocketReadiness.Ready) return result.Count;
+            if (result.State != SocketReadiness.Retry)
+                throw new IOException($"HTTP socket readiness ended: {result.State}");
+        }
+    }
+
+    private static bool IsToken(char c) => char.IsAsciiLetterOrDigit(c) ||
+        "!#$%&'*+-.^`|~".Contains(c);
+
+    private static bool ValidAuthority(string value)
+    {
+        if (value.Length == 0 || value.Any(c => c <= ' ' || c >= 127 || ",%/@?#\\".Contains(c))) return false;
+        int portStart = -1;
+        if (value[0] == '[')
+        {
+            int bracket = value.IndexOf(']');
+            if (bracket < 0 || !IPAddress.TryParse(value[1..bracket], out var ipv6) ||
+                ipv6.AddressFamily != AddressFamily.InterNetworkV6) return false;
+            if (bracket + 1 < value.Length)
+            {
+                if (value[bracket + 1] != ':') return false;
+                portStart = bracket + 2;
+            }
+        }
+        else
+        {
+            int colon = value.IndexOf(':');
+            string name = colon < 0 ? value : value[..colon];
+            if (name.Length == 0 || name.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-' or '_')))
+                return false;
+            if (colon >= 0) portStart = colon + 1;
+        }
+        return portStart < 0 ||
+            ushort.TryParse(value.AsSpan(portStart), NumberStyles.None, CultureInfo.InvariantCulture, out _);
+    }
+
+    private static string Reason(int status) => status switch
+    {
+        200 => "OK", 201 => "Created", 204 => "No Content", 205 => "Reset Content", 301 => "Moved Permanently",
+        302 => "Found", 304 => "Not Modified", 307 => "Temporary Redirect",
+        308 => "Permanent Redirect", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        408 => "Request Timeout", 413 => "Content Too Large", 414 => "URI Too Long",
+        417 => "Expectation Failed", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", 500 => "Internal Server Error",
+        502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout",
+        _ => "Response"
+    };
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _transport.Disposed, 1) != 0) return;
+        _transport.Socket.Dispose();
+        CryptographicOperations.ZeroMemory(_transport.Input);
+    }
+}

@@ -277,6 +277,7 @@ bool validEmitActorImage = (args.Length == 4 || (args.Length == 6 && args[4] == 
 bool validEmitActorGeneration = (args.Length == 6 || (args.Length == 8 && args[6] == "--upgrade-from")) &&
     args[0] == "emit-actor-generation-csharp" && args[2] == "--label" && args[4] == "--out";
 bool validEmitHttpActors = args.Length == 4 && args[0] == "emit-http-actors-csharp" && args[2] == "--out";
+bool validEmitOwnedNominal = args.Length == 4 && args[0] == "emit-owned-nominal-csharp" && args[2] == "--out";
 // This separate mode only binds the verified external receive slice of the
 // Counter v2 package; it never claims compiled async main or general actors.
 bool validExternalReceive = args.Length == 4 && args[0] == "emit-external-counter-csharp" && args[2] == "--out";
@@ -287,16 +288,21 @@ bool validStaticFacts = args.Length == 2 &&
     (args[0] == "static-facts" || args[0] == "static-facts-structured");
 // Explicit source-only preview. Never accept actor pipes in normal check/compile.
 bool validActorPipePlan = args.Length == 2 && args[0] == "plan-actor-pipe";
-bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-modules";
+bool nominalModuleCheck = args.Length >= 1 && args[0] == "check-owned-nominal-modules";
+bool nominalModuleCommand = args.Length >= 1 && args[0] == "emit-owned-nominal-modules-csharp";
+bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-modules" or "emit-owned-nominal-modules-csharp" or "check-owned-nominal-modules";
 if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValue ||
         (!validCheck && !validCompile) || !string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))) ||
     (mathI64Granted && !validCheck && !validCompile) ||
     (!validEmitActorImage && !validEmitActorGeneration && !validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
      !validStaticFacts && !validTaskCheck && !validTaskCompile && !validChannelTaskCheck && !validChannelTaskCompile &&
-     !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validExternalReceive && !validCounterMain && !validEmitSource && !moduleCommand))
+     !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !moduleCommand))
 {
     Console.Error.WriteLine("       oresnet compile-class-scalar-v1 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet emit-http-actors-csharp input.atto --out path/HttpActors.g.cs");
+    Console.Error.WriteLine("       oresnet emit-owned-nominal-csharp input.atto --out path/NominalProgram.g.cs");
+    Console.Error.WriteLine("       oresnet check-owned-nominal-modules input.atto --root ROOT");
+    Console.Error.WriteLine("       oresnet emit-owned-nominal-modules-csharp input.atto --root ROOT --out path/NominalProgram.g.cs");
     Console.Error.WriteLine("       oresnet emit-actor-await-csharp AwaitCounter.atto --out path/AwaitActor_Counter.g.cs");
     Console.Error.WriteLine("       oresnet check-udp-task-i64 input.atto | oresnet compile-udp-task-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-async-iterator-i64 input.atto | oresnet compile-async-iterator-i64 input.atto --out path/OresGenerated.dll");
@@ -320,8 +326,19 @@ try
             else if (args[i] == "--out" && output is null) output = args[i + 1];
             else throw new ArgumentException("Unknown or duplicate module option");
         }
-        if (root is null || (args[0] == "compile-modules") != (output is not null))
-            throw new ArgumentException("Module command requires one --root and compile-modules requires --out");
+        if (root is null || (args[0] == "compile-modules" || nominalModuleCommand) != (output is not null))
+            throw new ArgumentException("Module command requires one --root and an emission command requires --out");
+        if (nominalModuleCheck || nominalModuleCommand)
+        {
+            if (nominalModuleCommand && Path.GetExtension(output) != ".cs")
+                throw new ArgumentException("Nominal module source output must have .cs extension");
+            var nominal = OresStructuredParser.EmitOwnedNominalModules(args[1],
+                new[] { root }.Concat(dependencies).ToArray(), allowLibrary: nominalModuleCheck);
+            if (nominalModuleCommand) WriteAtomicSource(output!, nominal.CSharp);
+            WriteModuleReceipt(nominalModuleCheck ? "typed-nominal-source-check" : "typed-nominal-static-source",
+                nominal.GraphSha256, nominal.Sources);
+            return 0;
+        }
         if (output is not null && Path.GetFileName(output) != "OresGenerated.dll")
             throw new ArgumentException("Generated assembly must be named OresGenerated.dll");
         var compilation = OresSourceModuleCompiler.Compile(args[1], new[] { root }.Concat(dependencies).ToArray());
@@ -329,24 +346,9 @@ try
         bool usesText = compilation.Module.Helpers.Append(compilation.Module.Main).Any(method =>
             method.ResultType == IrValueType.GuestText || method.Parameters.Contains(IrValueType.GuestText) ||
             method.Blocks.Any(block => block.Instructions.Any(operation => operation.Type == IrValueType.GuestText)));
-        using var witness = new MemoryStream();
-        using (var json = new System.Text.Json.Utf8JsonWriter(witness))
-        {
-            json.WriteStartObject();
-            json.WriteString("scope", usesText
-                ? "verified-int-bool-text-modules-not-full-Spin"
-                : "verified-int-bool-modules-not-full-Spin");
-            json.WriteString("graph_sha256", compilation.GraphSha256);
-            json.WriteStartArray("sources");
-            foreach (var unit in compilation.Sources)
-            {
-                json.WriteStartObject(); json.WriteString("path", unit.Path);
-                json.WriteString("sha256", unit.Sha256); json.WriteNumber("utf8_bytes", unit.Utf8Bytes);
-                json.WriteEndObject();
-            }
-            json.WriteEndArray(); json.WriteEndObject();
-        }
-        Console.WriteLine(Encoding.UTF8.GetString(witness.ToArray()));
+        WriteModuleReceipt(usesText
+            ? "verified-int-bool-text-modules-not-full-Spin"
+            : "verified-int-bool-modules-not-full-Spin", compilation.GraphSha256, compilation.Sources);
         return 0;
     }
     if (validExternalReceive || validCounterMain)
@@ -418,6 +420,13 @@ try
         if (File.Exists(args[3]) || Directory.Exists(args[3]))
             throw new FormatException("E_DURABLE_COUNTER_ACTOR_ABI: output must not exist");
         WriteAtomicSource(args[3], scalarCodec ? OresParser.EmitDurableScalarV1(source) : OresParser.EmitDurableCounterV1(source));
+        return 0;
+    }
+    if (validEmitOwnedNominal)
+    {
+        if (Path.GetExtension(args[1]) != ".atto" || Path.GetExtension(args[3]) != ".cs")
+            throw new ArgumentException("usage: oresnet emit-owned-nominal-csharp input.atto --out path/NominalProgram.g.cs");
+        WriteAtomicSource(args[3], OresStructuredParser.EmitOwnedNominalCSharp(source));
         return 0;
     }
     if (validEmitHttpActors)
@@ -806,6 +815,29 @@ static string ReadBoundedSource(string path, bool rejectBom = false)
 
 // Publish a complete UTF-8 (no BOM) source file only after admission succeeds.
 // Temporary files are not discoverable as successful compiler outputs.
+static void WriteModuleReceipt(string scope, string graphSha256, IReadOnlyList<SourceUnitIdentity> units)
+{
+    using var witness = new MemoryStream();
+    using (var json = new System.Text.Json.Utf8JsonWriter(witness))
+    {
+        json.WriteStartObject();
+        json.WriteString("scope", scope);
+        json.WriteString("graph_sha256", graphSha256);
+        json.WriteStartArray("sources");
+        foreach (var unit in units)
+        {
+            json.WriteStartObject();
+            json.WriteString("path", unit.Path);
+            json.WriteString("sha256", unit.Sha256);
+            json.WriteNumber("utf8_bytes", unit.Utf8Bytes);
+            json.WriteEndObject();
+        }
+        json.WriteEndArray();
+        json.WriteEndObject();
+    }
+    Console.WriteLine(Encoding.UTF8.GetString(witness.ToArray()));
+}
+
 static void WriteAtomicSource(string path, string content)
 {
     if (Encoding.UTF8.GetByteCount(content) > 2 * 1024 * 1024)
