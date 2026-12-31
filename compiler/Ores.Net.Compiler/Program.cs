@@ -586,7 +586,7 @@ try
             throw new ArgumentException("Actor await output requires a .cs file");
         var plan = OresParser.InspectActorAwait(source);
         WriteAtomicSource(args[3], ActorAwaitSourceEmitter.EmitCSharp(plan));
-        Console.WriteLine("Emitted experimental verified one-await actor C#");
+        Console.WriteLine("Emitted experimental verified actor-await C#");
         return 0;
     }
     if (validEmitActorGeneration)

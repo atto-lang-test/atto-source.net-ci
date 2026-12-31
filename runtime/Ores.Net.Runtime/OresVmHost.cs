@@ -40,6 +40,7 @@ public sealed partial class OresVmHost
         /// charged to the host's actor-heap budget, scrubbed at retirement.
         /// </summary>
         internal AttoActorStateHeap Heap { get; }
+        internal ScalarContinuationStack? ScalarFrames { get; set; }
         internal IsolateHandle Isolate { get; }
         public ulong Id { get; }
         internal ulong Epoch { get; }
@@ -97,6 +98,7 @@ public sealed partial class OresVmHost
         // Set for the whole lifetime of a scheduler-managed suspendable turn.
         internal bool ManagedContinuation { get; set; }
         internal ActorContinuation? PendingContinuation { get; set; }
+        internal int ScalarFrameSlot { get; set; } = -1;
         internal ulong NextStateLoanGeneration { get; set; } = 1;
         internal int StateLoanDepth { get; set; }
         internal ActorStateLoan? ActiveStateLoan { get; set; }
@@ -165,8 +167,8 @@ public sealed partial class OresVmHost
     private static readonly TimeSpan QueuedTurnRecheck = TimeSpan.FromMilliseconds(5);
     [ThreadStatic] private static bool _inGuestTurn;
 
-    // Aggregate budget for this host's actor heaps. Each heap charges its one
-    // slab page on first allocation, here and to ActorArenaBudget.Process.
+    // Aggregate native actor memory budget. Each state heap charges its slab
+    // page and each scalar continuation stack charges its bounded backing on first use.
     private readonly ActorArenaBudget _actorHeapBudget;
 
     private readonly ActorSpawnQuotaGate? _spawnQuota;
@@ -205,7 +207,7 @@ public sealed partial class OresVmHost
         _actorHeapBudget = new ActorArenaBudget(maxActorHeapBytes);
     }
 
-    /// <summary>Native actor-heap bytes currently charged to this host.</summary>
+    /// <summary>Native actor heap and continuation stack bytes charged to this host.</summary>
     public long ActorHeapReservedBytes => _actorHeapBudget.ReservedBytes;
 
     private TenantState Check(IsolateHandle handle)
@@ -656,6 +658,11 @@ public sealed partial class OresVmHost
             if (!fence.RetirementReady)
                 throw new InvalidOperationException("selection execution has not physically retired");
         }
+        if (turn.ScalarFrameSlot >= 0)
+        {
+            actor.ScalarFrames!.Release(turn.ScalarFrameSlot);
+            turn.ScalarFrameSlot = -1;
+        }
         if (!actor.LiveTurns.Remove(turn))
             throw new InvalidOperationException("stale logical retirement");
         if (ReferenceEquals(actor.ActiveTurn, turn)) actor.ActiveTurn = null;
@@ -770,6 +777,8 @@ public sealed partial class OresVmHost
             actor.StateKinds = null;
             actor.StateBlock = null;
             actor.StateLayoutIdentity = null;
+            actor.ScalarFrames?.Dispose();
+            actor.ScalarFrames = null;
             actor.Heap.Retire();
             s.PinsByActor.Remove(actor);
             s.Actors.Remove(actor.Id);
