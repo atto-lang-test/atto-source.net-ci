@@ -194,10 +194,12 @@ public static partial class OresStructuredParser
             {
                 Expect(":"); mutable |= Take("mut");
                 actor = Current.Text; key = NominalName();
+                if (IsTemplate(key, TemplateKind.Class)) { SkipCallable(); return; }
             }
             else
             {
                 actor = Current.Text; key = NominalName();
+                if (IsTemplate(key, TemplateKind.Class)) { SkipCallable(); return; }
                 mutable |= Take("mut");
                 Expect("self");
             }
