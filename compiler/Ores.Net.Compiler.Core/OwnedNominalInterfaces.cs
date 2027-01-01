@@ -111,6 +111,7 @@ public static partial class OresStructuredParser
             for (int at = start; at + 3 < end; at++)
             {
                 if (body[at].Text != "self" || body[at + 1].Text != ".") continue;
+                bool lent = body[at - 1].Text == "mut" && body[at - 2].Text == "borrow!" || LentToLoop(body, at, start);
                 string name = body[at + 2].Text;
                 if (Writes(owner, name)) return true;
                 if (body[at + 3].Text == "(")
@@ -119,14 +120,22 @@ public static partial class OresStructuredParser
                     continue;
                 }
                 NominalType? type = owner.Fields.Find(field => field.Name == name)?.Type;
+                if (lent && type is not null) return true;
                 int next = at + 3;
-                while (type is not null && next + 1 < end && body[next].Text == ".")
+                while (type is not null && next + 1 < end && body[next].Text is "." or "[")
                 {
+                    if (body[next].Text == "[")
+                    {
+                        int open = 0;
+                        do { open += body[next].Text == "[" ? 1 : body[next].Text == "]" ? -1 : 0; next++; } while (open != 0 && next < end);
+                        type = type.Array || type.Inverted ? type.Argument : null;
+                        continue;
+                    }
                     string part = body[next + 1].Text;
                     if (Writes(classes.GetValueOrDefault(type.Name), part)) return true;
                     if (body[next + 2].Text == "(")
                     {
-                        if (type.Array ? part is "add" or "set" or "pop" : classes.TryGetValue(type.Name, out Class? target) &&
+                        if (type.Array ? part is "add" or "set" or "pop" : type.Inverted ? part is "add" or "push" or "set" or "erase_swap" : classes.TryGetValue(type.Name, out Class? target) &&
                             MethodsNamed(target, part) is { } methods && methods.Any(method => method.MutableReceiver)) return true;
                         type = null;
                         break;
@@ -137,6 +146,15 @@ public static partial class OresStructuredParser
                 if (type is not null && (body[next].Text is "=" or "<-" or "++" or "--" ||
                     body[next].Text is "+" or "-" && body[next + 1].Text == "=")) return true;
             }
+            return false;
+        }
+
+        // `for (borrow! mut p of self.ps)`: `self` is at `at`.
+        private static bool LentToLoop(List<Token> body, int at, int start)
+        {
+            if (body[at - 1].Text is not ("of" or "in")) return false;
+            for (int before = at - 2; before > start && body[before].Text != "("; before--)
+                if (body[before].Text == "borrow!") return body[before + 1].Text == "mut";
             return false;
         }
 
