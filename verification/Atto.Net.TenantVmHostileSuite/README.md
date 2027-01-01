@@ -52,3 +52,32 @@ atto-tenant-run --core core/libtenantvm.so --kind 1 --files 0 --allow-read=in --
 ```sh
 dotnet run -c Release -- files core/libtenantvm.so GUESTS
 ```
+
+## Web servers
+
+`TenantHttp` is the same for web servers, and `atto-tenant-run` has `--http` and `--allow-net`. This gets a page and posts
+it elsewhere, with the guest `relay.atto`:
+
+```sh
+atto-tenant-run --core core/libtenantvm.so --kind 1 --http 0 --allow-net=example.com,localhost relay.atto \
+  'init:[{"ActorRef": 0}]' '{"from":"https://example.com/","to":"http://localhost:8000/"}' \
+  -- --typed-compiler atto-nominal-wasm --scratch-bytes 131072
+```
+
+`HttpSuite.cs` checks it with the same guest, and with servers of its own on 127.0.0.1:
+
+```sh
+dotnet run -c Release -- http core/libtenantvm.so GUESTS
+```
+
+## New code for a tenant that runs
+
+`TenantVM.Upgrade` gives the actors of a running tenant the code of another guest. They keep their references, their waiting
+messages and their state. Both guests have to be built with an `atto-nominal-wasm` that names the state of each actor, and
+the core refuses a guest whose messages or state have another form.
+
+`UpgradeSuite.cs` checks it with versions of `shop.atto` that the core's own tests build:
+
+```sh
+dotnet run -c Release -- upgrade core/libtenantvm.so GUESTS
+```
