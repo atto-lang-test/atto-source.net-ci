@@ -191,6 +191,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private readonly bool _waits;
     /// <summary>One of each version that may have saved a key: those of the nodes, and <c>newer</c>.</summary>
     private volatile AttoDurableCodeV1[] _versions = [];
+    /// <summary>Something was asked of a shard. Set under <see cref="_membership"/>.</summary>
+    private volatile bool _used;
     private volatile bool _closed;
 
     /// <summary>
@@ -261,6 +263,47 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     }
 
     public IReadOnlyCollection<string> Nodes => _nodes.Keys.ToArray();
+
+    /// <summary>
+    /// Start on other nodes than those the table was made with, for instance on a
+    /// version that was deployed to an earlier process. They get all shards. The
+    /// first nodes stay in the table until <see cref="RemoveNode"/>.
+    ///
+    /// <para>Unlike <see cref="AddNode"/> this does not ask that a shard could go
+    /// back to the first nodes: several deploys may lie between the two versions.</para>
+    /// </summary>
+    /// <param name="start">Nodes that all run one version.</param>
+    /// <returns>False, without any effect, if the table was used before.</returns>
+    /// <exception cref="ArgumentException">Without any effect: a name is taken, the versions differ, or the
+    /// version receives other messages than the first nodes.</exception>
+    public bool StartOn(IReadOnlyList<IAttoDurableNodeV1> start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        if (start.Count == 0) throw new ArgumentException("at least one node is required", nameof(start));
+        var nodes = start.Select(at => new Node(at.Name, at.DurableNode(_actorType))).ToArray();
+        lock (_membership) {
+            if (_used || _closed) return false;
+            var names = new HashSet<string>(_nodes.Keys, StringComparer.Ordinal);
+            foreach (var node in nodes) {
+                if (!names.Add(node.Name)) throw new ArgumentException("duplicate node " + node.Name, nameof(start));
+                if (!node.Code.SameAs(nodes[0].Code))
+                    throw new ArgumentException($"node {node.Name} runs another version than {nodes[0].Name}", nameof(start));
+            }
+            // The host goes on sending what it was built to send.
+            if (_receives.MessageProblem(nodes[0].Code) is { } problem) throw new ArgumentException(problem, nameof(start));
+            if (!_versions.Any(nodes[0].Code.SameAs)) _versions = [.. _versions, nodes[0].Code];
+            foreach (var node in nodes) _nodes[node.Name] = node;
+            for (var i = 0; i < _shards.Length; i++)
+                lock (_shards[i]) _shards[i].Tenure = new Tenure(nodes[i % nodes.Length], _shards[i].Tenure.Epoch);
+            return true;
+        }
+    }
+
+    /// <summary>Called before anything that can run an actor or change an owner. In the sink the table is used already.</summary>
+    private void Use()
+    {
+        if (!_used) lock (_membership) _used = true;
+    }
 
     /// <summary>
     /// Forget a node that owns no shard. Afterwards the host may stop its isolate
@@ -392,6 +435,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         var s = _shards[ShardOf(key)];
         var message = new AttoDurableRecordV1(deliveryId, AttoDurableBytesV1.EncodeMail(mail));
         if (_receives.MailProblem(mail) is { } refused) throw new ArgumentException(refused, nameof(mail));
+        Use();
         (Node Maker, Task<AttoDurableFieldV1[]> State) first;
         lock (s) {
             if (_closed) return AttoDurableStatusV1.Closed;
@@ -452,6 +496,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     /// </summary>
     public async ValueTask<AttoDurableTurnV1> DispatchNextAsync(int shard)
     {
+        Use();
         var s = _shards[shard];
         Tenure tenure;
         lock (s) tenure = s.Tenure;
@@ -597,6 +642,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     /// </summary>
     public AttoDurableStatusV1 Resume(string key, AttoDurableResumeV1 how)
     {
+        Use();
         var s = _shards[ShardOf(key)];
         lock (s) {
             if (_closed) return AttoDurableStatusV1.Closed;
@@ -662,6 +708,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     public async ValueTask<AttoDurableMoveV1> MoveAsync(int shard, string target, long expectedEpoch, TimeSpan? wait = null)
     {
         var to = Find(target);
+        Use();
         var s = _shards[shard];
         Tenure from;
         var inSink = Monitor.IsEntered(s);
@@ -687,6 +734,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     public AttoDurableMoveV1 TakeOver(int shard, string target, long expectedEpoch)
     {
         var to = Find(target);
+        Use();
         var s = _shards[shard];
         lock (s) {
             if (Refusal(s, expectedEpoch) is { } refused) return refused;
@@ -739,6 +787,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     public async ValueTask<AttoDurableConvertedV1> ConvertIdleAsync(string? after, int limit, TimeSpan? wait = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        Use();
         var running = _shards.Select(s => { lock (s) return s.Tenure.Owner.Schema; }).Distinct().ToArray();
         if (running is not [var schema]) throw new InvalidOperationException("the shards run different versions");
         var keys = _store.SavedByOthers(_tenant, _domain, _actorType, schema, after ?? "", limit);
