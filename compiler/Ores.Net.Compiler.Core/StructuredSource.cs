@@ -1377,6 +1377,7 @@ public static partial class OresStructuredParser
                 if (word == "rt")
                     ContextualTaskBoundary.RejectRemovedRtFail(source, index, offset);
                 ContextualTaskBoundary.CheckBangSeparator(source, word, index, offset);
+                index = ActorPipeAdmission.ReadBang(source, word, index);
                 if (word is "trap" or "throw" or "panic" or "raise" && index < source.Length &&
                     source[index] == '!' && (index + 1 == source.Length || source[index + 1] != '=') &&
                     !(index + 2 < source.Length && source[index + 1] == 'e' && source[index + 2] == 'q' &&

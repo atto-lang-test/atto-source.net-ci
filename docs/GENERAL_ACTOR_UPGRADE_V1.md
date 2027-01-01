@@ -225,6 +225,8 @@ the socket must be closed to other users, or the program does not start.
   it was built with, and `inspect` says so (`after_restart host`).
 - `atto-deploy` cannot compile the source (`--source`) for a .NET program yet.
 - There is no control socket on Windows.
+- The endpoint shares the carriers of `Shared` actors. Up to 6 processors there
+  is one, so while such an actor computes without a pause, commands wait.
 - State fields are `int`, `bool`, `String`, enums and `ActorRef`.
 - An enum stores at most 1,024 values, counting every case and the enums inside it.
   The written-out definition of a message or state type has at most 65,536 characters.

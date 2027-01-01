@@ -67,11 +67,12 @@ internal static class CfgCilEmitter
             hostCallIdentity: HostCallIdentity(graph));
     }
 
-    public static void EmitLibrary(VerifiedCfgModule module, string outputFile)
+    public static void EmitLibrary(VerifiedCfgModule module, string outputFile,
+        IReadOnlyDictionary<string, string>? exportedNames = null)
     {
         ArgumentNullException.ThrowIfNull(module);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputFile);
-        CilEmitter.PublishLibraryBytes(outputFile,BuildLibrary(module));
+        CilEmitter.PublishLibraryBytes(outputFile, BuildLibrary(module, exportedNames));
     }
 
     private static MemberReferenceHandle AddRefinementViolationConstructor(MetadataBuilder metadata)
@@ -105,13 +106,14 @@ internal static class CfgCilEmitter
         return metadata.AddMemberReference(owner, metadata.GetOrAddString(name), metadata.GetOrAddBlob(signature));
     }
 
-    internal static byte[] BuildLibrary(VerifiedCfgModule module)
+    internal static byte[] BuildLibrary(VerifiedCfgModule module,
+        IReadOnlyDictionary<string, string>? exportedNames = null)
     {
         ArgumentNullException.ThrowIfNull(module);
         MemberReferenceHandle refinementViolation = default;
         return CilEmitter.BuildLibraryModuleCore(module,
             (graph, metadata, bodies, handles, guest) =>
-                WriteMethod(graph, metadata, bodies, handles, guest, ref refinementViolation));
+                WriteMethod(graph, metadata, bodies, handles, guest, ref refinementViolation), exportedNames);
     }
 
     // A separate experimental entry point for untrusted loop-capable code.

@@ -28,7 +28,8 @@ public interface IAttoDeployTargetV1
 
     /// <summary>Called after each request, and then every
     /// <see cref="AttoDeployEndpointV1.TickMilliseconds"/> for as long as it
-    /// returns true. Work that takes time, such as a canary, goes on here.</summary>
+    /// returns true. Work that takes time, such as a canary, goes on here. If it
+    /// throws, the failure is reported and the endpoint asks again.</summary>
     bool Tick(long milliseconds);
 }
 

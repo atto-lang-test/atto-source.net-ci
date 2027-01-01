@@ -24,7 +24,7 @@ public sealed class SourceActorDeploy(string socketPath, IReadOnlyList<SourceAct
     internal async Task<AttoDeployEndpointV1> OpenAsync(SourceHttpEnvironment environment, SocketReadinessReactor reactor,
         HostContinuationScheduler scheduler, Action<string> report)
     {
-        var endpoint = await AttoDeployEndpointV1.OpenAsync(socketPath, reactor, scheduler).ConfigureAwait(false);
+        var endpoint = await AttoDeployEndpointV1.OpenAsync(socketPath, reactor, scheduler, report).ConfigureAwait(false);
         var cohorts = versions.ToDictionary(version => version.Name, version => new SourceActorCohort(environment, version, load, Drain), StringComparer.Ordinal);
         foreach (var (name, type, target) in cohorts.Select(known => (known.Key, known.Key, (IAttoDeployTargetV1)known.Value)).Concat(_others))
             if (!endpoint.TryAdd(name, type, target))

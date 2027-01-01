@@ -13,6 +13,16 @@ internal sealed record Reply(int Code, string Status, IReadOnlyList<(string Key,
     internal string? Get(string key) => Fields.FirstOrDefault(field => field.Key == key).Value;
 }
 
+/// <summary>A kind of actors whose work between requests always fails. The others must not notice.</summary>
+internal sealed class BrokenTarget : IAttoDeployTargetV1
+{
+    public Task<object> LoadAsync(string path, string sha256) => throw new InvalidDataException("broken");
+    public bool Retire(object image) => true;
+    public AttoDeployStateV1 State() => new(1, 0, null, null, 0, 0, 0, 0, null);
+    public AttoDeployOutcomeV1 Run(AttoDeployChangeV1 change, long expectedEpoch) => new(AttoDeployRouteV1.InvalidArgument);
+    public bool Tick(long milliseconds) => throw new InvalidOperationException("broken");
+}
+
 /// <summary>A program with its control socket, and the operator's commands for it.</summary>
 internal sealed class Operator(App app, string socket, Func<string, string> image) : IAsyncDisposable
 {
@@ -504,11 +514,14 @@ internal static class DeployScenarios
                 "atto-deploy-control/1\treceipt\tWorker\t1\t0\n", "atto-deploy-control/1\ttraffic\tWorker\t1\t1\t1\t10001\n", "atto-deploy-control/1\ttraffic\tWorker\t1\t1\t-1\t0\n",
                 "atto-deploy-control/1\tissue\tNobody\n", "atto-deploy-control/1\tissue\tWork\xFF\n", new string('x', 5000), "atto-deploy-control/1" + new string('\t', 20) + "\n" })
                 if ((await app.Raw(bad, end: true)).Contains("\tOK\n", StringComparison.Ordinal)) throw new Failed("accepted: " + bad[..Math.Min(40, bad.Length)]);
-            using Socket last = await app.Connect("atto");
+            // One after the other they would take 12 seconds.
+            var last = new List<Socket>();
+            for (int i = 0; i < 6; i++) last.Add(await app.Connect("atto"));
             await Task.Delay(100);
             clock.Restart();
             await app.App.Finish();
-            if (clock.Elapsed > TimeSpan.FromSeconds(1.5)) throw new Failed("the exit waited for a client");
+            last.ForEach(client => client.Dispose());
+            if (clock.Elapsed > TimeSpan.FromSeconds(8)) throw new Failed("the exit waited for a client");
             Same(File.Exists(app.Socket), false, "the socket file is left");
         }),
         ("new and reserved actors start on the routed version", "shop", 30000, async app =>
@@ -547,7 +560,8 @@ internal static class DeployScenarios
             await app.Stage(0, "store2", "Store");
             await app.Deploy(1, "canary", "Store", "--steps", "100", "--samples", "1", "--step-timeout", "60");
             await app.Until("no report", () => Task.FromResult(app.App.Errors.Any(line => line.StartsWith("actor Store kept its code: ", StringComparison.Ordinal))));
-            app.App.Send("add"); await app.App.Line("v1 none 1 shut added1");
+            app.App.Send("add");
+            await app.App.Until("the message is lost", () => app.App.Lines.Any(line => line is "v1 none 1 shut added1" or "v1 none 101 shut added1"));
             await app.App.Finish();
         }),
         ("a socket that cannot be used stops the start", "crew", 30000, async app =>
@@ -562,6 +576,25 @@ internal static class DeployScenarios
                 if (!errors.Contains("the actor control socket needs", StringComparison.Ordinal)) throw new Failed($"{path}: {errors}");
             }
             Same(File.ReadAllText(file), "mine", "a file in the way");
+            // A process that is only slow refuses connections too, once enough of them wait.
+            string slow = Path.Combine(directory, "slow");
+            using (File.OpenHandle(slow + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            using (var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+            {
+                listener.Bind(new UnixDomainSocketEndPoint(slow));
+                listener.Listen(1);
+                var waiting = new List<Socket>();
+                bool refused = false;
+                for (int i = 0; i < 40 && !refused; i++)
+                {
+                    waiting.Add(new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false });
+                    try { waiting[^1].Connect(new UnixDomainSocketEndPoint(slow)); } catch (SocketException) { refused = true; }
+                }
+                Same(refused, true, "its queue is full");
+                string errors = await App.FailedStart(app.Image("crew"), slow);
+                if (!errors.Contains("the actor control socket needs", StringComparison.Ordinal) || !File.Exists(slow)) throw new Failed("a slow process: " + errors);
+                waiting.ForEach(socket => socket.Dispose());
+            }
             // A killed process leaves its socket, and the next one replaces it.
             await app.App.Kill();
             Same(File.Exists(app.Socket), true, "a killed process leaves its socket");

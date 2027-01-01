@@ -81,6 +81,18 @@ started carrier identities and real aggregate work, running and queued
 counts. Detailed counters are available only with `CaptureTopology=true`,
 indicated by `DetailedMetricsCaptured`. Unavailable detailed values are null.
 
+## Text Lambda worker
+
+`oresnet compile-lambda` takes one public `invoke(String event): String` with
+literal `if event == "…" do return "…"; fi` guards. It is linked into
+`host/Ores.Net.LambdaNativeHost`, which answers one request with `--invoke TEXT`
+or many with `--worker`, over length-prefixed frames on standard input and
+output ([contract](contracts/v1/dotnet-worker-v1.json)). Frames are at most
+1 MiB and calls at most 30 seconds.
+
+A worker process separates trusted and semi-trusted code. Untrusted code also
+needs an operating system sandbox; see [isolation](docs/DOTNET_ISOLATION.md).
+
 ## Project status
 
 This README describes the repository's intended responsibilities. Feature support and release readiness must be established from implementation, tests, and CI evidence rather than this description alone.
