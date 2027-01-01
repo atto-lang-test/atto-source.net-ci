@@ -1,12 +1,12 @@
 namespace Ores.Net.Compiler;
 
-// Generic functions, classes and interfaces. Every distinct set of type arguments
+// Generic functions, classes, interfaces and enums. Every distinct set of type arguments
 // gets its own C# declaration, read again from the same source with those types.
 public static partial class OresStructuredParser
 {
     private sealed partial class NominalSourceReader
     {
-        private enum TemplateKind { Interface, Class, Function }
+        private enum TemplateKind { Interface, Class, Function, Enum }
 
         /// <summary>A generic declaration. <c>Body</c> is the token after its type parameters.</summary>
         private sealed record Template(TemplateKind Kind, SourceScope Scope, int Body, string[] Parameters, bool Public, bool Suspend = false)
@@ -15,14 +15,16 @@ public static partial class OresStructuredParser
             internal Class? Owner { get; init; }
             internal bool Static { get; init; }
             internal int End { get; set; }
+            /// <summary>Generic functions with the same name that take another number of arguments.</summary>
+            internal List<(string Name, Template Template)> Overloads { get; } = [];
             /// <summary>What a parameter promises: `Eq` if its values can be compared, `Sendable` if a task may have them.</summary>
             internal required Dictionary<string, string> Limits { get; init; }
             /// <summary>Methods written outside a generic class: `mtd (mut self: Box&lt;T&gt;) name`, after `mtd`.</summary>
             internal List<(SourceScope Scope, int At, bool Public, bool Suspend)> Methods { get; } = [];
         }
 
-        private const int MaxInstances = 1024;
-        // By the name of a generic class or interface with its type arguments: the name without them.
+        private const int MaxInstances = 1024, MaxInstanceName = 65_536;
+        // By the name of a generic class, interface or enum with its type arguments: the name without them.
         private readonly Dictionary<string, string> instanceOf = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Template> templates = new(StringComparer.Ordinal);
         // What the type parameters of the declaration being read or compiled stand for.
@@ -54,9 +56,9 @@ public static partial class OresStructuredParser
                     if (word == "define")
                         members = tokens.Skip(at + 1).Take(4).TakeWhile(token => token.Text is not ("module" or "as")).Any(token => token.Text is "class" or "interface" or "actor");
                     else if (word == "end") members = false;
-                    if (word == "fnc" && members || word is not ("interface" or "class" or "fnc") || tokens[at + 2].Text != "<" ||
+                    if (word == "fnc" && members || word is not ("interface" or "class" or "fnc" or "enum") || tokens[at + 2].Text != "<" ||
                         tokens[at + 3].Text is "lt" or "lifetime" || at > 0 && tokens[at - 1].Text == "static") continue;
-                    TemplateKind kind = word switch { "interface" => TemplateKind.Interface, "class" => TemplateKind.Class, _ => TemplateKind.Function };
+                    TemplateKind kind = word switch { "interface" => TemplateKind.Interface, "class" => TemplateKind.Class, "enum" => TemplateKind.Enum, _ => TemplateKind.Function };
                     bool isPublic = false, suspend = false;
                     for (int before = at - 1; before >= 0 && tokens[before].Text is "pub" or "define" or "susp" or "suspends" or "async" or "inverted"; before--)
                     {
@@ -68,8 +70,16 @@ public static partial class OresStructuredParser
                     if (!TryReadTypeParameters(out string[] parameters, out Dictionary<string, string> limits)) continue;
                     if (kind != TemplateKind.Function && limits.ContainsValue("Sendable"))
                         throw Error("GENERIC", "only a function can limit a type parameter to Sendable: a class is checked where its suspending methods are called");
-                    if (!templates.TryAdd(name, new Template(kind, scope, index, parameters, isPublic, suspend) { Limits = limits }))
-                        throw Error("DUPLICATE", "generic declaration " + name);
+                    var template = new Template(kind, scope, index, parameters, isPublic, suspend) { Limits = limits };
+                    if (!templates.TryAdd(name, template))
+                    {
+                        Template first = templates[name];
+                        int arity = kind == TemplateKind.Function ? Formals(template).Count : 0;
+                        if (kind != TemplateKind.Function || first.Kind != kind || Formals(first).Count == arity ||
+                            first.Overloads.Exists(other => Formals(other.Template).Count == arity))
+                            throw Error("DUPLICATE", "generic declaration " + name);
+                        first.Overloads.Add(($"{name}_takes_{arity}", template));
+                    }
                     if (suspend && kind == TemplateKind.Function) RequireSendableParameters(name, parameters, limits);
                 }
             }
@@ -192,7 +202,11 @@ public static partial class OresStructuredParser
                 if (limit == "Eq" && !argument.Scalar && !argument.Enum)
                     throw Error("EQUALITY", $"{PlainName(name)} compares {parameter}, and {DescribeType(argument)} has no equality");
             }
-            return ("_of" + string.Concat(arguments.Select(argument => "_" + IdentifierPart(DescribeType(argument)))),
+            string suffix = "_of" + string.Concat(arguments.Select(argument => "_" + IdentifierPart(DescribeType(argument))));
+            // `Grow<T>` with a field of type `Grow<Box<T>>` names a longer type at every step.
+            if (suffix.Length > MaxInstanceName)
+                throw Error("LIMIT", $"E_GENERIC_LIMIT: the type arguments of {PlainName(name)} are nested too deeply; does it contain a larger copy of itself?");
+            return (suffix,
                 template.Parameters.Zip(arguments).ToDictionary(pair => pair.First, pair => pair.Second, StringComparer.Ordinal));
         }
 
@@ -259,10 +273,24 @@ public static partial class OresStructuredParser
             SwitchScope(outerScope, outerIndex);
         }
 
+        // Of functions with one name, the one that takes as many arguments as the call gives.
+        private (string Name, Template Template) SelectOverload(string name, Template template, int given)
+        {
+            if (template.Overloads.Count == 0) return (name, template);
+            int open = Current.Text == "<" ? TypeListEnd(tokens, index, signature: true) + 1 : index;
+            if (tokens[open].Text != "(")
+                throw Error("CALL", $"several functions are called {PlainName(name)}; call one, or wrap it in a lambda");
+            int arity = Slices(tokens, open).Count + given;
+            if (Formals(template).Count == arity) return (name, template);
+            int at = template.Overloads.FindIndex(other => Formals(other.Template).Count == arity);
+            return at >= 0 ? template.Overloads[at] : throw Error("CALL", $"no function {PlainName(name)} takes {arity} arguments");
+        }
+
         // `map<int, bool>`, after its name.
         private Method InstantiateFunction(string name, Template template, NominalType? receiver = null)
         {
             RefuseInMigration();
+            (name, template) = SelectOverload(name, template, receiver is null ? 0 : 1);
             (string suffix, Dictionary<string, NominalType> arguments) = receiver is null ? ReadTypeArguments(name, template)
                 : InstanceOf(name, template, InferTypeArguments(name, template, receiver));
             if (functions.TryGetValue(name + suffix, out Method? known)) return known;
@@ -303,6 +331,7 @@ public static partial class OresStructuredParser
             while (true)
             {
                 emitClasses();
+                EmitEnums();
                 if (pendingMembers.TryDequeue(out Method? member))
                 {
                     Line(0, member.Owner is not { } owner ? "internal static partial class NominalProgram"
