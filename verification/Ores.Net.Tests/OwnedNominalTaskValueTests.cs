@@ -46,7 +46,7 @@ internal static class OwnedNominalTaskValueTests
         // A function that starts tasks ends them, unless it returns a Future.
         const string scope = "OpenTaskScope();";
         string later = Emit("fnc later(): Future<int> { return task { return 1; }; } " + Body("return await later();"));
-        Require(later.Split("__task_scope").Length == 2, "the caller of a function that returns a task owns the task");
+        Require(later.Split("var __task_scope").Length == 2, "the caller of a function that returns a task owns the task");
         Require(!Emit("susp fnc later(): Future<int> { return task { return 1; }; } pub fnc main(): int { return 0; }")
             .Contains("__task_scope", StringComparison.Ordinal), "a returned task outlives its function");
         Require(Emit(Body("val ch = Channel<int>.bounded(1); val r = nb readch ch; return 0;")).Contains(scope, StringComparison.Ordinal),
@@ -65,7 +65,8 @@ internal static class OwnedNominalTaskValueTests
 
         // A variable that can change stays with its function, and so does a function value.
         Reject(Body("let int k = 1; val t = task { return k; }; return await t;"), "OWNERSHIP");
-        Reject("fnc f(): int { val g = || : int -> { let int k = 1; do task { set k <- 2; } return k; }; return g(); } " + Body("return f();"), "OWNERSHIP");
+        Reject(Body("let int k = 1; do task { set k <- 2; }; return k;"), "OWNERSHIP");
+        Reject("fnc f(): int { val g = || : int -> { let int k = 1; do task { set k <- 2; } return k; }; return g(); } " + Body("return f();"), "EFFECT", "E_EFFECT");
         Reject("fnc f(fnc() => int g): Future<int> { return task { return g(); }; } " + Body("return await f(|| : int -> 1);"), "FUNCTION");
         Reject(Body("let int k = 0; val g = || : int -> { set k <- k + 1; return k; }; val t = task { return k; }; return g();"), "CAPTURE");
 

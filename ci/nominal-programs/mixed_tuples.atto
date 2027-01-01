@@ -32,5 +32,8 @@ pub fnc main(): int {
   rows.add((2, "two"));
   val (id, name) = rows.pop().unwrap();
   stdio.println(name);
+  // The commas between the arms belong to the match, so this is no tuple.
+  val Option<int> few = Some(3);
+  stdio.println("is " + (match few over on Some(b) -> "some", on None -> "none" end));
   return id;
 }
