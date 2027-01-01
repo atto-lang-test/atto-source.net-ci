@@ -19,7 +19,7 @@ public static partial class OresStructuredParser
             var key = (currentScope, index, typeArguments);
             if (inferred.TryGetValue(key, out NominalType[]? known)) return known;
             var found = new Dictionary<string, NominalType>(StringComparer.Ordinal);
-            List<(int From, int To)> formals = Formals(template);
+            List<(int From, int To, string Name)> formals = [.. Formals(template).Select(formal => TypeOfFormal(template.Scope.Tokens, formal))];
             List<(int From, int To)> actuals = Slices(tokens, index);
             if (receiver is not null)
             {
@@ -34,7 +34,7 @@ public static partial class OresStructuredParser
                 int slot = at;
                 if (tokens[from + 1].Text is ":" or "=" && tokens[from].Text != "||")
                 {
-                    slot = formals.FindIndex(formal => template.Scope.Tokens[formal.To - 1].Text == tokens[from].Text);
+                    slot = formals.FindIndex(formal => formal.Name == tokens[from].Text);
                     if (slot < 0) throw Error("CALL", "unknown named argument " + tokens[from].Text);
                     from += 2;
                 }
@@ -63,8 +63,8 @@ public static partial class OresStructuredParser
                 throw Error("GENERIC", $"the arguments do not say what {missing} is; write {PlainName(name)}<{string.Join(", ", template.Parameters)}>");
             return inferred[key] = [.. template.Parameters.Select(parameter => found[parameter])];
 
-            bool Mentions((int From, int To) formal) =>
-                template.Scope.Tokens[formal.From..(formal.To - 1)].Any(token => template.Parameters.Contains(token.Text));
+            bool Mentions((int From, int To, string Name) formal) =>
+                template.Scope.Tokens[formal.From..formal.To].Any(token => template.Parameters.Contains(token.Text));
 
             // The places of the parameter types and the result type of `fnc(A) => B`.
             (int[] Parameters, int Result)? FunctionFormal(int at)
