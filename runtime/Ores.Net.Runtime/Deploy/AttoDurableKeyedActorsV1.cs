@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using Kind = Ores.Net.Runtime.OresVmHost.ActorStateScalarKind;
@@ -46,6 +47,9 @@ public sealed record AttoDurableTurnV1(AttoDurableStatusV1 Status, string? Key =
 public sealed record AttoDurableNodeStatsV1(long Saved, long Stopped, long Converted);
 
 public sealed record AttoDurableMoveV1(AttoDurableStatusV1 Status, long Epoch);
+
+/// <param name="Reason">Why the node is still there, or empty.</param>
+public sealed record AttoDurableRemovedV1(AttoDurableStatusV1 Status, string Reason = "");
 
 /// <summary>Actors saved with one state schema.</summary>
 /// <param name="Descriptor">The schema's fields, or empty if they cannot be read.</param>
@@ -109,7 +113,8 @@ public sealed record AttoDurableUpgradeCheckV1(
 /// <para><b>Two versions at once.</b> Nodes may run different versions, so
 /// moving one shard to a node with the new one tries it on that shard's keys,
 /// and moving it back undoes that. The versions must be able to convert each
-/// other's state and receive the same messages.</para>
+/// other's state and receive the same messages. <see cref="AddNode"/> and
+/// <see cref="RemoveNode"/> change the versions of a running table.</para>
 ///
 /// <para>Not provided: resources or children held between messages, and choosing
 /// owners. Host use only.</para>
@@ -124,6 +129,10 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         public readonly string[] FieldNames = FieldNames(at.Code, actorType);
         public readonly string Schema = SchemaOf(at.Code);
         public long Saved, Stopped, Converted;
+        /// <summary>Messages that run on it now, also for a shard it no longer owns.</summary>
+        public int Turns;
+        /// <summary>It is being removed and gets no more shards.</summary>
+        public volatile bool Leaving;
         private ulong _nextActorId = at.FirstActorId - 1;
         public ulong NextActorId() => Interlocked.Increment(ref _nextActorId);
     }
@@ -169,11 +178,13 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private readonly string _tenant, _domain, _actorType;
     private readonly TimeSpan _drainDeadline;
     private readonly Action<string, string, long> _sink;
-    private readonly Dictionary<string, Node> _nodes = new(StringComparer.Ordinal);
+    private readonly object _membership = new();
+    /// <summary>Changed only under <see cref="_membership"/>.</summary>
+    private readonly ConcurrentDictionary<string, Node> _nodes = new(StringComparer.Ordinal);
     private readonly Shard[] _shards;
     private readonly bool _takesMail;
     /// <summary>One of each version that may have saved a key: those of the nodes, and <c>newer</c>.</summary>
-    private readonly List<ActorCodeGenerationV1> _versions = new();
+    private volatile ActorCodeGenerationV1[] _versions = [];
     private volatile bool _closed;
 
     /// <summary>
@@ -203,21 +214,87 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         _takesMail = TakesMail(nodes[0].Code);
         var initial = new List<Node>();
         foreach (var at in nodes) {
-            if (at.FirstActorId == 0) throw new ArgumentException("actor ids start at 1", nameof(nodes));
-            var node = new Node(at, actorType);
-            if (!_nodes.TryAdd(at.Name, node)) throw new ArgumentException("duplicate node " + at.Name, nameof(nodes));
-            if (!_versions.Any(version => SameVersion(version, at.Code))) {
-                foreach (var version in _versions)
-                    if ((SwitchProblem(version, at.Code) ?? SwitchProblem(at.Code, version)) is { } problem)
-                        throw new ArgumentException(
-                            $"a shard cannot move between node {at.Name} and the nodes before it, which run another version: {problem}", nameof(nodes));
-                _versions.Add(at.Code);
-            }
-            if (_versions.Count == 1) initial.Add(node);
+            var node = Add(at);
+            if (_versions.Length == 1) initial.Add(node);
         }
-        if (newer is not null) _versions.Add(newer);
+        if (newer is not null) _versions = [.. _versions, newer];
         _shards = new Shard[shardCount];
         for (var i = 0; i < shardCount; i++) _shards[i] = new Shard(new Tenure(initial[i % initial.Count], 1));
+    }
+
+    /// <summary>
+    /// Let another node own shards, for instance one with a new version. It gets
+    /// them by <see cref="Move"/>.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// The name is taken, or a shard could not go from each present version to this one and back.
+    /// </exception>
+    public void AddNode(AttoShardNodeV1 node)
+    {
+        if (InSink) throw new InvalidOperationException("the sink cannot change the nodes");
+        Add(node);
+    }
+
+    /// <summary>The sink runs under a shard's lock. Waiting there for <see cref="_membership"/> could wait forever.</summary>
+    private bool InSink => _shards.Any(Monitor.IsEntered);
+
+    private Node Add(AttoShardNodeV1 at)
+    {
+        if (at.FirstActorId == 0) throw new ArgumentException("actor ids start at 1", nameof(at));
+        var node = new Node(at, _actorType);
+        lock (_membership) {
+            if (_nodes.ContainsKey(at.Name)) throw new ArgumentException("duplicate node " + at.Name, nameof(at));
+            foreach (var other in _nodes.Values)
+                if (!SameVersion(other.At.Code, at.Code)
+                    && (SwitchProblem(other.At.Code, at.Code) ?? SwitchProblem(at.Code, other.At.Code)) is { } problem)
+                    throw new ArgumentException(
+                        $"a shard cannot move between nodes {other.At.Name} and {at.Name}, which run different versions: {problem}", nameof(at));
+            if (!_versions.Any(version => SameVersion(version, at.Code))) _versions = [.. _versions, at.Code];
+            _nodes[at.Name] = node;
+        }
+        return node;
+    }
+
+    public IReadOnlyCollection<string> Nodes => _nodes.Keys.ToArray();
+
+    /// <summary>
+    /// Forget a node that owns no shard. Afterwards the host may stop its isolate
+    /// and unload its code.
+    ///
+    /// <para>Busy if it owns a shard or still runs a message of one, or if there
+    /// are actors whose saved state the remaining versions can only read through
+    /// this version's <c>downgrade to</c> block. <see cref="ConvertIdle(string?, int)"/>
+    /// converts those.</para>
+    /// </summary>
+    public AttoDurableRemovedV1 RemoveNode(string name)
+    {
+        var node = Find(name);
+        if (InSink) return new(AttoDurableStatusV1.Busy, "the sink cannot change the nodes");
+        lock (_membership) {
+            if (Find(name) != node) return new(AttoDurableStatusV1.Busy, "it was replaced meanwhile");
+            node.Leaving = true;
+            var removed = false;
+            try {
+                // A move either took its shard's lock before this loop did and is seen here, or sees that the node is leaving.
+                foreach (var s in _shards) lock (s) {
+                    if (_closed) return new(AttoDurableStatusV1.Closed);
+                    if (s.Tenure.Owner == node) return new(AttoDurableStatusV1.Busy, "it owns shards");
+                }
+                if (Volatile.Read(ref node.Turns) != 0) return new(AttoDurableStatusV1.Busy, "a message still runs on it");
+                var rest = _nodes.Values.Where(other => other != node).Select(other => other.At.Code).ToArray();
+                if (!rest.Any(other => SameVersion(other, node.At.Code))) {
+                    var versions = _versions.Where(version => !SameVersion(version, node.At.Code)).ToArray();
+                    foreach (var saved in _store.SavedStates(_tenant, _domain, _actorType).Where(saved => saved.Schema == node.Schema))
+                        if (rest.Any(other => !Continues(saved, other, versions)))
+                            return new(AttoDurableStatusV1.Busy, $"{saved.Actors} saved actors still need its downgrade block");
+                    _versions = versions;
+                }
+                _nodes.TryRemove(name, out _);
+                removed = true;
+                return new(AttoDurableStatusV1.Ok);
+            }
+            finally { node.Leaving = removed; }
+        }
     }
 
     private static bool SameVersion(ActorCodeGenerationV1 a, ActorCodeGenerationV1 b) =>
@@ -281,6 +358,12 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         // Saved bytes do not say whether a field is let or mut.
         static IEnumerable<string> FieldsOf(string descriptor) =>
             descriptor.Split('|')[2..^1].Select(field => string.Join(':', field.Split(':')[..3]));
+    }
+
+    private bool Continues(AttoDurableSavedStatesV1 saved, ActorCodeGenerationV1 version, IReadOnlyList<ActorCodeGenerationV1> versions)
+    {
+        try { return Incompatibility(saved.Schema, Describe(_actorType, saved.Sample).Descriptor, version, versions) is null; }
+        catch (InvalidOperationException) { return false; } // unreadable
     }
 
     private static IReadOnlyList<ActorStateBlockV1>? DowngradesOf(string savedSchema, IReadOnlyList<ActorCodeGenerationV1> versions) =>
@@ -388,7 +471,14 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
                 catch (Exception failure) { return Stop(s, tenure, key, failure); }
             } while (a is null || a.Pending.Count == 0);
             tenure.Running = a;
+            Interlocked.Increment(ref tenure.Owner.Turns);
         }
+        try { return Run(s, tenure, key, a); }
+        finally { Interlocked.Decrement(ref tenure.Owner.Turns); }
+    }
+
+    private AttoDurableTurnV1 Run(Shard s, Tenure tenure, string key, Active a)
+    {
         var node = tenure.Owner.At;
         var actor = a.Actor!;
         long reply = 0;
@@ -577,6 +667,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         var s = _shards[shard];
         lock (s) {
             if (Refusal(s, expectedEpoch) is { } refused) return refused;
+            if (to.Leaving) return new(AttoDurableStatusV1.Busy, expectedEpoch);
             Replace(s, to);
             return new(AttoDurableStatusV1.Ok, s.Tenure.Epoch);
         }

@@ -93,17 +93,21 @@ internal static class AttoDurableKeyedActorsChecks
             _shards = shards;
             _sqlite = new(file);
             Store = new(_sqlite);
-            Table = new(Store, "tenant", "test", "Counter", shards, new[] { "a", "b" }.Select(name => {
-                var host = new OresVmHost(maxTenants: 1);
-                var isolate = host.CreateIsolate(name, maxActors: 64);
-                host.Start(isolate);
-                _nodes.Add((host, isolate));
-                return new AttoShardNodeV1(name, host, host.CreateTrustedScheduler(), isolate,
-                    (name == "b" ? codeOfB : null) ?? code ?? Counter);
-            }).ToArray(), (key, id, value) => {
+            Table = new(Store, "tenant", "test", "Counter", shards, new[] { "a", "b" }.Select(name =>
+                Node(name, (name == "b" ? codeOfB : null) ?? code ?? Counter)).ToArray(), (key, id, value) => {
                 lock (Out) Out.Add((key, $"{id}={value}"));
                 OnOutput?.Invoke(key, id);
             }, deadline, newer);
+        }
+
+        /// <summary>A new isolate for a node.</summary>
+        public AttoShardNodeV1 Node(string name, ActorCodeGenerationV1 code)
+        {
+            var host = new OresVmHost(maxTenants: 1);
+            var isolate = host.CreateIsolate(name, maxActors: 64);
+            host.Start(isolate);
+            _nodes.Add((host, isolate));
+            return new AttoShardNodeV1(name, host, host.CreateTrustedScheduler(), isolate, code);
         }
 
         public string[] Of(string key) { lock (Out) return Out.Where(o => o.Key == key).Select(o => o.Output).ToArray(); }
@@ -439,6 +443,112 @@ internal static class AttoDurableKeyedActorsChecks
             Tell(fresh, "m2", 1, "m2/0=2025");
         }
         Run(file, Counter, "k", 4, "m4/0=8045", 1); // all of it is v1's again
+    }
+
+    private static readonly AttoDurableRemovedV1 Removed = new(Durable.Ok);
+
+    private static void ARunningTableGetsANewVersionAndForgetsTheOldOne()
+    {
+        using var h = new Host(NewFile(), shards: 8);
+        h.Table.Tell("k", "m1", 4);
+        h.RunAll();
+        var c = h.Node("c", Counter_M2.Generation);
+        h.Table.AddNode(c);
+        Refused<ArgumentException>(() => h.Table.AddNode(c), "the same name again");
+        Refused<ArgumentException>(() => h.Table.AddNode(h.Node("d", Counter_M3.Generation)), "a version without a way back");
+        Require(h.Table.Nodes.Order().SequenceEqual(["a", "b", "c"]), "nodes: " + string.Join(' ', h.Table.Nodes));
+        Equal(new(Durable.Busy, "it owns shards"), h.Table.RemoveNode("a"), "an owner");
+        for (var shard = 0; shard < 8; shard++) Equal(Durable.Ok, h.Table.Move(shard, "c", 1).Status, "move");
+        Equal(Removed, h.Table.RemoveNode("a"), "a");
+        Equal(Removed, h.Table.RemoveNode("b"), "b");
+        Equal(new(Durable.Busy, "it owns shards"), h.Table.RemoveNode("c"), "the only one");
+        Refused<ArgumentException>(() => h.Table.Move(0, "a", 2), "a move to a node that is gone");
+        h.Table.Tell("k", "m2", 2);
+        h.Table.Tell("new", "m1", 1);
+        h.RunAll();
+        Equal("m2/0=6024", h.Of("k")[^1], "converted");
+        Equal(1, h.Of("new").Length, "a new key");
+        h.OnOutput = (_, _) => {
+            Equal(new(Durable.Busy, "the sink cannot change the nodes"), h.Table.RemoveNode("c"), "removing from the sink");
+            Refused<InvalidOperationException>(() => h.Table.AddNode(c), "adding from the sink");
+        };
+        h.Table.Tell("k", "m3", 1);
+        Equal(new(Durable.Ok, "k"), h.RunAll(), "the sink was refused without waiting");
+    }
+
+    private static void AVersionStaysWhileSavedActorsNeedItsDowngradeBlock()
+    {
+        using var h = new Host(NewFile(), shards: 8);
+        h.Table.Tell("k", "m1", 4);
+        h.RunAll();
+        h.Table.AddNode(h.Node("c", Counter_M2.Generation));
+        h.Table.AddNode(h.Node("d", Counter_M2.Generation));
+        var shard = h.Table.ShardOf("k");
+        h.Table.Move(shard, "c", 1);
+        h.Table.Tell("k", "m2", 2);
+        h.RunAll();
+        h.Table.Move(shard, "a", 2);
+        Equal(Removed, h.Table.RemoveNode("c"), "d has the same version");
+        Equal(new(Durable.Busy, "1 saved actors still need its downgrade block"), h.Table.RemoveNode("d"), "the last with the block");
+        Equal(1, h.Table.ConvertIdle(null, 10).Converted, "converted back");
+        Equal(Removed, h.Table.RemoveNode("d"), "not needed any more");
+        h.Table.Tell("k", "m3", 1);
+        h.RunAll();
+        Equal("m3/0=7035", h.Of("k")[^1], "goes on");
+    }
+
+    private static void ANodeStaysWhileAMessageRunsOnIt()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var hang = new StrongBoxBool { Value = true };
+        using var h = new Host(NewFile(), Hanging(entered, release, hang), shards: 1);
+        h.Table.Tell("k", "m1", 1);
+        var stuck = Task.Run(() => h.Table.DispatchNext(0));
+        Require(entered.Wait(30_000), "running");
+        Volatile.Write(ref hang.Value, false);
+        Equal(new(Durable.Ok, 2), h.Table.TakeOver(0, "b", 1), "takeover");
+        Equal(new(Durable.Busy, "a message still runs on it"), h.Table.RemoveNode("a"), "its code is in use");
+        Equal(new(Durable.Ok, 3), h.Table.Move(0, "a", 2), "a refused removal changes nothing");
+        Equal(new(Durable.Ok, 4), h.Table.Move(0, "b", 3), "and back");
+        release.Set();
+        Equal(Durable.StaleEpoch, stuck.GetAwaiter().GetResult().Status, "the old turn is void");
+        Equal(Removed, h.Table.RemoveNode("a"), "afterwards");
+        h.RunAll();
+        Equal(1, h.Of("k").Length, "ran on the new owner");
+    }
+
+    /// <summary>A shard never belongs to a node that is gone, and no message is lost.</summary>
+    private static void RemovingANodeWhileShardsMoveToItIsSafe()
+    {
+        using var h = new Host(NewFile());
+        var c = h.Node("c", Counter);
+        var (stop, told) = (false, 0);
+        var carriers = Enumerable.Range(0, 2).Select(_ => Task.Run(() => {
+            while (!Volatile.Read(ref stop)) for (var s = 0; s < 4; s++) h.Table.DispatchNext(s);
+        })).ToArray();
+        var mover = Task.Run(() => {
+            for (var i = 0; !Volatile.Read(ref stop); i++) {
+                var at = h.Table.Placement(i % 4);
+                try { _ = i % 2 == 0 ? h.Table.Move(at.Shard, at.Owner == "c" ? "a" : "c", at.Epoch) : h.Table.TakeOver(at.Shard, at.Owner == "c" ? "a" : "c", at.Epoch); }
+                catch (ArgumentException) { } // c is gone at the moment
+            }
+        });
+        var removed = 0;
+        try {
+            for (var round = 0; round < 3000 && removed < 200; round++) {
+                if (!h.Table.Nodes.Contains("c")) h.Table.AddNode(c);
+                if (round % 10 == 0) h.Table.Tell("key-" + round % 7, "r" + told++, 1);
+                if (h.Table.RemoveNode("c").Status != Durable.Ok) continue;
+                removed++;
+                for (var s = 0; s < 4; s++) Require(h.Table.Placement(s).Owner != "c", "a shard of a node that is gone");
+            }
+        }
+        finally { Volatile.Write(ref stop, true); }
+        Require(Task.WaitAll([.. carriers, mover], 60_000), "finished");
+        h.RunAll();
+        Equal(told, h.Out.Count, "every message ran once");
+        Require(removed >= 20, $"removed while shards moved: {removed}");
     }
 
     private static AttoDurableCanaryPolicyV1 Policy(long minSaved, Func<bool>? healthy = null) => new([1000, 5000, 10_000], minSaved, 10, 0, healthy);
@@ -793,6 +903,10 @@ internal static class AttoDurableKeyedActorsChecks
             AVersionIsCheckedAgainstStorageBeforeItRuns();
             AMessageWithAValueIsNotRunWithoutIt();
             AVersionIsTriedOnOneShardAndTakenBack();
+            ARunningTableGetsANewVersionAndForgetsTheOldOne();
+            AVersionStaysWhileSavedActorsNeedItsDowngradeBlock();
+            ANodeStaysWhileAMessageRunsOnIt();
+            RemovingANodeWhileShardsMoveToItIsSafe();
             KeysWithoutMessagesAreConverted();
             AGoodVersionIsRolledOutInSteps();
             AFailingVersionIsTakenBackAndItsMessagesRunOnTheOldOne();

@@ -41,6 +41,25 @@ Trying a version on some shards first, the automatic rollout
 Java. One difference: `Tick` moves shards itself, so it can wait for a message that
 another carrier is running, at most the table's drain deadline.
 
+## Changing the versions of a running table
+
+`AddNode` gives a running table another node, with the same requirements as the
+constructor. `RemoveNode` forgets one, and then the host may stop its isolate and
+unload its code:
+
+```csharp
+table.AddNode(newNode);
+// Roll it out, for example with AttoDurableCanaryV1. Then, once per old node:
+var removed = table.RemoveNode("old");
+if (removed.Status != AttoDurableStatusV1.Ok) Report(removed.Reason);
+```
+
+A node stays, with status `Busy`, while it owns a shard or still runs a message,
+also one of a shard that was taken from it. It also stays while there are saved
+actors that the other versions can read only through its `downgrade to` block,
+which happens after a rollout was taken back. Call `ConvertIdle` and try again.
+The sink cannot call either method.
+
 ## One file, both backends
 
 A key can move between a Java and a .NET owner through a shared file, if both run
