@@ -39,7 +39,7 @@ public static partial class OresStructuredParser
         private void InferKeptParameters(bool allowLibrary)
         {
             if (!sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "mut" or "rebind"))) return;
-            var trial = new NominalSourceReader(sourceScopes.Select(scope => scope.Unit).ToArray());
+            var trial = new NominalSourceReader(sourceUnits);
             // A source error is reported by the ordinary pass.
             try { trial.Prepare(allowLibrary); }
             catch (FormatException) { return; }

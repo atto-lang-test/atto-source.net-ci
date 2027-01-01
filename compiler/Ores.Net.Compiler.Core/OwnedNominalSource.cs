@@ -69,6 +69,7 @@ public static partial class OresStructuredParser
             return result;
         }
 
+        private readonly IReadOnlyList<ResolvedSourceUnit> sourceUnits;
         private readonly SourceScope[] sourceScopes;
         private readonly Dictionary<string, SourceScope> sourceByIdentity;
         private readonly SourceScope entryScope;
@@ -80,6 +81,7 @@ public static partial class OresStructuredParser
         {
             requireExplicitSupervisor = Ores.Net.Runtime.SourceWorkersPolicy.RequireExplicitSupervisor();
             _ = Ores.Net.Runtime.SourceWorkersPolicy.ChildLimit();
+            sourceUnits = units;
             sourceScopes = SplitModules(units);
             sourceByIdentity = sourceScopes.ToDictionary(scope => scope.Unit.Identity, StringComparer.Ordinal);
             entryScope = sourceScopes.Single(scope => scope.Unit.Entry);

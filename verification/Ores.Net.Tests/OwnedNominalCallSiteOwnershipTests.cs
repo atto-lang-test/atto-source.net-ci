@@ -57,6 +57,7 @@ internal static class OwnedNominalCallSiteOwnershipTests
         EachParameterAlone();
         Interfaces();
         Suspension();
+        Modules();
         Generics();
         SameAsTheOldSpelling();
     }
@@ -181,6 +182,28 @@ internal static class OwnedNominalCallSiteOwnershipTests
         foreach (string parameter in new[] { "mut Item", "rebind mut Item" })
             Reject(Later(parameter, "borrow! a"), "OWNERSHIP", "a loan to mut parameter item cannot cross a suspension");
         Emit(Later("rebind Item", "a"));
+    }
+
+    // A module inside a file is read as a source of its own.
+    private static void Modules()
+    {
+        static string Shelf(string argument) => $$"""
+            define module shelf as
+              pub define class Item as pub let int x; end
+              pub define class Box as
+                val Item item;
+                pub constructor(rebind Item item) { self.item = take! item; }
+                pub get(): int { return self.item.x; }
+              end
+              pub fnc wrap(rebind Item item): Box { return new Box(take! item); }
+            end
+            pub fnc main(): int {
+              val item = new shelf.Item(42);
+              val box = shelf.wrap({{argument}}); return box.get();
+            }
+            """;
+        Emit(Shelf("take! item"));
+        Reject(Shelf("item"), "OWNERSHIP", "keeps parameter item");
     }
 
     // Every set of type arguments gets its own answer.
