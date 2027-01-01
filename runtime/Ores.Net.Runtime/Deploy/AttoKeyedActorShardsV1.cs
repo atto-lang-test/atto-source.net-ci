@@ -69,8 +69,9 @@ public sealed record AttoShardTurnV1(AttoShardStatusV1 Status, string? Key = nul
 ///
 /// <para>Not provided: messages with data (compiled actors here take none),
 /// owners in other processes, failure detection, consensus on placement,
-/// durable state, moving an actor that holds resources or children, and moves
-/// that also change the actor's code. Host use only.</para>
+/// moving an actor that holds resources or children, and moves that also change
+/// the actor's code. <see cref="AttoDurableKeyedActorsV1"/> keeps state and
+/// messages in storage instead. Host use only.</para>
 /// </summary>
 public sealed class AttoKeyedActorShardsV1 : IDisposable
 {

@@ -9,6 +9,11 @@ if (args.Length == 2 && args[0] == "--electrical-dimensions-cil")
     return;
 }
 
+if (args is ["--durable-keyed-actors"])
+{
+    AttoDurableKeyedActorsChecks.Run();
+    return;
+}
 if (args is ["--actor-pump-combination"])
 {
     ActorPumpCombinationSelfTest.Run();
@@ -935,6 +940,7 @@ SuiteLedger.Run("ActorScalarSourceTests.Run", () => ActorScalarSourceTests.Run()
 SuiteLedger.Run("ActorUpgradeCheckV1Tests.Run", () => ActorUpgradeCheckV1Tests.Run()); // build-time upgrade verdict equals the live one (atto-cbc21 HU02)
 SuiteLedger.Run("ActorSealedStateTests.Run", () => ActorSealedStateTests.Run()); // every actor uses handle_state, serial ones included
 SuiteLedger.Run("AttoKeyedActorShardsV1Tests.Run", () => AttoKeyedActorShardsV1Tests.Run()); // one actor per key; shards move with state and unread mail
+SuiteLedger.Run("AttoDurableKeyedActorsChecks.Run", () => AttoDurableKeyedActorsChecks.Run()); // the same over SQLite: state survives the owning process
 SuiteLedger.Run("AttoActorCanaryV1Tests.Run", () => AttoActorCanaryV1Tests.Run()); // automatic canary controller over the cohort
 SuiteLedger.Run("AttoDeployReceiptsV1Tests.Run", () => AttoDeployReceiptsV1Tests.Run()); // operation IDs and receipts over the cohort
 SuiteLedger.Run("AttoActorCohortV1Tests.Run", () => AttoActorCohortV1Tests.Run()); // same-process canary, rollback, fault and restart over ActorCodeRouteV1
