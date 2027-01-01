@@ -30,8 +30,8 @@ public static class EventSourcedActorEmitter
     public static string EmitCSharp(EventSourcedActor actor) => Emit(actor, forHost: false);
 
     /// <summary>
-    /// The same functions for a .NET program, with the <c>Program</c> that
-    /// <c>EventSourcedActorV1</c> in Ores.Net.Runtime opens.
+    /// The same functions for a .NET program, with the actor's C# types and an <c>Open</c> that
+    /// gives an <c>EventSourcedActorV1</c> of Ores.Net.Runtime.
     /// </summary>
     public static string EmitHostCSharp(EventSourcedActor actor) => Emit(actor, forHost: true);
 
@@ -39,7 +39,6 @@ public static class EventSourcedActorEmitter
     {
         ArgumentNullException.ThrowIfNull(actor);
         var body = new StringBuilder();
-        if (forHost) body.Append(HostProgram(actor));
         new Method(actor, body, actor.State, forHost).Initial();
         Define("decide", "Decide", "Cell* state, Cell* command, Cell* to, long* count", actor.Command, actor.Event, actor.Decide);
         Define("apply_event", "ApplyEvent", "Cell* state, Cell* change, Cell* to", actor.Event, actor.State, actor.ApplyEvent);
@@ -50,7 +49,7 @@ public static class EventSourcedActorEmitter
             #pragma warning disable CS0162, CS0168, CS0219, CS1718 // All of these are legal in AttoLang.
             namespace Atto.Generated;
             using System.Runtime.InteropServices;
-            public static unsafe class EventSourced_{{actor.Name}}
+            {{(forHost ? HostClass(actor) : $"public static unsafe class EventSourced_{actor.Name}")}}
             {
                 public struct Cell
                 {
@@ -104,21 +103,35 @@ public static class EventSourcedActorEmitter
             new Method(actor, body, result, forHost).Define(symbol, name, parameters, second, stmts);
     }
 
-    private static string HostProgram(EventSourcedActor actor)
+    private static string HostClass(EventSourcedActor actor)
     {
+        string name = "EventSourced_" + actor.Name, functions = "EventSourcedFunctions_" + actor.Name;
         string Text(int type) => Literal(actor.Types[type].Text);
+        string Converts(int type, string role) => $"new({Text(type)}, Write{role}, Read{role})";
         var rules = string.Join(", ", ReplayRules(actor).Select(octet => octet.ToString(CultureInfo.InvariantCulture)));
         var (effect, effects) = actor.Effect is { } type
-            ? (Text(type), "(nint)(delegate* unmanaged<Cell*, Cell*, Cell*, long*, int>)&Effects") : ("null", "0");
-        return $$"""
-
-                public static Ores.Net.Runtime.EventSourcing.EventSourcedProgramV1 Program { get; } = new(
-                    ({{Literal(actor.Namespace)}}, {{Literal(actor.StoredType)}}, {{Text(actor.State)}}, {{Text(actor.Command)}}, {{Text(actor.Event)}}, {{effect}}),
+            ? (Converts(type, "Effect"), $"(nint)(delegate* unmanaged<{functions}.Cell*, {functions}.Cell*, {functions}.Cell*, long*, int>)&{functions}.Effects") : ("null", "0");
+        // This class is unsafe only for the addresses here.
+        var program = $$"""
+            new(
+                    ({{Literal(actor.Namespace)}}, {{Literal(actor.StoredType)}}),
+                    {{Converts(actor.State, "State")}}, {{Converts(actor.Command, "Command")}},
+                    {{Text(actor.Event)}}, {{effect}},
                     [{{rules}}],
-                    ((nint)(delegate* unmanaged<Cell*, int>)&Initial, (nint)(delegate* unmanaged<Cell*, Cell*, Cell*, long*, int>)&Decide,
-                        (nint)(delegate* unmanaged<Cell*, Cell*, Cell*, int>)&ApplyEvent, {{effects}}));
-
-            """.Replace("\r\n", "\n", StringComparison.Ordinal);
+                    ((nint)(delegate* unmanaged<{{functions}}.Cell*, int>)&{{functions}}.Initial,
+                        (nint)(delegate* unmanaged<{{functions}}.Cell*, {{functions}}.Cell*, {{functions}}.Cell*, long*, int>)&{{functions}}.Decide,
+                        (nint)(delegate* unmanaged<{{functions}}.Cell*, {{functions}}.Cell*, {{functions}}.Cell*, int>)&{{functions}}.ApplyEvent,
+                        {{effects}}));
+            """;
+        return $$"""
+            using Ores.Net.Runtime.EventSourcing;
+            #nullable enable
+            public static unsafe class {{name}}
+            {
+            {{EventSourcedActorTypes.Emit(actor, name, program)}}}
+            #nullable disable
+            internal static unsafe class {{functions}}
+            """;
     }
 
     /// <summary>The constant in C that tells the runtime about the actor and its functions.</summary>

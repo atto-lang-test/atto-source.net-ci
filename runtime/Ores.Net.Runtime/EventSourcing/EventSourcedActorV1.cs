@@ -6,7 +6,7 @@ namespace Ores.Net.Runtime.EventSourcing;
 /// What a compiled event-sourced actor consists of. oresnet writes the C# that creates it, and
 /// it lives as long as the process.
 /// </summary>
-public sealed unsafe class EventSourcedProgramV1
+public unsafe class EventSourcedProgramV1
 {
     /// <summary><c>Program</c> in EventSourcedActorV1.hpp of atto-source.llvm.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -115,15 +115,19 @@ public sealed record EventSourcedReplyV1(EventSourcedStatusV1 Status, long Versi
 
 /// <summary>Something to send. It is on disk already.</summary>
 /// <param name="Id">The same each time the effect is sent, and different for every other effect.</param>
-public sealed record EventSourcedEffectV1(string Id, string Operation, long Position, string Type, byte[] Value);
+/// <param name="Type">The stored text of its type.</param>
+public record EventSourcedEffectV1(string Id, string Operation, long Position, string Type, byte[] Encoded);
 
 /// <summary>
 /// The only owner of one event-sourced durable actor. Every method blocks until the data is on
 /// disk, so call it from a thread that may wait. It starts no thread.
 ///
 /// <para>To retry a command, send it again with the same operation ID. It is stored once.</para>
+///
+/// <para>Commands, states and effects are bytes here. The actor's own C# types are in
+/// <see cref="EventSourcedActorV1{TState, TCommand}"/>.</para>
 /// </summary>
-public sealed unsafe class EventSourcedActorV1 : IDisposable
+public unsafe class EventSourcedActorV1 : IDisposable
 {
     private readonly Lock _lock = new();
     private readonly EventSourcedNativeV1.Actor _actor;
@@ -147,8 +151,7 @@ public sealed unsafe class EventSourcedActorV1 : IDisposable
     }
 
     public long Version => Now().Version;
-    /// <summary>The encoded state.</summary>
-    public byte[] State
+    public byte[] EncodedState
     {
         get { lock (_lock) return Now().State.ToArray(); }
     }
@@ -159,7 +162,7 @@ public sealed unsafe class EventSourcedActorV1 : IDisposable
 
     /// <param name="operation">Names this command, with at most 128 printable ASCII characters.</param>
     /// <param name="command">The encoded command.</param>
-    public EventSourcedReplyV1 Submit(string operation, ReadOnlySpan<byte> command)
+    public EventSourcedReplyV1 SubmitEncoded(string operation, ReadOnlySpan<byte> command)
     {
         ArgumentNullException.ThrowIfNull(operation);
         var name = EventSourcedNativeV1.Utf8.GetBytes(operation);
@@ -172,7 +175,7 @@ public sealed unsafe class EventSourcedActorV1 : IDisposable
     /// The effects to send since the last call, oldest first. After a start, these are the ones
     /// that no receiver has confirmed. So a receiver can get an effect twice, with the same ID.
     /// </summary>
-    public IReadOnlyList<EventSourcedEffectV1> TakeEffects()
+    public IReadOnlyList<EventSourcedEffectV1> TakeEncodedEffects()
     {
         lock (_lock)
         {
