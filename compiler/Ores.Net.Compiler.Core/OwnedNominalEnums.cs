@@ -12,6 +12,7 @@ public static partial class OresStructuredParser
         // enum value is an immutable copy; it becomes one readonly struct.
         private const string EnumPrefix = "Enum:", CasePrefix = "EnumCase:";
         private const int MaximumEnumFields = 31;
+        private const int MaximumEnumSize = 1024;
         private sealed record EnumVariant(string Name, IReadOnlyList<(string? Name, NominalType Type)> Fields);
         private sealed class EnumDeclaration(string key, string unit, bool isPublic)
         {
@@ -67,16 +68,28 @@ public static partial class OresStructuredParser
             foreach (var (scope, at, declared) in found)
             {
                 SwitchScope(scope, at);
-                RequireFiniteEnum(declared, []);
+                EnumSize(declared, []);
             }
         }
 
-        private void RequireFiniteEnum(EnumDeclaration declared, HashSet<string> outer)
+        private readonly Dictionary<string, int> enumSizes = new(StringComparer.Ordinal);
+
+        // How many values one enum value stores: its tag, and the fields of every
+        // variant with the enums inside them. An enum is a value type, so a few
+        // layers that each name the one below twice would be larger than memory.
+        private int EnumSize(EnumDeclaration declared, HashSet<string> outer)
         {
+            if (enumSizes.TryGetValue(declared.Key, out int known)) return known;
             if (!outer.Add(declared.Key)) throw Error("TYPE", "an enum cannot contain itself");
+            int size = 1;
             foreach (var (_, type) in declared.Variants.SelectMany(variant => variant.Fields))
-                if (type.Enum) RequireFiniteEnum(EnumOf(type), outer);
+            {
+                if (outer.Count <= MaximumEnumSize) size += type.Enum ? EnumSize(EnumOf(type), outer) : 1;
+                if (outer.Count > MaximumEnumSize || size > MaximumEnumSize)
+                    throw Error("LIMIT", $"enum {SourceName(declared.Key)} stores more than {MaximumEnumSize} values, counting the enums inside it");
+            }
             outer.Remove(declared.Key);
+            return enumSizes[declared.Key] = size;
         }
 
         private void ReadEnumVariants(EnumDeclaration declared)
