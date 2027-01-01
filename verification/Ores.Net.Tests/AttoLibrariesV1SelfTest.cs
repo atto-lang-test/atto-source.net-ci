@@ -47,11 +47,11 @@ internal static class AttoLibrariesV1SelfTest
 
     private static readonly Dictionary<string, string> PinnedLayeredSources = new(StringComparer.Ordinal)
     {
-        ["@atto.core/num.atto"] = "f8317646b786a6793a8ea1f284570607a2dbce722595692439aa4793eab45be2",
+        ["@atto.core/num.atto"] = "b24ac2dc8edf162176d80ca9fea293afc1c991ef2652bc245c8b96380ee94c7c",
         ["@atto.core/cmp.atto"] = "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d",
         ["@atto.core/mem.atto"] = "68fc25df29f43c70ba10aead8d30969363ea5f0be2aaf1e98d07db0352c27a83",
-        ["@atto.core/perf_policy.atto"] = "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a",
-        ["@atto.core/tcp_policy.atto"] = "0d419feb88f70b98d6d7704a82d982c32cdc8da47806d3c71d285a63aa535a3d",
+        ["@atto.core/perf_policy.atto"] = "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee",
+        ["@atto.core/tcp_policy.atto"] = "bf20d1603dd6323a23ec911c5c7fa1ad25efee18f1126b7ab86ab5288a05cce0",
         ["@atto.std/sync.atto"] = "4a0450ec7c5d2293310dee7ef3f51695f0eaf022e9e94a74439b3c8fd9cd8bb8",
         ["@atto.core/byte_budget.atto"] = "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876",
         ["@atto.core/borrow_ranges.atto"] = "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44",

@@ -44,7 +44,7 @@ const deps = {
     "semaphore_acquire_admissible","semaphore_release_admissible",
     "barrier_is_last","generation_successor_admissible",
     "barrier_arrival_admissible"],
-  telemetry: ["export_queue_admissible"]
+  telemetry: []
 };
 function compileSubset(module,source) {
   const text = source.replace(/\/\/[^\n]*/g,"");
@@ -74,7 +74,8 @@ function compileSubset(module,source) {
     if (Object.hasOwn(contract.api[module],name))
       assert.deepEqual(signature,contract.api[module][name],
         module + "." + name + " public ABI");
-    const body = text.slice(start,end - 1).replace(
+    const body = text.slice(start,end - 1)
+      .replace(/Integer\.rem\(([a-z_0-9]+), ([0-9]+)\)/g,"($1 % $2)").replace(
       /if\s+([\s\S]*?)\s+(?:then|do)\s+return\s+([^;]+);\s*fi/g,
       (_,condition,result) => "if (" + condition.trim() + ") return " + result.trim() + ";");
     assert.doesNotMatch(body, /\b(?:fi|then|do|for|while|await|import|new|class|rt|asm|ffi)\b|[{}]/,
@@ -130,11 +131,11 @@ test("five negative mutants cannot receive a source-model PASS",()=>{
     "return released >= 1 && released <= capacity - available;",
     "return released >= 0;")),"permit over-release");
   assert.throws(()=>verify(mutated("telemetry",
-    "return flags % 2 == 1;",
-    "return flags % 2 == 0;")),"sampling bit inversion");
+    "Integer.rem(flags, 2) == 1;",
+    "Integer.rem(flags, 2) == 0;")),"sampling bit inversion");
   assert.throws(()=>verify(mutated("telemetry",
-    "if count < 0 then return -1; fi",
-    "if count < 0 then return java:host_call; fi")),"forbidden host injection");
+    "if count < 0 do return -1; fi",
+    "if count < 0 do return java:host_call; fi")),"forbidden host injection");
 });
 test("guest fixture remains exact contract derivation, not guest evidence",()=>{
   const guest = strictSource("tests/fixtures/atto_std_pure_policy_guest_v1.atto").text;
