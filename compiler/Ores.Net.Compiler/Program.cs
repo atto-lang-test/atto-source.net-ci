@@ -348,8 +348,9 @@ bool validEmitSource = args.Length == 4 && args[2] == "--out" &&
     (args[0] == "emit-csharp" || args[0] == "emit-fsharp");
 bool validStaticFacts = args.Length == 2 &&
     (args[0] == "static-facts" || args[0] == "static-facts-structured");
-// Explicit source-only preview. Never accept actor pipes in normal check/compile.
+// Both actor pipe entry points require the bounded, typed graph profile.
 bool validActorPipePlan = args.Length == 2 && args[0] == "plan-actor-pipe";
+bool validActorPipeCompile = args.Length == 4 && args[0] == "compile-actor-pipe" && args[2] == "--out";
 // Whether live actors of a running program can become those of another version.
 bool validActorUpgradeCheck = args.Length == 3 && args[0] == "check-actor-upgrade";
 bool nominalModuleCheck = args.Length >= 1 && args[0] == "check-owned-nominal-modules";
@@ -361,9 +362,10 @@ if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValu
         !(validStructuredCompile && args[0] == "compile-structured")) ||
     (!validEmitActorImage && !validEmitActorGeneration && !validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
      !validStaticFacts && !validTaskCheck && !validTaskCompile && !validChannelTaskCheck && !validChannelTaskCompile &&
-     !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !validActorUpgradeCheck && !moduleCommand))
+     !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validActorPipeCompile && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !validActorUpgradeCheck && !moduleCommand))
 {
     Console.Error.WriteLine("       oresnet compile-class-scalar-v1 input.atto --out path/OresGenerated.dll");
+    Console.Error.WriteLine("       oresnet plan-actor-pipe input.atto | oresnet compile-actor-pipe input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-lambda input.atto | oresnet compile-lambda input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet emit-http-actors-csharp input.atto --out path/HttpActors.g.cs");
     Console.Error.WriteLine("       oresnet emit-owned-nominal-csharp input.atto --out path/NominalProgram.g.cs");
@@ -606,6 +608,15 @@ try
             $"NET_DECLARED_COUNTER_RECEIVE_SYNTAX_PASS|namespace={admitted.Namespace}" +
             $"|actor={admitted.ActorName}|field={admitted.StateField}" +
             $"|stop={admitted.StopOnMailValue}|guest_not_executed");
+        return 0;
+    }
+    if (validActorPipeCompile)
+    {
+        if (!string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))
+            throw new FormatException("Actor pipe compilation requires an .atto source file");
+        if (Path.GetFileName(args[3]) != "OresGenerated.dll")
+            throw new ArgumentException("Generated assembly must be named OresGenerated.dll");
+        CilEmitter.EmitActorPipeLibrary(source, args[3]);
         return 0;
     }
     if (validActorPipePlan)
