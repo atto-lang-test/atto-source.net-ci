@@ -460,6 +460,17 @@ internal sealed partial class Parser
         _tokens.Add("<eof>");
         _offsets.Add(source.Length);
     }
+    // Peek can be the final <eof>, so check the bound before looking past it.
+    private bool NameFirst => _position + 1 < _tokens.Count && _tokens[_position + 1] == ":";
+    // One int parameter: `int a` and `a: int` mean the same, and a list may mix them.
+    private string IntParameter()
+    {
+        bool nameFirst = NameFirst;
+        if (!nameFirst) Require("int");
+        string name = Name();
+        if (nameFirst) { Require(":"); Require("int"); }
+        return name;
+    }
     private List<Function> ParseNamedStage()
     {
         Require("pub"); Require("fnc"); Require("main"); Require("("); Require(")");
@@ -474,7 +485,7 @@ internal sealed partial class Parser
             throw new CompilerError("E_NAMED_STAGE_UPSTREAM", "literal integer upstream required");
         Require("|>"); Require("fnc");
         string self=Name();
-        Require("(");Require("int");string param=Name();Require(")");
+        Require("(");string param=IntParameter();Require(")");
         if (self==param || self is "main" or "_" or "match" or "on" or "over" or "end" or "when"
             || param is "_" or "match" or "on" or "over" or "end" or "when")
             throw new CompilerError("E_NAMED_STAGE_NAME", "invalid self or parameter identity");
@@ -819,7 +830,11 @@ internal sealed partial class Parser
             if (Peek != ")") do
             {
                 if (args.Count == 8) throw new CompilerError("E_LIMIT", "8 parameters");
-                types.Add(Type()); string arg = Identifier();
+                // `a: int` and `int a` mean the same, and one list may mix them.
+                bool nameFirst = NameFirst;
+                if (!nameFirst) types.Add(Type());
+                string arg = Identifier();
+                if (nameFirst) { Require(":"); types.Add(Type()); }
                 if (args.Contains(arg)) throw new CompilerError("E_DUP_PARAM", arg);
                 args.Add(arg);
             } while (Eat(","));
@@ -1054,8 +1069,7 @@ internal sealed partial class Parser
             List<string> args = [];
             if (Peek != ")") do
             {
-                Require("int");
-                var arg = Name();
+                var arg = IntParameter();
                 if (args.Contains(arg)) throw new CompilerError("E_DUP_PARAM", arg);
                 args.Add(arg);
                 if (args.Count > 8) throw new CompilerError("E_LIMIT", "8 parameter limit");
