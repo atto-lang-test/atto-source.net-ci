@@ -15,6 +15,8 @@ internal static class UnsupportedFeature
 
     private static readonly (Regex Mark, string Code, string Message)[] Features =
     [
+        (Words(@"\br?pipe\b"), "E_UNSUPPORTED_CONTINUOUS_PIPE",
+            "typed pipe/rpipe needs checked source/sink DATA transport and NativeAOT PipeHandle"),
         (Words("=>"), "E_UNSUPPORTED_MAP_ENTRY",
             "first-class Entry<K,V> and Map<K,V> require checked CIL ownership/lowering"),
         (Words(@"\b(?:Result|Option|Ok|Err|Some|None|Error|trap|throw|raise|panic|try|catch|finally|defer|recover)\b|\?|\bint\s*\.\s*parse\b"),
