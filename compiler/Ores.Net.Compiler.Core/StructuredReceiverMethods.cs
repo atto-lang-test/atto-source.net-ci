@@ -98,11 +98,7 @@ public static partial class OresStructuredParser
                 Expect("self");
                 Expect(":");
             }
-            int at = Current.Offset;
-            string className = Current.Text;
-            if (!receiverClasses!.Contains(className))
-                throw new FormatException($"E_RECEIVER_TYPE: '{className}' is not a class in this file at offset {at}");
-            index++;
+            string className = ReadClassName();
             if (!nameFirst && !Take("_")) named = Take("self");
             Expect(")");
             return new ReceiverHeader(className, named);
@@ -126,11 +122,15 @@ public static partial class OresStructuredParser
             methods.Add(new ReceiverMethod(name, exposed, function));
         }
 
-        private bool StartsInstance() => receiverClasses is not null &&
-            Current.Text is "val" or "let" or "const" && index + 4 < tokens.Count &&
-            tokens[index + 2].Text == "=" && tokens[index + 3].Text == "new" && tokens[index + 4].Text != "Error";
+        private bool StartsInstance()
+        {
+            if (receiverClasses is null || Current.Text is not ("val" or "let" or "const")) return false;
+            bool Is(int ahead, string text) => index + ahead < tokens.Count && tokens[index + ahead].Text == text;
+            int equals = Is(2, "=") ? 2 : Is(3, "=") ? 3 : Is(2, ":") && Is(4, "=") ? 4 : 0;
+            return equals != 0 && Is(equals + 1, "new") && !Is(equals + 2, "Error");
+        }
 
-        // val x = new X();
+        // val x = new X(); val X x = new X(); or val x: X = new X();
         private StructuredLet ReadInstance(int at)
         {
             var kind = Current.Text switch
@@ -140,26 +140,40 @@ public static partial class OresStructuredParser
                 _ => StructuredBindingKind.Const
             };
             index++;
+            int typeAt = Current.Offset;
+            string? declared = tokens[index + 1].Text is "=" or ":" ? null : ReadClassName();
             int nameAt = Current.Offset;
             string name = Name();
+            if (Take(":"))
+            {
+                typeAt = Current.Offset;
+                declared = ReadClassName();
+            }
             if (scopes.Any(scope => scope.ContainsKey(name)) || aggregateScopes.Any(scope => scope.ContainsKey(name)))
                 throw new FormatException($"Duplicate local binding at offset {nameAt}");
             Expect("=");
             string className = NewInstance();
-            Expect(";");
+            if (declared is not null && declared != className)
+                throw new FormatException($"Local initializer has wrong type: '{declared}' is given a new '{className}' at offset {typeAt}");
+            if (!commaBindingTerminator || Current.Text != ",") Expect(";");
             scopes[^1].Add(name, Instance(className, kind));
             // The instance has no state. This constant only holds its place among the statements.
             return new StructuredLet(at, name, IrValueType.Bool, new StructuredBool(nameAt, false));
         }
 
+        private string ReadClassName()
+        {
+            string className = Current.Text;
+            if (!receiverClasses!.Contains(className))
+                throw Error($"E_RECEIVER_TYPE: '{className}' is not a class in this file");
+            index++;
+            return className;
+        }
+
         private string NewInstance()
         {
             Expect("new");
-            int at = Current.Offset;
-            string className = Current.Text;
-            if (!receiverClasses!.Contains(className))
-                throw new FormatException($"E_RECEIVER_TYPE: '{className}' is not a class in this file at offset {at}");
-            index++;
+            string className = ReadClassName();
             Expect("(");
             if (!Take(")")) throw Error("A class without a constructor takes no arguments");
             return className;

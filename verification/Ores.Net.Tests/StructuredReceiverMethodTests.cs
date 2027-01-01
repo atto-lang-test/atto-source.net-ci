@@ -111,6 +111,11 @@ internal static class StructuredReceiverMethodTests
         Returns42("pub mtd (X self) f(int a): int { return a; }\n" + X + New + "return x.f(42); }");
         Returns42(X + "pub mtd (X self) f(): int { return 42; } fnc g(): int { val x = new X(); return x.f(); } pub fnc main(): int { return g(); }");
         Returns42("define pub class X as end pub mtd (X self) f(): int { return 42; } pub fnc main(): int { return new X().f(); }");
+        // The class of a local may be written out, on either side of its name.
+        foreach (string kind in new[] { "val", "let", "const" })
+            foreach (string local in new[] { "x", "X x", "x: X" })
+                Returns42(X + "pub mtd (X self) f(int a): int { return a; } pub fnc main(): int { " + kind + " " + local + " = new X(); return x.f(42); }");
+        Returns42(X + "pub mtd (X self) f(int a): int { return a; } fnc g() -> int :: val x: X = new X(), x.f(42) end\npub fnc main(): int { return g(); }");
         // A prefix return type, and methods that call each other.
         Returns42(X + "mtd (X self) int <- two() { return 2; } pub mtd (X self) f(int a): int { return a + self.two(); } " + New + "return x.f(40); }");
         Returns42(X + "mtd (X self) v(): void {} pub mtd (X self) w(): void { self.v(); } " + New + "x.w(); new X().w(); return 42; }");
@@ -156,6 +161,11 @@ internal static class StructuredReceiverMethodTests
         // A class without methods outside it is not lowered, nor is one that only looks so.
         Rejects(X + "pub fnc main(): int { return 42; }", "NET_NOMINAL_METHODS_UNSUPPORTED");
         Rejects(X + "fnc mtd(int a): int { return a; } pub fnc main(): int { return mtd(42); }", "NET_NOMINAL_METHODS_UNSUPPORTED");
+
+        foreach (string local in new[] { "Y x", "x: Y" })
+            Rejects(f + "define class Y as end pub fnc main(): int { val " + local + " = new X(); return 42; }", "wrong type: 'Y' is given a new 'X'");
+        foreach (string local in new[] { "int x", "x: int", "Z x", "x: Z" })
+            Rejects(f + "pub fnc main(): int { val " + local + " = new X(); return 42; }", "is not a class in this file");
 
         // A receiver that changes, and a class that has a body, stay unsupported.
         foreach (string receiver in new[] { "X mut self", "mut self: X", "mut X self" })

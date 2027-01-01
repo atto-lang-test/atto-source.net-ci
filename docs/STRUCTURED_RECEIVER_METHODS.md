@@ -15,6 +15,7 @@ pub fnc main(): int {
 ```
 
 - The receiver is `(X self)`, `(self: X)`, `(X)` or `(X _)`. The last two give the body no `self`.
+- A local may name its class: `val X x = new X();` or `val x: X = new X();`.
 - The class may come before or after its methods. A method, like a function, must come before its first call.
 - A method is private to its class unless it is marked `pub`.
 - Two methods of a class may share a name if they take a different number of parameters. `int a` and `a: int` are the same parameter, so declaring a method in both orders is a duplicate.
@@ -24,8 +25,8 @@ An instance of such a class has no state, so a method becomes a static helper an
 no receiver is passed. An instance can only be used to call its methods.
 
 Not lowered, and rejected: a class with a body, a `mut` receiver, actors, generic
-or `trap` methods, files that also declare modules, and a call statement that
-ignores a value. `check` and `compile` accept void calls but not these methods.
+or `trap` methods, files that also declare modules, a call statement that
+ignores a value, and a `void` call inside a `::` body. `check` and `compile` accept void calls but not these methods.
 
 The tests are `StructuredReceiverMethodTests`, which run the emitted assembly, and
 the twelve programs shared by every compiler (`shared-parameter-order.yml`).
