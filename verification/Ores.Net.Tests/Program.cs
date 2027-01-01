@@ -881,6 +881,8 @@ Require(OresParser.Parse(
     "fnc main():int{return 1;} /* enum Color /* enum Mode */ end */") is Literal,
     "nested block-comment enum words must not trigger overload admission");
 
+ExecutionCallbackContextTests.Run();
+ExecutionCallbackSourceGateTests.Run();
 SuiteLedger.Run("ClosedAggregateSpreadPlanTests.Run", () => ClosedAggregateSpreadPlanTests.Run()); // closed inferred struct/record spread plans
 SuiteLedger.Run("PortableScalarV1Tests.Run", () => PortableScalarV1Tests.Run());
 SuiteLedger.Run("NativeScalarZeroTests.Run", () => NativeScalarZeroTests.Run()); // 5 pinned .ores zero assertions: typed IR + emitted CIL, not NativeAOT
