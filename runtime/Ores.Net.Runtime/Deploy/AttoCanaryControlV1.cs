@@ -26,6 +26,14 @@ public static class AttoCanaryControlV1
         return elapsed >= maxElapsed ? Rollback : Hold;
     }
 
+    /// <summary>
+    /// canary_held_decide. Where <see cref="Decide"/> says Advance, a held canary
+    /// waits for its controller. A release that came first wins over the
+    /// deadline; a controller that is gone never leaves a candidate half rolled out.
+    /// </summary>
+    public static int HeldDecide(int action, bool released, long elapsed, long maxElapsed) =>
+        action != Advance || released ? action : elapsed >= maxElapsed ? Rollback : Hold;
+
     /// <summary>canary_step_valid. Start with previous 0; the last step must also be 10000.</summary>
     public static bool StepValid(long previousBps, long nextBps) =>
         previousBps >= 0 && nextBps > previousBps && nextBps <= AttoDeployRouteV1.Buckets;
