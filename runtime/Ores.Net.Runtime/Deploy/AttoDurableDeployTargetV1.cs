@@ -18,9 +18,12 @@ namespace Ores.Net.Runtime.Deploy;
 /// and are closed. If actors saved by it can only go on through its <c>downgrade
 /// to</c> block, they are converted first, a few per tick.</para>
 ///
-/// <para><b>A restart</b> runs the version that the program was built with. That
-/// must be able to continue what a promoted version saved, so build the promoted
-/// version into the next program, or pass it as <c>newer</c>.</para>
+/// <para><b>A restart</b> continues on the promoted version if the endpoint has a
+/// store (<see cref="AttoDeployEndpointV1.RestoreAsync"/>, before the table gets
+/// its first message). Otherwise, and for a new build, the program's own version
+/// runs. That must be able to continue what a promoted version saved, so build the
+/// promoted version into the next program, or pass it as <c>newer</c>. Actors that
+/// it cannot continue stop, and what they saved stays.</para>
 /// </summary>
 /// <param name="nodes">The table's nodes, all with one version.</param>
 /// <param name="load">Usually <see cref="ActorImageV1.LoadAsync"/>.</param>
@@ -28,7 +31,7 @@ namespace Ores.Net.Runtime.Deploy;
 /// <param name="close">Ends a node that the table has forgotten.</param>
 public sealed class AttoDurableDeployTargetV1(AttoDurableKeyedActorsV1 table, IReadOnlyList<AttoShardNodeV1> nodes,
     Func<string, string, Task<ActorCodeGenerationV1>> load,
-    Func<ActorCodeGenerationV1, IReadOnlyList<AttoShardNodeV1>> open, Action<AttoShardNodeV1> close) : IAttoDeployTargetV1
+    Func<ActorCodeGenerationV1, IReadOnlyList<AttoShardNodeV1>> open, Action<AttoShardNodeV1> close) : IAttoRestartDeployTargetV1
 {
     private const int ConvertPerTick = 8, RetryMilliseconds = 30_000;
 
@@ -107,6 +110,37 @@ public sealed class AttoDurableDeployTargetV1(AttoDurableKeyedActorsV1 table, IR
             AttoDeployChangeV1.StartCanary canary => StartCanary(canary.Policy),
             _ => new(AttoDeployRouteV1.InvalidArgument)
         };
+    }
+
+    /// <summary>
+    /// The promoted version was running every shard when the last process ended,
+    /// so what it saved does not have to fit the program's own version. Actors may
+    /// be left that neither can continue. Then the one that stops fewer runs.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The table was used before. Nothing has changed.</exception>
+    public bool TryBegin(object image)
+    {
+        var version = (Version)image;
+        AttoShardNodeV1[] added = [];
+        try {
+            var stops = Stops(version.Code!);
+            if (stops > 0 && stops > Stops(_own.Nodes[0].Code)) return false;
+            added = open(version.Code!).ToArray();
+            if (!table.StartOn(added)) throw new InvalidOperationException("the actors are in use already");
+            (version.Nodes, added) = (added, []);
+        }
+        catch (ArgumentException) { return false; } // it is for other actors or messages
+        finally { foreach (var node in added) close(node); }
+        _promoted = version;
+        Leave(_own.Nodes);
+        return true;
+    }
+
+    private long Stops(ActorCodeGenerationV1 code)
+    {
+        var check = table.Check(code);
+        return check.States.Where(state => state.Problem is not null).Sum(state => state.Actors)
+            + check.Messages.Where(message => message.Problem is not null).Sum(message => message.Messages);
     }
 
     private AttoDeployOutcomeV1 Stage(Version version)

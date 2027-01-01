@@ -16,7 +16,7 @@ test('sampling guards zero divisor before multiplication and never uses reserved
  const sample=body('perf_should_sample','perf_duration_ns');
  assert.match(sample,/every_n < 1 \|\| every_n > 65536/);
  assert.ok(sample.indexOf('every_n < 1')<sample.indexOf('Integer.rem'));
- assert.match(sample,/Integer\.rem\(sample_key, every_n\) == 0/);
+ assert.match(sample,/Integer\.rem\(sample_key, every_n > 0 \? every_n : 1\) == 0/);
  assert.doesNotMatch(sample,/%/);
 });
 test('finite owner capacity and disabled path are checked before occupation',()=>{

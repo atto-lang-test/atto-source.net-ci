@@ -594,6 +594,73 @@ internal static partial class AttoDurableKeyedActorsChecks
         public void Dispose() => H.Dispose();
     }
 
+    /// <summary>What an endpoint with a store does at the start of the next process.</summary>
+    private static void ARestartContinuesOnThePromotedVersion()
+    {
+        var file = NewFile();
+        string[] keys;
+        using (var d = new Deployed(new Host(file, shards: 8))) {
+            keys = AKeyPerShard(d.H);
+            foreach (var key in keys) d.H.Table.Tell(key, "m1", 4);
+            d.H.RunAll();
+            Equal(AttoDeployRouteV1.Ok, d.Stage("v2").Status, "stage");
+            d.Traffic(10_000);
+            d.H.Table.Tell(keys[0], "m2", 2); // the others are still saved by the old version
+            d.H.RunAll();
+            Equal(AttoDeployRouteV1.Ok, d.Do(new AttoDeployChangeV1.Promote()).Status, "promote");
+        }
+        using (var d = new Deployed(new Host(file, shards: 8))) {
+            var v2 = d.Load("v2");
+            Require(d.Target.TryBegin(v2), "it starts on the promoted version");
+            Equal(new(1, 0, v2, null, 8, 0, 0, 0, null), d.Target.State(), "which is the stable one");
+            Equal(8, d.New(), "on every shard");
+            foreach (var key in keys[1..]) d.H.Table.Tell(key, "m2", 2);
+            d.H.RunAll();
+            foreach (var key in keys[1..]) Equal("m2/0=6024", d.H.Of(key)[^1], "a state of the built-in version");
+            foreach (var key in keys) d.H.Table.Tell(key, "m3", 1);
+            d.H.RunAll();
+            foreach (var key in keys) Equal("m3/0=7034", d.H.Of(key)[^1], "and of the promoted one");
+            d.Settle();
+            Require(d.Closed.SequenceEqual(["a", "b"]) && d.H.Table.Nodes.Count == 2, "the built-in version has left");
+        }
+        // In use already, and states that only the built-in version can read.
+        using (var d = new Deployed(new Host(file, Counter_M2.Generation, shards: 8))) {
+            Require(!d.Target.TryBegin(d.Load("one-way")), "the stored version would stop every actor");
+            Equal(0, d.New(), "so the built-in one stays");
+            d.H.Table.Tell(keys[0], "m4", 1);
+            var again = d.Load("v2");
+            Refused<InvalidOperationException>(() => d.Target.TryBegin(again), "the table is in use");
+            Require(d.Target.Retire(again) && d.Closed.Count == 2, "its nodes are closed, its code can go");
+            d.H.RunAll();
+            Equal("m4/0=8044", d.H.Of(keys[0])[^1], "the built-in version goes on");
+            Equal("a,b", string.Join(',', d.H.Table.Nodes.Order()), "alone");
+        }
+    }
+
+    /// <summary>The first version cannot go to this one and back. That does not matter if nothing ran on it here.</summary>
+    private static void ATableCanStartOnAVersionWithoutAWayBack()
+    {
+        var file = NewFile();
+        using (var h = new Host(file)) {
+            h.Table.Tell("k", "m1", 4);
+            h.RunAll();
+        }
+        using (var h = new Host(file)) {
+            AttoShardNodeV1 c = h.Node("c", Counter_M3.Generation), d = h.Node("d", Counter_M3.Generation);
+            Refused<ArgumentException>(() => h.Table.AddNode(c), "no way back");
+            Refused<ArgumentException>(() => h.Table.StartOn([c, h.Node("a", Counter_M3.Generation)]), "a name that is taken");
+            Refused<ArgumentException>(() => h.Table.StartOn([c, h.Node("e", Counter)]), "two versions");
+            Equal(2, h.Table.Nodes.Count, "without any effect");
+            Require(h.Table.StartOn([c, d]), "it starts there");
+            for (var shard = 0; shard < 4; shard++) Equal(shard % 2 == 0 ? "c" : "d", h.Table.Placement(shard).Owner, "owner of shard " + shard);
+            h.Table.Tell("k", "m2", 1);
+            h.RunAll();
+            Equal(1, h.Of("k").Length, "the actor goes on");
+            Equal(1L, h.Table.Stats("c").Converted + h.Table.Stats("d").Converted, "from a converted state");
+            Require(!h.Table.StartOn([h.Node("f", Counter_M3.Generation)]), "the table is in use");
+        }
+    }
+
     private static void AnOperatorChangesTheVersionByHand()
     {
         using var d = new Deployed(new Host(NewFile(), shards: 8));
@@ -1176,6 +1243,8 @@ internal static partial class AttoDurableKeyedActorsChecks
             ANodeStaysWhileAMessageRunsOnIt();
             RemovingANodeWhileShardsMoveToItIsSafe();
             AnOperatorChangesTheVersionByHand();
+            ARestartContinuesOnThePromotedVersion();
+            ATableCanStartOnAVersionWithoutAWayBack();
             AVersionThatWouldStopSavedActorsIsNotStaged();
             ABusyShardMovesLaterAndGoesBackAtOnce();
             TheProcessRunsACanary();
