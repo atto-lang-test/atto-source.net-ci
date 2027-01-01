@@ -1796,6 +1796,7 @@ SuiteLedger.Run("CfgCilStressTests.Run", () => CfgCilStressTests.Run());
 SuiteLedger.Run("NominalReceiverMethodSlotTests.Run", () => NominalReceiverMethodSlotTests.Run());
 SuiteLedger.Run("OwnedNominalCatchSelectTests.Run", () => OwnedNominalCatchSelectTests.Run());
 SuiteLedger.Run("OwnedNominalChannelImmediateTests.Run", () => OwnedNominalChannelImmediateTests.Run());
+SuiteLedger.Run("GeneralActorMigrationBlockTests.Run", () => GeneralActorMigrationBlockTests.Run());
 SuiteLedger.Run("OwnedNominalSuspendingLoanTests.Run", () => OwnedNominalSuspendingLoanTests.Run());
 SuiteLedger.Run("OwnedNominalControlMoveTests.Run", () => OwnedNominalControlMoveTests.Run());
 SuiteLedger.Run("OwnedNominalLocalAuthorityTests.Run", () => OwnedNominalLocalAuthorityTests.Run());
