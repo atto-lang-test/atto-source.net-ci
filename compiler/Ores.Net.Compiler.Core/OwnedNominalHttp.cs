@@ -79,6 +79,7 @@ public static partial class OresStructuredParser
             bool suspend = Take("susp") || Take("suspends") || Take("async");
             while (Current.Text != "receive")
             {
+                if (AtMigration) throw Error("MIGRATION", "only a general actor can have upgrade or downgrade blocks");
                 if (unary) throw Error("ACTOR", "unary member continuations require a typed unary frame");
                 Method helper = ReadMethod(null, isPublic: false, suspend: suspend, actorKey: key);
                 string helperName = helper.Name;

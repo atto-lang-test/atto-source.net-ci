@@ -11,6 +11,12 @@ on:
       - 'verification/ActorGeneration*'
       - 'verification/Ores.Net.ActorImageProbe/**'
       - 'verification/fixtures/actor-upgrade-v1/**'
+      - 'compiler/Ores.Net.Compiler.Core/OwnedNominal*Actor*.cs'
+      - 'runtime/Ores.Net.Runtime.Http/Source*Actor*.cs'
+      - 'runtime/Ores.Net.Runtime.Http/SourceQueuedMessage.cs'
+      - 'ci/test-general-actor-upgrade.sh'
+      - 'verification/Ores.Net.ActorUpgradeProbe/**'
+      - 'verification/fixtures/general-actor-upgrade-v1/**'
       - '.github/workflows/actor-image.yml'
   workflow_dispatch:
 permissions:
@@ -37,3 +43,4 @@ jobs:
           global-json-file: global.json
       - run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
       - run: bash ci/test-actor-image.sh
+      - run: bash ci/test-general-actor-upgrade.sh

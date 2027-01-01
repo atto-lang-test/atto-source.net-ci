@@ -2712,6 +2712,11 @@ public static partial class OresStructuredParser
             if (Take("spawn")) return ReadLocalSpawn(awaitOperand);
             if (Take("match")) return ReadMatchExpression();
             if (Take("if")) return ReadConditionalValue();
+            if (Current.Text is "ifnot" or "unless" && tokens[index + 1].Text is not ("." or "," or ")" or ";"))
+            {
+                index++;
+                return ReadConditionalValue(negated: true);
+            }
             if (Current.Text is "ActorTargets" or "ActorSlot" && TryReadTargetType(out NominalType targetType)) return TargetFactory(targetType);
             if (Take("emit"))
             {

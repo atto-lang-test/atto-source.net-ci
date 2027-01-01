@@ -257,7 +257,7 @@ public static partial class OresStructuredParser
                 }
                 else if (word == "Integer" && next == "." && tokens[at + 3].Text == "(" && !currentScope.Imports.ContainsKey(word)) at += 2;
                 else if (EnumConstant(at) is int last) at = last;
-                else if (word is "if" or "then" or "elif" or "else" or "fi" or "match" or "over" or "end" or "true" or "false" or "not" or
+                else if (word is "if" or "ifnot" or "unless" or "then" or "elif" or "else" or "fi" or "match" or "over" or "end" or "true" or "false" or "not" or
                     "eq" or "neq" or "copy!" or "copy!!" or "_") { }
                 // What is left is a name bound by a pattern, or an unbound one that is refused later.
                 else if (word == block.From || word == block.To || next is "(" or "." || word is "self" or "await" or "spawn" or "emit" or

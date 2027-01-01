@@ -549,12 +549,12 @@ public sealed class SourceMailActorRef
             state?.Release(context);
             _behavior = null;
             try { Resume(context, to, values); }
-            catch (InvalidOperationException failure)
+            catch (Exception failure)
             {
                 outcome = SourceActorUpgradeOutcome.MigrationFailed;
                 reasons = [failure.Message];
                 try { Resume(context, from, old); }
-                catch (InvalidOperationException lost) { _failure = lost; End(context); return; }
+                catch (Exception lost) { _failure = lost; End(context); return; }
             }
         }
         long generation;

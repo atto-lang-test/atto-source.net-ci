@@ -584,7 +584,7 @@ public static partial class OresStructuredParser
         }
 
         // `if a then x elif b then y else z fi` as a value.
-        private Value ReadConditionalValue()
+        private Value ReadConditionalValue(bool negated = false)
         {
             borrowObserver?.Unavailable("conditional expression requires typed result ownership join");
             NominalType? result = expectedExpression;
@@ -609,7 +609,7 @@ public static partial class OresStructuredParser
             if (yes.Type.Void || yes.Type.Owned && (yes.Mode != Access.Owned || no.Mode != Access.Owned))
                 throw Error("OWNERSHIP", "the parts of an if value must give a copy or a new value");
             Join(after, LiveBindings());
-            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({test.Code} ? {yes.Code} : {no.Code})",
+            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({(negated ? "!" : "")}({test.Code}) ? {yes.Code} : {no.Code})",
                 Writable: yes.Type.Owned && !yes.Type.Shared);
         }
 
