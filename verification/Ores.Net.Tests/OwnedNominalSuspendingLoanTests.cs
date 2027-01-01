@@ -75,6 +75,7 @@ internal static class OwnedNominalSuspendingLoanTests
         Emit("await wait_for(p); return p.value + p.value;");
         // Without `await` the call waits too, unless a local keeps it.
         Emit("read_later(p); wait_for(p); val q = take! p; return q.value;");
+        Emit("val ended = trap! read_later(p); val q = take! p; return q.value;");
         Emit("val int x = read_later(p); val q = take! p; return x + q.value;");
         Emit("val x = read_later(p) + 1; val q = take! p; return x + q.value;");
         Emit("val x = (read_later(p)) + 1; val q = take! p; return x + q.value;");
@@ -84,7 +85,6 @@ internal static class OwnedNominalSuspendingLoanTests
         Reject("val pending = plain_later(borrow! p); return await pending;");
         Reject("val pending = p.later(); return await pending;");
         Reject("val pending = true ? read_later(p) : plain_later(p); return await pending;");
-        Reject("val pending = trap! read_later(p); return p.value;");
         Reject("val view = borrow! p; await process.sleep_async(10); return view.value;");
         Reject("return both(p, await read_later(p));");
         Reject("return both(p, read_later(new Parcel(21)));");
