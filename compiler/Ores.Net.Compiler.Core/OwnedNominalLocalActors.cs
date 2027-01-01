@@ -29,6 +29,7 @@ public static partial class OresStructuredParser
         private bool ContainsFuture(NominalType type, HashSet<string>? visited = null)
         {
             if (type.Future) return true;
+            if (type.Sendable) return false;
             if (type.Argument is { } argument && ContainsFuture(argument, visited) ||
                 type.Error is { } error && ContainsFuture(error, visited)) return true;
             if (!classes.TryGetValue(type.Name, out Class? declaration)) return false;
@@ -405,6 +406,7 @@ public static partial class OresStructuredParser
                     receiver.Code + (member == "message" ? ".Message" : member == "code" ? ".Code" : ".Sequence"));
             if (receiver.Type.Name == "Future")
             {
+                if (member == "map") return MapFuture(receiver);
                 EnsureReadable(receiver);
                 Expect("("); Expect(")");
                 if (member == "cancel") return new Value(Void, Access.Value, receiver.Code + ".Cancel()");
@@ -412,6 +414,7 @@ public static partial class OresStructuredParser
             }
             if (receiver.Type.Name == "TaskFuture")
             {
+                if (member == "map") return MapFuture(receiver);
                 Expect("("); Expect(")");
                 if (member is "cancel_task" or "cancel") return new Value(Void, Access.Value, receiver.Code + ".Cancel()");
                 if (member == "get_ready") return new Value(new NominalType("Future", receiver.Type.Argument), Access.Owned,

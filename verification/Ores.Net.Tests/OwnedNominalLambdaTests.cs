@@ -80,6 +80,31 @@ internal static class OwnedNominalLambdaTests
         Emit(holder + " pub susp fnc main(): int { val h = new H<int>(1); val g = new H<fnc(int) => int>(|int n| -> n); return await h.later() + g.now(); }");
         Reject("val h = new H<fnc(int) => int>(|int n| -> n); return await h.later();", "GENERIC", "later may wait", holder);
 
+        // Several tasks may call a Sendable function at once, so it keeps only copies:
+        // atto-spec decisions/2026-12-31-sendable-functions.md.
+        const string send = "susp fnc send(Sendable<fnc(int) -> int> f): int { return f(1); }";
+        Emit(send + " pub susp fnc main(): int { let mut int k = 1; return await send(|int n| -> n + k) + await send(slow); }");
+        Reject("return await send(|int n| -> n + b.get());", "CAPTURE", "E_TASK_CAPTURE", send);
+        Reject("return await send(|int n| : int -> { b.grow(); return n; });", "CAPTURE", "E_TASK_CAPTURE", send);
+        Reject("let mut int k = 1; return await send(|int n| : int -> { set k <- k + n; return k; });", "CAPTURE", "E_TASK_CAPTURE", send);
+        Reject("val g = |int n| -> n; return await send(g);", "TYPE", "expected Sendable<fnc(int) => int>", send);
+        Reject("return await send(|int n| -> n > 1);", "TYPE", "", send);
+        Reject("return 0;", "EFFECT", "E_SUSP_REQUIRED", "fnc now(Sendable<fnc(int) -> int> f): int { return f(1); }");
+        Reject("return 0;", "TYPE", "is for functions", "fnc k(Sendable<int> f): int { return 1; }");
+        Reject("return 0;", "TYPE", "expected fnc(int) => int", "fnc k(Sendable<fnc(int) -> int> f): int { return apply(f); }");
+
+        // A Future whose value cannot be copied has one reader.
+        const string made = "fnc made(): Future<Box> { return task { return new Box(1); }; }";
+        Reject("val f = made(); val s = await Future.settle(f); return (await f).get();", "MOVED", "", made);
+        Reject("return await Future.settle(3);", "TYPE", "takes a Future, not int");
+        Reject("return await Future.all(3);", "TYPE", "takes a list of Futures");
+        Reject("return await Future.any(3);", "TASK", "std/future has the others");
+        Reject("val Future<int> f = task { return 1; }; return await f.map(|bool n| -> 1);", "TYPE", "map takes a fnc(int) => U");
+
+        // A List is not an Array.
+        Reject("let mut List<int> many = [1]; many.add(2); return 1;", "ARRAY", "List operation add");
+        Reject("let mut List<int> many = [1]; let mut Array<int> other = take! many; return 1;", "TYPE", "expected Array<int>, found List<int>");
+
         // `finally` runs on every way out, so it cannot choose one, and what it moves is gone.
         Reject("try { return 1; } finally { return 2; }", "FINALLY", "cannot return");
         Reject("while true { try { b.grow(); } finally { break; } } return 1;", "FLOW", "break requires a local loop");
