@@ -11,5 +11,12 @@ cmake -S LLVM/tools/tenant-vm -B core && cmake --build core            # libtena
 dotnet run -c Release -- core/libtenantvm.so GUEST SHA256 CASES_TSV
 ```
 
+`AttoSuite.cs` runs the compiled `.atto` actors of `tests/tenant-vm/atto-suite` in the same way, and has to get the answers in
+its `cases.tsv`. GUESTS is the folder that holds `atto_counter` and the others:
+
+```sh
+dotnet run -c Release -- atto core/libtenantvm.so GUESTS ATTO_CASES_TSV
+```
+
 Passing does not admit untrusted tenants to this backend. That also needs the Spectre tests and an outside
 security review.

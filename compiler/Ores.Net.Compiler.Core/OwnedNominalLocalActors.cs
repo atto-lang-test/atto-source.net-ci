@@ -83,6 +83,7 @@ public static partial class OresStructuredParser
             return replies[0].Argument!;
         }
 
+        private readonly HashSet<string> transferable = new(StringComparer.Ordinal);
         private void ValidateActorTransfer(NominalType type, HashSet<string>? visited = null)
         {
             if (type.Scalar || type.ActorReference || type.Enum || type == ErrorValue || type == BytesType) return;
@@ -95,10 +96,12 @@ public static partial class OresStructuredParser
             }
             if (!classes.TryGetValue(type.Name, out var owner) || owner.Interface || owner.ActorState)
                 throw Error("ACTOR", "actor transfer requires a recursively owned nominal or Copy payload");
+            if (transferable.Contains(owner.Name)) return;
             visited ??= new HashSet<string>(StringComparer.Ordinal);
             if (!visited.Add(owner.Name)) throw Error("ACTOR", "recursive actor transfer layout is not admitted");
             foreach (Field field in owner.Fields) ValidateActorTransfer(field.Type, visited);
             visited.Remove(owner.Name);
+            transferable.Add(owner.Name);
         }
 
         private void ReadLocalActor(bool isPublic)
