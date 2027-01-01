@@ -1,5 +1,11 @@
 # Decision 2026-11-18: Wasmtime for untrusted .NET TenantVM guests
 
+## Superseded on 2026-12-31
+The owner of this project decided that untrusted .NET tenants use the tenant-VM core that all Atto backends share
+(`libtenantvm`, from atto-source.llvm), not Wasmtime. The host library is `runtime/Atto.Net.Tenancy`, and
+`verification/Atto.Net.TenantVmHostileSuite` attacks it. What stays true from the text below: untrusted guests are
+refused until the safety work is done, and tenant CIL is never a fallback. The rest is history.
+
 ## Status
 **Selected architecture, implementation gated / NOT_EXECUTED.** The checked-in `OresVmHost` is still a Native AOT-compatible *trusted* logical tenant host. The `WasmtimeSandbox` mode refuses guest admission until real engine-backed execution, quotas and teardown are wired and tested. This decision does not turn the CLR or `ActorArena` into a sandbox.
 

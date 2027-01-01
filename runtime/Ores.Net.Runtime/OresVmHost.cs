@@ -10,11 +10,9 @@ public sealed partial class OresVmHost
     public enum Phase { Created, Running, Quiescing, Stopped }
 
     // A NativeAOT host-owned dictionary is NOT a separate tenant CLR heap.
-    // Untrusted guests must use validated Wasm in a Wasmtime-owned tenant
-    // Store (WasmtimeSandbox). The legacy NativeVmIsolate value is retained
-    // for API compatibility but is NOT a route for untrusted tenants. Both
-    // modes refuse admission until the actual Wasmtime guest engine, quotas
-    // and teardown are wired and tested; neither ever falls back to
+    // Untrusted guests belong on the shared native tenant-VM core, whose host
+    // library is runtime/Atto.Net.Tenancy. This host refuses NativeVmIsolate
+    // and WasmtimeSandbox (an earlier plan); neither ever falls back to
     // TrustedInProcess.
     public enum IsolationMode { TrustedInProcess, NativeVmIsolate, WasmtimeSandbox }
 
