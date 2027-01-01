@@ -1374,6 +1374,7 @@ public static partial class OresStructuredParser
                     EmitClass(next);
                 }
             }
+            EmitErrorClasses();
             EmitClasses();
             Line(0, $"internal static {(GenericFunctions ? "partial " : "")}class NominalProgram");
             Line(0, "{");
@@ -2324,6 +2325,9 @@ public static partial class OresStructuredParser
                 else if (Take("throw!"))
                 {
                     Value error = Expression(expected: ErrorValue);
+                    // `throw! e` ends the use of `e`, as `return e` does.
+                    if (error.Mode == Access.Place && error.Path.Length == 0 && (error.Type == ErrorValue || IsErrorClass(error.Type)))
+                        error = ConsumeIntrinsicReceiver(error);
                     error = CheckArgument(error, ErrorValue, ParameterMode.ImplicitTake);
                     borrowObserver?.DropTemporary(error.ReportOwner, Current.Offset);
                     Expect(";");
@@ -3402,15 +3406,7 @@ public static partial class OresStructuredParser
                 }
                 if (receiver.Type == ErrorValue || receiver.Type == IoErrorValue || IsErrorClass(receiver.Type))
                 {
-                    EnsureReadable(receiver);
-                    string property = member switch
-                    {
-                        "message" => "Message",
-                        "name" when receiver.Type != IoErrorValue => "Name",
-                        "code" when receiver.Type == IoErrorValue => "Code",
-                        _ => throw Error("TYPE", "unsupported Error property " + member)
-                    };
-                    receiver = new Value(member == "code" ? Int : Text, Access.Value, receiver.Code + "." + property);
+                    receiver = ErrorMember(receiver, member);
                     continue;
                 }
                 if (receiver.Type.Shared || !classes.TryGetValue(receiver.Type.Name, out Class? owner))
