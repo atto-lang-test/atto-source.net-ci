@@ -1,7 +1,7 @@
 // Upgrades live general actors of a running program to other compiled versions.
 //
 //   Ores.Net.ActorUpgradeProbe IMAGES [NAME]  runs every scenario, or those with this name
-//   Ores.Net.ActorUpgradeProbe child PROGRAM SOCKET [CONTROL_SOCKET DRAIN_MS]
+//   Ores.Net.ActorUpgradeProbe child PROGRAM SOCKET [CONTROL_SOCKET DRAIN_MS [STORE CONFIRM_MS]]
 //
 // The child runs one compiled program. The program owns stdin and stdout, so the
 // scenario talks to its operator over a socket.
@@ -14,8 +14,9 @@ using System.Runtime.Loader;
 using System.Security.Cryptography;
 using Ores.Net.Runtime.Http;
 
-if (args is ["child", var guest, var socket, .. { Length: 0 or 2 } control])
-    return await Child.RunAsync(guest, socket, control.FirstOrDefault(), control.Length == 0 ? 0 : int.Parse(control[1]));
+if (args is ["child", var guest, var socket, .. { Length: 0 or 2 or 4 } control])
+    return await Child.RunAsync(guest, socket, control.FirstOrDefault(), control.Length == 0 ? 0 : int.Parse(control[1]),
+        control.Length == 4 ? control[2] : null, control.Length == 4 ? int.Parse(control[3]) : 1);
 if (args is not [var images, .. { Length: <= 1 } name]) { Console.Error.WriteLine("usage: Ores.Net.ActorUpgradeProbe IMAGES [NAME]"); return 2; }
 return await Scenarios.RunAsync(Path.GetFullPath(images), name.FirstOrDefault(""));
 
@@ -25,7 +26,7 @@ internal static class Child
     private static readonly ConcurrentDictionary<int, SourceActorImage> Images = new();
     private static int s_last = 1;
 
-    internal static async Task<int> RunAsync(string path, string socket, string? control, int drain)
+    internal static async Task<int> RunAsync(string path, string socket, string? control, int drain, string? store, int confirm)
     {
         Assembly program = Assembly.LoadFrom(path);
         var own = (IReadOnlyList<SourceActorVersion>)program.GetType("Oreslang.Generated.ProgramActors")!.GetProperty("Versions")!.GetValue(null)!;
@@ -37,7 +38,7 @@ internal static class Child
         var actorOperator = new SourceActorOperator
         {
             Deploy = control is null ? null : service.Length != 0 ? SourceActorDeploy.ForService(service[1], own, SourceActorImage.LoadAsync, limit)
-                : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = limit }
+                : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = limit, Store = store, Confirm = TimeSpan.FromMilliseconds(confirm) }
         };
         actorOperator.Deploy?.Add("Broken", "Broken", new BrokenTarget());
         _ = Task.Run(() => ServeAsync(socket, actorOperator, own));
@@ -138,10 +139,10 @@ internal sealed class App : IAsyncDisposable
     }
 
     /// <summary>What a program says that does not start with this control socket.</summary>
-    internal static async Task<string> FailedStart(string program, string control)
+    internal static async Task<string> FailedStart(string program, string control, string? store = null)
     {
         string unused = Path.Combine(Path.GetTempPath(), "atto-none");
-        using Process process = Process.Start(Command("child", program, unused, control, "0"))!;
+        using Process process = Process.Start(Command(["child", program, unused, control, "0", .. store is null ? [] : new[] { store, "1000" }]))!;
         Task<string> output = process.StandardOutput.ReadToEndAsync(), errors = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
         if (process.ExitCode == 0 || await output != "") throw new Failed($"started with {control}: {await output}");
@@ -151,13 +152,13 @@ internal sealed class App : IAsyncDisposable
     internal int Id => _process.Id;
     internal async Task Kill() { _process.Kill(); await _process.WaitForExitAsync(); }
 
-    internal static async Task<App> StartAsync(string program, string? control = null, int drain = 0)
+    internal static async Task<App> StartAsync(string program, string? control = null, int drain = 0, string? store = null, int confirm = 0)
     {
         string path = Path.Combine(Path.GetTempPath(), "atto-" + Guid.NewGuid().ToString("N")[..12]);
         var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         listener.Bind(new UnixDomainSocketEndPoint(path));
         listener.Listen(1);
-        string[] deploy = control is null ? [] : [control, drain.ToString()];
+        string[] deploy = control is null ? [] : [control, drain.ToString(), .. store is null ? [] : new[] { store, confirm.ToString() }];
         var app = new App(Process.Start(Command(["child", program, path, .. deploy]))!, listener, path);
         app._process.OutputDataReceived += (_, line) => app.Add(app._lines, line.Data);
         app._process.ErrorDataReceived += (_, line) => app.Add(app._errors, line.Data);

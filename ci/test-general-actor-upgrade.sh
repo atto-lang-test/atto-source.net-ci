@@ -71,6 +71,7 @@ jobs=('s/"v1 worker/"v2 worker/' 's/s\.jobs/s.done/g')
 up='upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'
 down='downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'
 start crew-state crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up $down/"
+start crew-state4 crew "${jobs[@]}" 's/"v2 worker/"v4 worker/' "s/let int jobs = 0;/let int done = 0;/"
 start crew-one-way crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up/"
 start crew-fails crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; ${up/old.jobs;/Integer.div_trunc(old.jobs, old.jobs - old.jobs);} $down/"
 # Takes over from crew-fails, but not from crew.
