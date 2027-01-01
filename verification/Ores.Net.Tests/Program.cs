@@ -82,9 +82,11 @@ if (args is ["--temporal-rank-mut"])
 if (args is ["--interfaces"])
 {
     OwnedNominalInterfaceTests.Run();
+    OwnedNominalParameterOrderTests.Run();
     OwnedNominalGenericTests.Run();
     OwnedNominalErrorClassTests.Run();
     OwnedNominalNamespaceImportTests.Run();
+    SharedLibraryImportTests.Run();
     return;
 }
 if (args is ["--lambdas"])
@@ -1883,12 +1885,14 @@ SuiteLedger.Run("OwnedNominalSuspendingLoanTests.Run", () => OwnedNominalSuspend
 SuiteLedger.Run("OwnedNominalControlMoveTests.Run", () => OwnedNominalControlMoveTests.Run());
 SuiteLedger.Run("OwnedNominalLocalAuthorityTests.Run", () => OwnedNominalLocalAuthorityTests.Run());
 SuiteLedger.Run("OwnedNominalInterfaceTests.Run", () => OwnedNominalInterfaceTests.Run());
+SuiteLedger.Run("OwnedNominalParameterOrderTests.Run", () => OwnedNominalParameterOrderTests.Run());
 SuiteLedger.Run("OwnedNominalGenericTests.Run", () => OwnedNominalGenericTests.Run());
 SuiteLedger.Run("OwnedNominalInvertedTests.Run", () => OwnedNominalInvertedTests.Run());
 SuiteLedger.Run("OwnedNominalErrorClassTests.Run", () => OwnedNominalErrorClassTests.Run());
 SuiteLedger.Run("OwnedNominalArrowTests.Run", () => OwnedNominalArrowTests.Run());
 SuiteLedger.Run("OwnedNominalCallSiteOwnershipTests.Run", () => OwnedNominalCallSiteOwnershipTests.Run());
 SuiteLedger.Run("OwnedNominalNamespaceImportTests.Run", () => OwnedNominalNamespaceImportTests.Run());
+SuiteLedger.Run("SharedLibraryImportTests.Run", () => SharedLibraryImportTests.Run());
 SuiteLedger.Run("OwnedNominalLifetimeTests.Run", () => OwnedNominalLifetimeTests.Run());
 SuiteLedger.Run("OwnedNominalBorrowReportTests.Run", () => OwnedNominalBorrowReportTests.Run());
 SuiteLedger.Run("OwnedNominalTcpSourceTests.Run", () => OwnedNominalTcpSourceTests.Run());
