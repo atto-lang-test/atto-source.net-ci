@@ -5,8 +5,9 @@ namespace Ores.Net.Runtime.Deploy;
 /// <param name="MaxTicks">Time a step may take, in the units of Tick, at least 1.</param>
 /// <param name="MaxFailures">Failures tolerated over the whole rollout.</param>
 /// <param name="Healthy">Asked once per tick; false, or an exception, is a failure.</param>
+/// <param name="Held">After each step, wait for <see cref="AttoDurableCanaryV1.Release"/>. A step that is not released in time is taken back.</param>
 public sealed record AttoDurableCanaryPolicyV1(
-    IReadOnlyList<int> StepsBps, long MinSaved, long MaxTicks, long MaxFailures, Func<bool>? Healthy = null)
+    IReadOnlyList<int> StepsBps, long MinSaved, long MaxTicks, long MaxFailures, Func<bool>? Healthy = null, bool Held = false)
 {
     /// <summary>Copied, so a later change by the caller cannot alter a running rollout.</summary>
     public IReadOnlyList<int> StepsBps { get; } = StepsBps.ToArray();
@@ -16,8 +17,9 @@ public sealed record AttoDurableCanaryPolicyV1(
 /// <param name="Saved">Messages the new version saved in this step.</param>
 /// <param name="Failures">Over the whole rollout.</param>
 /// <param name="Reason">Why it went back, else empty.</param>
+/// <param name="Waiting">Held, and its step has passed.</param>
 public sealed record AttoDurableCanaryReportV1(
-    AttoCanaryPhaseV1 Phase, int Step, int Shards, long Saved, long Failures, string Reason);
+    AttoCanaryPhaseV1 Phase, int Step, int Shards, long Saved, long Failures, string Reason, bool Waiting = false);
 
 /// <summary>
 /// Rolls a new version out over the shards of an <see cref="AttoDurableKeyedActorsV1"/>,
@@ -35,9 +37,8 @@ public sealed record AttoDurableCanaryReportV1(
 /// What the new version saved stays, converted by the migration blocks.</para>
 ///
 /// <para>It has no thread and no clock: it acts only in <see cref="Tick"/>,
-/// which the host's control loop calls with its own time. Tick waits for a
-/// message that another carrier is running on a shard it moves, at most the
-/// table's drain deadline. The rollout is not stored: a host that restarts makes
+/// which the host's control loop calls with its own time. A shard that is busy
+/// with a message is moved by a later tick. The rollout is not stored: a host that restarts makes
 /// a new table, which starts on the old version again.</para>
 /// </summary>
 public sealed class AttoDurableCanaryV1
@@ -53,6 +54,7 @@ public sealed class AttoDurableCanaryV1
     private int _step;
     private long _stepStart, _lastTick, _savedAtStep, _unhealthy;
     private string _reason = "";
+    private bool _waiting, _released;
 
     /// <summary>Starts with the first step.</summary>
     /// <param name="candidates">Nodes that run the new version.</param>
@@ -99,10 +101,11 @@ public sealed class AttoDurableCanaryV1
         // At least one shard, and every shard at 10000.
         var target = (int)(((long)_table.ShardCount * _policy.StepsBps[_step] + AttoDeployRouteV1.Buckets - 1) / AttoDeployRouteV1.Buckets);
         adopted = true;
+        var until = Environment.TickCount64 + AttoDurableDeployTargetV1.WaitMilliseconds;
         for (var shard = 0; shard < target; shard++) {
             if (_moved.ContainsKey(shard)) continue;
             var from = _table.Placement(shard);
-            switch (_table.Move(shard, _candidates[shard % _candidates.Length], from.Epoch).Status) {
+            switch (_table.Move(shard, _candidates[shard % _candidates.Length], from.Epoch, AttoDurableDeployTargetV1.Left(until)).Status) {
                 case AttoDurableStatusV1.Ok: _moved.Add(shard, from.Owner); break;
                 case AttoDurableStatusV1.Busy: adopted = false; break; // the next tick tries again
                 default: return false;
@@ -120,8 +123,13 @@ public sealed class AttoDurableCanaryV1
             if (!Healthy()) _unhealthy++;
             if (!MoveShards(out var adopted)) return GoBack("a shard could not be moved");
             var saved = adopted ? Stats().Saved - _savedAtStep : 0;
-            switch (AttoCanaryControlV1.Decide(_moved.Count, Failures, _policy.MaxFailures, adopted ? saved : 0,
-                        _policy.MinSaved, now - _stepStart, _policy.MaxTicks)) {
+            var action = AttoCanaryControlV1.Decide(_moved.Count, Failures, _policy.MaxFailures, adopted ? saved : 0,
+                _policy.MinSaved, now - _stepStart, _policy.MaxTicks);
+            if (_policy.Held) {
+                _waiting = adopted && action == AttoCanaryControlV1.Advance;
+                action = AttoCanaryControlV1.HeldDecide(action, _released, now - _stepStart, _policy.MaxTicks);
+            }
+            switch (action) {
                 case AttoCanaryControlV1.Hold: break;
                 case AttoCanaryControlV1.Advance when adopted:
                     if (_step + 1 == _policy.StepsBps.Count) {
@@ -129,6 +137,7 @@ public sealed class AttoDurableCanaryV1
                         break;
                     }
                     _step++;
+                    _waiting = _released = false;
                     _stepStart = now;
                     _savedAtStep = Stats().Saved;
                     if (!MoveShards(out _)) return GoBack("a shard could not be moved");
@@ -138,6 +147,12 @@ public sealed class AttoDurableCanaryV1
             }
             return Report();
         }
+    }
+
+    /// <summary>Let a held rollout go on at the next tick. False if its step has not passed yet.</summary>
+    public bool Release()
+    {
+        lock (_gate) return _phase == AttoCanaryPhaseV1.Running && _waiting && (_released = true);
     }
 
     private bool Healthy()
@@ -166,5 +181,5 @@ public sealed class AttoDurableCanaryV1
     }
 
     private AttoDurableCanaryReportV1 Report() =>
-        new(_phase, _step, _moved.Count, Stats().Saved - _savedAtStep, Failures, _reason);
+        new(_phase, _step, _moved.Count, Stats().Saved - _savedAtStep, Failures, _reason, _phase == AttoCanaryPhaseV1.Running && _waiting);
 }

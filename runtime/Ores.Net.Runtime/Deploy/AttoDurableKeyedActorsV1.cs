@@ -49,7 +49,8 @@ public sealed record AttoDurableNodeStatsV1(long Saved, long Stopped, long Conve
 public sealed record AttoDurableMoveV1(AttoDurableStatusV1 Status, long Epoch);
 
 /// <param name="Reason">Why the node is still there, or empty.</param>
-public sealed record AttoDurableRemovedV1(AttoDurableStatusV1 Status, string Reason = "");
+/// <param name="Unconverted">Saved actors that first need <c>ConvertIdle</c>.</param>
+public sealed record AttoDurableRemovedV1(AttoDurableStatusV1 Status, string Reason = "", long Unconverted = 0);
 
 /// <summary>Actors saved with one state schema.</summary>
 /// <param name="Descriptor">The schema's fields, or empty if they cannot be read.</param>
@@ -122,6 +123,7 @@ public sealed record AttoDurableUpgradeCheckV1(
 public sealed class AttoDurableKeyedActorsV1 : IDisposable
 {
     private static readonly TimeSpan DefaultDrainDeadline = TimeSpan.FromSeconds(30);
+    private const int HoldMilliseconds = 1000;
 
     private sealed class Node(AttoShardNodeV1 at, string actorType)
     {
@@ -160,6 +162,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         public readonly long Epoch = epoch;
         public readonly Dictionary<string, Active> Active = new(StringComparer.Ordinal);
         public Active? Running;
+        /// <summary>A move found the shard busy. Until this time no new message starts, so the next attempt succeeds.</summary>
+        public long HeldUntil;
     }
 
     private sealed class Shard(Tenure tenure)
@@ -263,7 +267,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     ///
     /// <para>Busy if it owns a shard or still runs a message of one, or if there
     /// are actors whose saved state the remaining versions can only read through
-    /// this version's <c>downgrade to</c> block. <see cref="ConvertIdle(string?, int)"/>
+    /// this version's <c>downgrade to</c> block. <see cref="ConvertIdle(string?, int, TimeSpan?)"/>
     /// converts those.</para>
     /// </summary>
     public AttoDurableRemovedV1 RemoveNode(string name)
@@ -286,7 +290,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
                     var versions = _versions.Where(version => !SameVersion(version, node.At.Code)).ToArray();
                     foreach (var saved in _store.SavedStates(_tenant, _domain, _actorType).Where(saved => saved.Schema == node.Schema))
                         if (rest.Any(other => !Continues(saved, other, versions)))
-                            return new(AttoDurableStatusV1.Busy, $"{saved.Actors} saved actors still need its downgrade block");
+                            return new(AttoDurableStatusV1.Busy, $"{saved.Actors} saved actors still need its downgrade block", saved.Actors);
                     _versions = versions;
                 }
                 _nodes.TryRemove(name, out _);
@@ -317,7 +321,11 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     /// </summary>
     /// <param name="newer">As in the constructor.</param>
     public static AttoDurableUpgradeCheckV1 Check(IAttoDurableActorStoreV1 store, string tenant, string domain,
-        string actorType, ActorCodeGenerationV1 version, ActorCodeGenerationV1? newer = null)
+        string actorType, ActorCodeGenerationV1 version, ActorCodeGenerationV1? newer = null) =>
+        Check(store, tenant, domain, actorType, version, newer is null ? [] : [newer]);
+
+    private static AttoDurableUpgradeCheckV1 Check(IAttoDurableActorStoreV1 store, string tenant, string domain,
+        string actorType, ActorCodeGenerationV1 version, IReadOnlyList<ActorCodeGenerationV1> versions)
     {
         _ = FieldNames(version, actorType); // refuses code for another type
         var states = store.SavedStates(tenant, domain, actorType).Select(saved => {
@@ -325,7 +333,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
             string? problem;
             try {
                 descriptor = Describe(actorType, saved.Sample).Descriptor;
-                problem = Incompatibility(saved.Schema, descriptor, version, newer is null ? [] : [newer]);
+                problem = Incompatibility(saved.Schema, descriptor, version, versions);
             }
             catch (InvalidOperationException unreadable) { problem = unreadable.Message; }
             return new AttoDurableSavedVersionV1(descriptor, saved.Actors, problem);
@@ -341,6 +349,13 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         }).ToArray();
         return new(states, messages);
     }
+
+    /// <summary>
+    /// The same for this table: what a version would do with its actors if it
+    /// were added now, next to the versions it already has.
+    /// </summary>
+    public AttoDurableUpgradeCheckV1 Check(ActorCodeGenerationV1 version) =>
+        Check(_store, _tenant, _domain, _actorType, version, _versions);
 
     /// <summary>Why the version cannot continue state of this schema, or null.</summary>
     private static string? Incompatibility(string savedSchema, string descriptor, ActorCodeGenerationV1 version,
@@ -453,6 +468,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         var s = _shards[shard];
         Tenure tenure;
         lock (s) tenure = s.Tenure;
+        if (Environment.TickCount64 < Volatile.Read(ref tenure.HeldUntil)) return new(AttoDurableStatusV1.Busy);
         if (Monitor.IsEntered(tenure.Turn) || !Monitor.TryEnter(tenure.Turn)) return new(AttoDurableStatusV1.Busy);
         try { return Run(s, tenure); }
         finally { Monitor.Exit(tenure.Turn); }
@@ -629,6 +645,12 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
 
     public int ShardCount => _shards.Length;
 
+    internal bool HasStoppedKeys(int shard)
+    {
+        var s = _shards[shard];
+        lock (s) return s.Stopped.Count != 0;
+    }
+
     public AttoDurableNodeStatsV1 Stats(string node)
     {
         var at = Find(node);
@@ -638,9 +660,11 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     /// <summary>
     /// Change the shard's owner once its running message is saved. Busy, and
     /// nothing changes, if that takes longer than the drain deadline or the call
-    /// comes from inside one of the shard's own turns.
+    /// comes from inside one of the shard's own turns. After Busy the shard
+    /// starts no message for up to a second, so that trying again helps.
     /// </summary>
-    public AttoDurableMoveV1 Move(int shard, string target, long expectedEpoch)
+    /// <param name="wait">How long to wait instead of the drain deadline.</param>
+    public AttoDurableMoveV1 Move(int shard, string target, long expectedEpoch, TimeSpan? wait = null)
     {
         var to = Find(target);
         var s = _shards[shard];
@@ -650,8 +674,11 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
             if (Refusal(s, expectedEpoch) is { } refused) return refused;
             if (from.Owner == to) return new(AttoDurableStatusV1.Ok, from.Epoch);
         }
-        if (Monitor.IsEntered(from.Turn) || !Monitor.TryEnter(from.Turn, _drainDeadline))
+        if (Monitor.IsEntered(from.Turn)) return new(AttoDurableStatusV1.Busy, from.Epoch);
+        if (!Monitor.TryEnter(from.Turn, wait ?? _drainDeadline)) {
+            Volatile.Write(ref from.HeldUntil, Environment.TickCount64 + HoldMilliseconds);
             return new(AttoDurableStatusV1.Busy, from.Epoch);
+        }
         try { return TakeOver(shard, target, expectedEpoch); }
         finally { Monitor.Exit(from.Turn); }
     }
@@ -715,23 +742,24 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     /// Going back then needs its <c>downgrade to</c> block for every key.</para>
     /// </summary>
     /// <param name="after">The previous call's <c>Last</c>; null to start.</param>
-    public AttoDurableConvertedV1 ConvertIdle(string? after, int limit)
+    /// <param name="wait">How long to wait for a shard's running message, instead of the drain deadline. Its keys are left out then.</param>
+    public AttoDurableConvertedV1 ConvertIdle(string? after, int limit, TimeSpan? wait = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         var running = _shards.Select(s => { lock (s) return s.Tenure.Owner.Schema; }).Distinct().ToArray();
         if (running is not [var schema]) throw new InvalidOperationException("the shards run different versions");
         var keys = _store.SavedByOthers(_tenant, _domain, _actorType, schema, after ?? "", limit);
-        var outcomes = keys.Select(key => (Key: key, Outcome: ConvertIdle(key))).ToArray();
+        var outcomes = keys.Select(key => (Key: key, Outcome: ConvertIdle(key, wait ?? _drainDeadline))).ToArray();
         return new(keys.Count < limit ? null : keys[^1], outcomes.Count(o => o.Outcome == Outcome.Converted),
             outcomes.Where(o => o.Outcome == Outcome.Stopped).Select(o => o.Key).ToArray());
     }
 
-    private Outcome ConvertIdle(string key)
+    private Outcome ConvertIdle(string key, TimeSpan wait)
     {
         var s = _shards[ShardOf(key)];
         Tenure tenure;
         lock (s) tenure = s.Tenure;
-        if (Monitor.IsEntered(tenure.Turn) || !Monitor.TryEnter(tenure.Turn, _drainDeadline)) return Outcome.NothingToDo;
+        if (Monitor.IsEntered(tenure.Turn) || !Monitor.TryEnter(tenure.Turn, wait)) return Outcome.NothingToDo;
         try {
             lock (s) {
                 if (s.Stopped.ContainsKey(key)) return Outcome.Stopped;
