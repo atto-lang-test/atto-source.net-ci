@@ -419,7 +419,16 @@ public static partial class OresStructuredParser
         private bool AtPlainAssignment()
         {
             int cursor = index;
-            while (cursor + 2 < tokens.Count && tokens[cursor + 1].Text == ".") cursor += 2;
+            while (cursor + 2 < tokens.Count && tokens[cursor + 1].Text is "." or "[")
+            {
+                if (tokens[cursor + 1].Text == ".") { cursor += 2; continue; }
+                int open = 0;
+                do
+                {
+                    cursor++;
+                    open += tokens[cursor].Text == "[" ? 1 : tokens[cursor].Text == "]" ? -1 : 0;
+                } while (open != 0 && cursor + 2 < tokens.Count);
+            }
             return cursor + 2 < tokens.Count && (tokens[cursor + 1].Text is "=" or "<-" or "++" or "--" ||
                 tokens[cursor + 1].Text is "+" or "-" && tokens[cursor + 2].Text == "=");
         }

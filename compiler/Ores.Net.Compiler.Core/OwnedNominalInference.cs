@@ -114,7 +114,7 @@ public static partial class OresStructuredParser
             Dictionary<Binding, BindingLiveness>[] flows = [.. exceptionalFlows.Select(flow => new Dictionary<Binding, BindingLiveness>(flow))];
             var (observer, effects, temporaries) = (borrowObserver, evaluatedEffects, callTemporaries.Count);
             borrowObserver = null;
-            NominalType type = Expression().Type;
+            NominalType type = ElementOf(Expression().Type);
             borrowObserver = observer;
             evaluatedEffects = effects;
             callTemporaries.RemoveRange(temporaries, callTemporaries.Count - temporaries);

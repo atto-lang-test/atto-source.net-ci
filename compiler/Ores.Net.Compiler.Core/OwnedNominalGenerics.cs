@@ -48,7 +48,7 @@ public static partial class OresStructuredParser
                         tokens[at + 3].Text is "lt" or "lifetime" || at > 0 && tokens[at - 1].Text == "static") continue;
                     TemplateKind kind = word switch { "interface" => TemplateKind.Interface, "class" => TemplateKind.Class, _ => TemplateKind.Function };
                     bool isPublic = false, suspend = false;
-                    for (int before = at - 1; before >= 0 && tokens[before].Text is "pub" or "define" or "susp" or "suspends" or "async"; before--)
+                    for (int before = at - 1; before >= 0 && tokens[before].Text is "pub" or "define" or "susp" or "suspends" or "async" or "inverted"; before--)
                     {
                         isPublic |= tokens[before].Text == "pub";
                         suspend |= tokens[before].Text is "susp" or "suspends" or "async";
@@ -246,7 +246,7 @@ public static partial class OresStructuredParser
 
         private void UseMember(Method target)
         {
-            if (target.Owner is { } owner && !target.SignatureOnly && classes[owner] is { TypeArguments: not null } && usedMembers.Add(target))
+            if (target.Owner is { } owner && !target.SignatureOnly && classes[owner] is { TypeArguments: not null } or { RowOf: not null } && usedMembers.Add(target))
                 pendingMembers.Enqueue(target);
         }
 
@@ -258,7 +258,8 @@ public static partial class OresStructuredParser
                 emitClasses();
                 if (pendingMembers.TryDequeue(out Method? member))
                 {
-                    Line(0, $"internal sealed partial class {TypeIdentifier(member.Owner!)}");
+                    Line(0, member.Owner is not { } owner ? "internal static partial class NominalProgram"
+                        : $"internal {(classes[owner].RowOf is null ? "sealed partial class" : "readonly partial struct")} {TypeIdentifier(owner)}");
                     Line(0, "{");
                     EmitMethod(member);
                     Line(0, "}");
