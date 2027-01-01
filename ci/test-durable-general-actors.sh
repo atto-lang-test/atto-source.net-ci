@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Saved general actors: compile the versions of ledger.atto and gauge.atto, run the checks on
+# Saved general actors: compile the versions of ledger.atto, gauge.atto and shelf.atto, run the checks on
 # the CLR, and with `native` also as a NativeAOT program.
 #
 #   ci/test-durable-general-actors.sh [KILLS] [native]
@@ -20,7 +20,7 @@ mkdir "$work/ledgers" "$work/source"
 compile() { # NAME [SED]...: fails if an expression changes nothing
   local name=$1 fixture=ledger.atto file expression
   shift
-  case "$name" in Gauge*) fixture=gauge.atto ;; esac
+  case "$name" in Gauge*) fixture=gauge.atto ;; Shelf*) fixture=shelf.atto ;; esac
   file=$work/source/$name/$fixture
   mkdir "$work/source/$name"
   cp "$fixtures/$fixture" "$file"
@@ -61,6 +61,10 @@ cases() { echo "s.level = match $1.level over on $2.Low -> $3.Low, on $2.High { 
 version GaugeTone 's/Level/Tone/g' 's/loud: bool } }/loud: bool }, Silent }/' 's/on Tone.Low -> 0,/& on Tone.Silent -> 0,/' 's/on Tone.Low -> {.*}/& on Tone.Silent -> { self.send("silent"); }/' \
   's/^define enum Tone.*/& define enum Level { Low, High { by: int, unit: Unit }, Named { text: String, loud: bool } }/' \
   "s/^  receive/  upgrade from (Unit unit, Level level) as |old, s| -> { $(cases old Level Tone '+ 10' '') } downgrade to (Unit unit, Level level) as |cur, s| -> { $(cases cur Tone Level '- 10' ', on Tone.Silent -> Level.Low') } &/"
+version ShelfV1
+version ShelfMore 's/^  let InvertedArray.*/& let int extra = 1;/'
+version ShelfRow 's/pub let bool even;/pub let bool odd;/; s/self\.even/self.odd/; s/row\.even/row.odd/'
+version ShelfUnit 's/Meter, Foot }/Meter, Foot, Inch }/'
 reject ACTOR Spawned 's/^pub fnc main.*/pub susp fnc main(): int { val ledger = await spawn Ledger(); return 0; }/'
 reject ACTOR Started 's/"start,"; });/& self.send("started");/'
 reject EFFECT Guarded 's/set s.odd <- not s.odd;/& self.send(1);/'

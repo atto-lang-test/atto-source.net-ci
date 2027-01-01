@@ -23,15 +23,15 @@ public interface IAttoDurableNodeV1
     internal AttoDurableNodeV1 DurableNode(string actorType);
 }
 
-/// <param name="Value">A long, a bool, a string or an enum value.</param>
+/// <param name="Value">A long, a bool, a string, or what an <see cref="AttoDurableTypeV1"/> makes.</param>
 internal readonly record struct AttoDurableFieldV1(string Name, object Value);
 
 /// <summary>State as it was stored.</summary>
 /// <param name="Descriptor">The fields of its schema, from the store. Null for state that was saved
-/// before the store had that; its bytes then say what the fields are, if none is an enum.</param>
+/// before the store had that; its bytes then say what the fields are, if none is an enum or an array.</param>
 internal sealed record AttoDurableSavedV1(string Schema, byte[] Bytes, string? Descriptor)
 {
-    internal const string Undescribed = "holds an enum, and the store has no description of this state schema";
+    internal const string Undescribed = "holds an enum or an array, and the store has no description of this state schema";
 
     /// <summary>Its fields as <c>name:type</c>, or why they cannot be known.</summary>
     /// <param name="code">If it has the same schema, it knows them.</param>
@@ -51,9 +51,9 @@ internal abstract class AttoDurableCodeV1
     private string? _schema;
     /// <summary>What the hash is of.</summary>
     internal abstract string Descriptor { get; }
-    /// <summary>The enums that this version knows, by name and hash.</summary>
-    internal virtual IReadOnlyDictionary<string, AttoDurableEnumTypeV1> Enums => NoEnums;
-    private static readonly Dictionary<string, AttoDurableEnumTypeV1> NoEnums = [];
+    /// <summary>The enum and array types that this version knows, by name.</summary>
+    internal virtual IReadOnlyDictionary<string, AttoDurableTypeV1> Types => NoTypes;
+    private static readonly Dictionary<string, AttoDurableTypeV1> NoTypes = [];
     internal abstract bool SameAs(AttoDurableCodeV1 other);
     /// <summary>Why another version cannot receive this one's messages, or null.</summary>
     internal abstract string? MessageProblem(AttoDurableCodeV1 to);
@@ -189,17 +189,20 @@ internal static class AttoDurableBytesV1
                 bytes.Write(name);
                 foreach (var i in one.Type.Cases[one.Case].Saved) WriteValue(bytes, fieldName, one.Parts[i]);
                 break;
+            case AttoDurableArrayV1 array: array.Type.Write(bytes, array, MaxStateBytes); break;
             default: throw new InvalidOperationException($"field {fieldName} cannot be saved");
         }
-        if (bytes.Length > MaxStateBytes) throw new InvalidOperationException("the actor's state is larger than 1 MiB");
+        if (bytes.Length > MaxStateBytes) throw TooLarge();
     }
+
+    internal static InvalidOperationException TooLarge() => new("the actor's state is larger than 1 MiB");
 
     /// <summary>Java's limit. It refuses to read more.</summary>
     private const int MaxStateBytes = 1_048_576;
 
     /// <summary>The fields of any version's state. Accepts exactly what <see cref="EncodeState"/> writes.</summary>
-    /// <param name="types">Each field and its type, or null if the bytes must do: they do not say what an enum's cases are.</param>
-    /// <param name="versions">Those that know the enums.</param>
+    /// <param name="types">Each field and its type, or null if the bytes must do: they do not say what the cases of an enum or the fields of a row are.</param>
+    /// <param name="versions">Those that know the enums and arrays.</param>
     internal static AttoDurableFieldV1[] DecodeState(byte[] bytes, (string Name, string Type)[]? types, IReadOnlyList<AttoDurableCodeV1> versions)
     {
         var fields = new List<AttoDurableFieldV1>();
@@ -210,7 +213,7 @@ internal static class AttoDurableBytesV1
                 rest = rest[end..];
                 var type = types is null ? null : fields.Count < types.Length && types[fields.Count].Name == name ? types[fields.Count].Type
                     : throw new InvalidOperationException("the saved state does not have the fields of its description");
-                var known = type is null ? null : versions.Select(version => version.Enums.GetValueOrDefault(type)).FirstOrDefault(one => one is not null);
+                var known = type is null ? null : versions.Select(version => version.Types.GetValueOrDefault(type)).FirstOrDefault(one => one is not null);
                 fields.Add(new(name, ReadValue(ref rest, name, type, known)));
             }
             var read = fields.ToArray();
@@ -222,7 +225,7 @@ internal static class AttoDurableBytesV1
         throw new InvalidOperationException("the saved state is not readable");
     }
 
-    private static object ReadValue(ref ReadOnlySpan<byte> rest, string field, string? type, AttoDurableEnumTypeV1? known)
+    private static object ReadValue(ref ReadOnlySpan<byte> rest, string field, string? type, AttoDurableTypeV1? known)
     {
         int kind = rest[0], size;
         object value;
@@ -235,16 +238,17 @@ internal static class AttoDurableBytesV1
                 rest = rest[4..];
                 value = Utf8.GetString(rest[..size]);
                 break;
-            case 4 when known is not null:
+            case 4 when known is AttoDurableEnumTypeV1 cases:
                 var end = 2 + BinaryPrimitives.ReadUInt16BigEndian(rest);
                 var name = Utf8.GetString(rest[2..end]);
                 rest = rest[end..];
-                var at = Array.FindIndex(known.Cases, one => one.Name == name);
+                var at = Array.FindIndex(cases.Cases, one => one.Name == name);
                 if (at < 0) throw new InvalidOperationException($"field {field} of the saved state has a case that its enum does not have: {name}");
-                var parts = new object[known.Cases[at].Parts.Length];
-                foreach (var i in known.Cases[at].Saved) parts[i] = ReadValue(ref rest, field, known.Cases[at].Parts[i].Type, known.Cases[at].Parts[i].Enum);
-                return new AttoDurableEnumV1(known, at, parts);
-            case 4: throw new InvalidOperationException($"field {field} of the saved state " + AttoDurableSavedV1.Undescribed);
+                var parts = new object[cases.Cases[at].Parts.Length];
+                foreach (var i in cases.Cases[at].Saved) parts[i] = ReadValue(ref rest, field, cases.Cases[at].Parts[i].Type, cases.Cases[at].Parts[i].Enum);
+                return new AttoDurableEnumV1(cases, at, parts);
+            case 6 or 7 when known is AttoDurableArrayTypeV1 array && array.Inverted == (kind == 7): return array.Read(ref rest);
+            case 4 or 6 or 7 when known is null: throw new InvalidOperationException($"field {field} of the saved state " + AttoDurableSavedV1.Undescribed);
             default: throw new InvalidOperationException($"field {field} of the saved state has a type that .NET actors do not support");
         }
         if (type is not null && type != TypeOf(value)) throw new InvalidOperationException($"field {field} of the saved state is not of type {type}");

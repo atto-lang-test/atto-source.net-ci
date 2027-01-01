@@ -2,7 +2,7 @@
 // several outputs per message, and receives that wait. The actor is ledger.atto
 // in several versions, compiled. Its state lists every message it handled, so a
 // message that was lost, repeated or reordered shows in what it sends.
-// gauge.atto keeps enums.
+// gauge.atto keeps enums, and shelf.atto arrays.
 // Arguments: [kills [seed]], or a part of the names of the checks to run
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -26,7 +26,9 @@ internal static class Checks
         Numbers = LedgerNumbers.ProgramActors.Versions.Single(), WithInit = LedgerInit.ProgramActors.Versions.Single(),
         StartFails = LedgerStartFails.ProgramActors.Versions.Single(), Mixed = LedgerMixed.ProgramActors.Versions.Single(),
         Gauge = LedgerGaugeV1.ProgramActors.Versions.Single(), GaugeMore = LedgerGaugeMore.ProgramActors.Versions.Single(),
-        GaugeTone = LedgerGaugeTone.ProgramActors.Versions.Single(), GaugeChanged = LedgerGaugeChanged.ProgramActors.Versions.Single();
+        GaugeTone = LedgerGaugeTone.ProgramActors.Versions.Single(), GaugeChanged = LedgerGaugeChanged.ProgramActors.Versions.Single(),
+        Shelf = LedgerShelfV1.ProgramActors.Versions.Single(), ShelfMore = LedgerShelfMore.ProgramActors.Versions.Single(),
+        ShelfRow = LedgerShelfRow.ProgramActors.Versions.Single(), ShelfUnit = LedgerShelfUnit.ProgramActors.Versions.Single();
     private static string _folder = "";
     private static int _files;
 
@@ -406,6 +408,41 @@ internal static class Checks
         }
     }
 
+    private static async Task ArraysAreSavedAndCarriedAsync()
+    {
+        const string descriptor = "atto.actor.state.v1|Shelf|0:sizes:Array<int>:mut|1:flags:Array<bool>:mut|"
+            + "2:units:Array<Unit#7aedffe574b6d1560accc79212ce685f>:mut|3:rows:InvertedArray<Row#32541f2c9d2f33837b5b1975ccd94a50>:mut|";
+        const string state = "4154544F4153303100000004000573697A65730601000000020000000000000000000000000000000A0005666C61677306020000000200010005756E"
+            + "697473060400000002000200054D657465720004466F6F74000000010004726F777307000300046576656E0200000002000100016E01000000020000"
+            + "00000000000AFFFFFFFFFFFFFFFF0004756E69740400000002000200054D657465720004466F6F7400010001";
+        var file = NewFile();
+        await using (var h = await Host.OpenAsync(file, Shelf)) {
+            await h.TellAsync("x", 0, "a", "yes");
+            await h.TellAsync("full", 0, "a", "many");
+            var stopped = await h.RunAllAsync();
+            Require(stopped is { Key: "full" } && stopped.Failure!.Message.Contains("larger than 1 MiB"), "too large: " + stopped);
+            Same(["m1/0=0 false meter 5-f ", "m2/0=0 10 false true meter foot 10-f -1+f "], h.Of("x"), "first");
+        }
+        using (var store = new AttoSqliteActorStoreV1(file)) {
+            var saved = store.Activate(new("tenant", "test", "Shelf", "x")).Snapshot;
+            Equal(descriptor, store.StateDescription(saved.Schema), "descriptor");
+            Equal(state, Convert.ToHexString(saved.State), "state");
+            AttoDurableUpgradeCheckV1 Check(SourceActorVersion version) => AttoDurableKeyedActorsV1.Check(store, "tenant", "test", "Shelf", version);
+            Require(Check(Shelf).Ok && Check(ShelfMore).Ok, "these can continue");
+            Require(Check(ShelfRow).States.Single().Problem!.Contains("field 'rows' changed its type"), "another field in a row");
+            Require(Check(ShelfUnit).States.Single().Problem!.Contains("field 'units' changed its type"), "an enum with one more case");
+        }
+        await using (var h = await Host.OpenAsync(file, ShelfMore)) {
+            await h.TellAsync("x", 2, "b");
+            await h.TellAsync("full", 2, "b");
+            Equal("full", (await h.RunAllAsync())?.Key, "it is too large again");
+            h.Table.Resume("full", Resume.Discard);
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(["m3/0=0 10 20 false true false meter foot meter 15-f -1+f -2-f "], h.Of("x"), "carried");
+            Same(["m3/0=0 10 false false meter meter 10-f -1-f "], h.Of("full"), "without the message that was too large");
+        }
+    }
+
     /// <summary>State that was saved before the store kept descriptions: enough for a conversion, unless there is an enum in it.</summary>
     private static async Task StateWithoutADescriptionIsConvertedIfItsBytesSayEnoughAsync()
     {
@@ -533,7 +570,7 @@ internal static class Checks
         try {
             foreach (var check in new Func<Task>[] { StateAndUnreadMessagesSurviveARestartAsync, AFailureStopsOnlyItsKeyAndNothingOfItLeavesAsync,
                 ATakeoverDoesNotWaitForAReceiveThatWaitsAsync, AWaitingReceiveHoldsNoThreadAsync, OnStartRunsOnceForSeveralFirstMessagesAsync, ABlockConvertsSavedStateAndAnotherGoesBackAsync, AFailedBlockStopsTheKeyAndChangesNothingAsync,
-                TwoVersionsRunSideBySideAsync, OneKeyReceivesEveryTypeAsync, AVersionIsCheckedBeforeItRunsAsync, CodeThatCannotBeSavedIsRefusedAsync, SavedStateIsTheSameAsJavasAsync, EnumsAreTheSameAsJavasAsync, EnumsAreConvertedAsync, StateWithoutADescriptionIsConvertedIfItsBytesSayEnoughAsync,
+                TwoVersionsRunSideBySideAsync, OneKeyReceivesEveryTypeAsync, AVersionIsCheckedBeforeItRunsAsync, CodeThatCannotBeSavedIsRefusedAsync, SavedStateIsTheSameAsJavasAsync, EnumsAreTheSameAsJavasAsync, EnumsAreConvertedAsync, ArraysAreSavedAndCarriedAsync, StateWithoutADescriptionIsConvertedIfItsBytesSayEnoughAsync,
                 ManyKeysRunAsync, NothingIsLostRepeatedOrReorderedWhileShardsMoveAsync }) {
                 if (!check.Method.Name.Contains(only)) continue;
                 var clock = Stopwatch.StartNew();

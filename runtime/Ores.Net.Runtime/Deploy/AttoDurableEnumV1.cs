@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 
 namespace Ores.Net.Runtime.Deploy;
@@ -11,29 +10,20 @@ internal sealed record AttoDurableEnumV1(AttoDurableEnumTypeV1 Type, int Case, o
 /// An enum that saved state can hold, read from the definition that the compiler
 /// writes for an upgrade: <c>enum Level{Low();High(by:int);}</c>.
 /// </summary>
-internal sealed class AttoDurableEnumTypeV1
+internal sealed class AttoDurableEnumTypeV1 : AttoDurableTypeV1
 {
     /// <param name="Parts">In the order of the source, which is how the program keeps them.</param>
     /// <param name="Saved">Where the parts are in saved state: by name, as in Java, where a record has no order of its own.</param>
     internal sealed record CaseOf(string Name, (string Type, AttoDurableEnumTypeV1? Enum)[] Parts, int[] Saved);
 
     /// <summary>The name and a hash of the definition, as Java's state descriptors have them: <c>Level#</c> and 32 digits.</summary>
-    internal string Name { get; }
-    internal string Definition { get; }
+    internal override string Name { get; }
+    internal override string Definition { get; }
     internal CaseOf[] Cases { get; }
     /// <summary>No case has a payload. The program then keeps only the number of the case.</summary>
     internal bool Plain { get; }
 
-    /// <summary>Null if it is not an enum, or if it holds something that cannot be saved.</summary>
-    internal static AttoDurableEnumTypeV1? Of(string definition)
-    {
-        if (!definition.StartsWith("enum ", StringComparison.Ordinal)) return null;
-        var at = 0;
-        try { return new AttoDurableEnumTypeV1(definition, ref at) is var type && at == definition.Length ? type : null; }
-        catch (NotSupportedException) { return null; }
-    }
-
-    private AttoDurableEnumTypeV1(string text, ref int at)
+    internal AttoDurableEnumTypeV1(string text, ref int at)
     {
         var start = at;
         at += "enum ".Length;
@@ -47,16 +37,7 @@ internal sealed class AttoDurableEnumTypeV1
             while (text[at] != ')') {
                 var part = Until(text, ref at, ':');
                 names.Add(part);
-                AttoDurableEnumTypeV1? inner = null;
-                string type;
-                if (string.CompareOrdinal(text, at, "enum ", 0, 5) == 0) type = (inner = new(text, ref at)).Name;
-                else {
-                    var from = at;
-                    while (char.IsAsciiLetter(text[at])) at++;
-                    type = text[from..at];
-                    if (type is not ("int" or "bool" or "String") || text[at] is not (',' or ')')) throw new NotSupportedException();
-                }
-                parts.Add((type, inner));
+                parts.Add(Part(text, ref at));
                 if (text[at] == ',') at++;
             }
             at++;
@@ -72,22 +53,13 @@ internal sealed class AttoDurableEnumTypeV1
         Cases = [.. cases];
         Plain = Cases.All(one => one.Parts.Length == 0);
         Definition = text[start..at];
-        Name = name + "#" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString())))[..32];
-    }
-
-    private static string Until(string text, ref int at, char end)
-    {
-        var stop = text.IndexOf(end, at);
-        if (stop < 0) throw new NotSupportedException();
-        var found = text[at..stop];
-        at = stop + 1;
-        return found;
+        Name = Hashed(name, canonical.ToString());
     }
 
     /// <summary>The value from what the program keeps: the number of the case, or that and the payload as characters.</summary>
-    internal AttoDurableEnumV1 Value(object kept)
+    internal override object Value(object kept)
     {
-        if (kept is long plain) return new(this, checked((int)plain), []);
+        if (kept is long plain) return new AttoDurableEnumV1(this, checked((int)plain), []);
         ReadOnlySpan<char> cells = (string)kept;
         return Read(ref cells);
     }
@@ -117,11 +89,12 @@ internal sealed class AttoDurableEnumTypeV1
     }
 
     /// <summary>The opposite of <see cref="Value"/>.</summary>
-    internal object Kept(AttoDurableEnumV1 value)
+    internal override object Kept(object value)
     {
-        if (Plain) return (long)value.Case;
+        var one = (AttoDurableEnumV1)value;
+        if (Plain) return (long)one.Case;
         var cells = new StringBuilder();
-        Write(cells, value);
+        Write(cells, one);
         return cells.ToString();
     }
 
