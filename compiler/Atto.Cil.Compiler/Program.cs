@@ -318,7 +318,6 @@ internal sealed partial class Parser
     private string Name()
     {
         var name = Peek;
-        if (name == "sync") throw new CompilerError("E_RESERVED", "sync is a reserved task join keyword");
         if (name.Length == 0 || !(name[0] is >= 'a' and <= 'z' or '_') ||
             name.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_')) ||
             name is "fnc" or "pub" or "return" or "int" or "float" or "bool" or "val" or "let"

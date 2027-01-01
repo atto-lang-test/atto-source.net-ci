@@ -13,7 +13,7 @@ namespace Ores.Net.Runtime;
 /// </summary>
 internal static class AuthorizedTcpConnector
 {
-    public static Socket Connect(ScopedPermissionPolicy policy, string host, int port,
+    public static async Task<Socket> ConnectAsync(ScopedPermissionPolicy policy, string host, int port,
         TimeSpan? connectTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -33,8 +33,8 @@ internal static class AuthorizedTcpConnector
         // Resolver is called only after the requested hostname passes admission.
         // The only address used for connect is the same numeric IP authorized
         // by AllowsNetworkConnection; never connect by hostname or re-resolve.
-        var resolved = Dns.GetHostAddressesAsync(host, deadline.Token)
-            .GetAwaiter().GetResult();
+        var resolved = await Dns.GetHostAddressesAsync(host, deadline.Token)
+            .ConfigureAwait(false);
         if (resolved.Length > 64)
             throw new UnauthorizedAccessException("too many DNS endpoints");
         foreach (var address in resolved)
@@ -47,8 +47,8 @@ internal static class AuthorizedTcpConnector
             var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             try
             {
-                socket.ConnectAsync(new IPEndPoint(address, port), deadline.Token)
-                    .AsTask().GetAwaiter().GetResult();
+                await socket.ConnectAsync(new IPEndPoint(address, port), deadline.Token)
+                    .ConfigureAwait(false);
                 return socket;
             }
             catch
