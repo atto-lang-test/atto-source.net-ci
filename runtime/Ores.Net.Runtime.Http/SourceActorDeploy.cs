@@ -221,7 +221,7 @@ internal sealed class SourceActorCohort(SourceHttpEnvironment environment, Sourc
         // Versions that can replace each other have the same start arguments.
         if (argument != 0 && (argument > (ulong)own.Initial.Count || own.Initial[(int)argument - 1] is not ("int" or "String")))
             return new(AttoDeployRouteV1.InvalidArgument, Reason: $"actor {own.Name} has no int or String as start argument {argument}");
-        var reasons = Stable.RefusalsTo(image.Version).ToList();
+        var reasons = Stable.RefusalsInMemoryTo(image.Version).ToList();
         if (reasons.Count == 0 && image.Version.Create is null)
             reasons.Add("E_UPGRADE_SEAM_INCOMPATIBLE: actor " + own.Name + ": an init argument cannot be given to a new actor of another program");
         lock (Gate)
@@ -249,7 +249,7 @@ internal sealed class SourceActorCohort(SourceHttpEnvironment environment, Sourc
                 {
                     SourceActorVersion to = Chosen(actor, bps);
                     // All of them move, or none.
-                    if (state.Version is { } from && !ReferenceEquals(from, to) && from.RefusalsTo(to) is { Count: > 0 } reasons)
+                    if (state.Version is { } from && !ReferenceEquals(from, to) && from.RefusalsInMemoryTo(to) is { Count: > 0 } reasons)
                         return new(ReferenceEquals(to, Stable) ? AttoDeployRouteV1.RollbackUnavailable : AttoDeployRouteV1.Incompatible, Reason: reasons[0]);
                     if (ReferenceEquals(Chosen(actor, _routing.TrafficBps), to)) continue;
                     if (ReferenceEquals(to, Stable)) ++toStable; else ++toCandidate;
