@@ -67,6 +67,37 @@ public sealed class SourceHttpEnvironment
         _reactor = reactor; _rootCancellation = rootCancellation; _client = client; _tcp = tcp;
     }
 
+    /// <summary>Runs actors for a host that saves their state, until <paramref name="main"/> ends.
+    /// The process stays the host's: a termination signal is left to it.</summary>
+    internal static async Task RunDurableActorsAsync(Func<SourceHttpEnvironment, Task> main) =>
+        await RunCoreAsync(() => main(CurrentProcess()), processIo: true, sourceErrors: true, durable: true).ConfigureAwait(false);
+
+    // Those whose retirement has not been seen yet. Unlike other actors they
+    // come and go with their keys, so the host keeps none that has ended.
+    private readonly HashSet<SourceMailActorRef> _durableActors = [];
+
+    internal SourceMailActorRef SpawnDurableActor(SourceActorVersion version, Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory)
+    {
+        // Under the lock, so that its retirement cannot be reported first.
+        lock (_durableActors)
+        {
+            var actor = SourceMailActorRef.SpawnDurable(_runtime, _scheduler, version,
+                message => _ = _stderr?.WriteLineAsync(message, default), InProcessContext, factory,
+                ended => { lock (_durableActors) _durableActors.Remove(ended); });
+            _durableActors.Add(actor);
+            return actor;
+        }
+    }
+
+    private async Task RetireDurableActorsAsync()
+    {
+        SourceMailActorRef[] actors;
+        lock (_durableActors) actors = [.. _durableActors];
+        foreach (SourceMailActorRef actor in actors) actor.Abandon();
+        // How each one ended was reported to the host that saved it.
+        foreach (SourceMailActorRef actor in actors) await Task.WhenAny(actor.GetDone());
+    }
+
     public static Task RunAsync(Func<Task> main) => RunCoreAsync(main, processIo: false);
 
     public static Task RunAsync(Func<Task> main, bool processIo) => RunCoreAsync(main, processIo);
@@ -126,7 +157,7 @@ public sealed class SourceHttpEnvironment
     }
 
     private static async Task<bool> RunCoreAsync(Func<Task> main, bool processIo, bool outboundHttp = false,
-        bool tcpNetwork = false, bool sourceErrors = false)
+        bool tcpNetwork = false, bool sourceErrors = false, bool durable = false)
     {
         ArgumentNullException.ThrowIfNull(main);
         var defaults = new ActorDispatcherOptions();
@@ -148,7 +179,7 @@ public sealed class SourceHttpEnvironment
         {
             runtime = new ActorRuntime(new ActorRuntimeOptions
             {
-                MaxActors = 4096,
+                MaxActors = durable ? 65_536 : 4096,
                 // A limit, not a reservation: a heap grows with use. LLVM and
                 // Cranelift give an actor the same 64 MiB.
                 ActorPersistentBytes = ActorArena.MaxArenaBytes - 64 * 1024,
@@ -161,7 +192,7 @@ public sealed class SourceHttpEnvironment
                     PrivateWorkers = isolated ?? legacy ?? defaults.PrivateWorkers,
                     CaptureTopology = receiptPath is not null,
                     SharedReactor = reactor,
-                    QueueCapacityPerDomain = 8192
+                    QueueCapacityPerDomain = durable ? 65_536 : 8192
                 }
             });
         }
@@ -192,7 +223,7 @@ public sealed class SourceHttpEnvironment
                     await SourceSchedulerReceipt.ReportFailureAsync("startup capture", failure).ConfigureAwait(false);
                 }
             }
-            terminated = await RunHostedAsync(main, processIo, outboundHttp, tcpNetwork, sourceErrors, runtime, reactor).ConfigureAwait(false);
+            terminated = await RunHostedAsync(main, processIo, outboundHttp, tcpNetwork, sourceErrors, durable, runtime, reactor).ConfigureAwait(false);
             completed = true;
         }
         catch (Exception failure) { guestFailure = ExceptionDispatchInfo.Capture(failure); }
@@ -247,7 +278,7 @@ public sealed class SourceHttpEnvironment
     internal const int MaximumSourceTasks = 4096;
 
     private static async Task<bool> RunHostedAsync(Func<Task> main, bool processIo, bool outboundHttp,
-        bool tcpNetwork, bool sourceErrors, ActorRuntime runtime, SocketReadinessReactor reactor)
+        bool tcpNetwork, bool sourceErrors, bool durable, ActorRuntime runtime, SocketReadinessReactor reactor)
     {
         // Every admitted source task can become ready in the same turn, next
         // to its scope's own completion. A smaller reservation would refuse a
@@ -279,7 +310,7 @@ public sealed class SourceHttpEnvironment
         // The OS signal publisher only publishes an event. The root
         // supervisor's carrier continuation owns listener cancellation and
         // physical retirement, just as it does for normal source shutdown.
-        using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+        using var terminate = durable ? null : PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
         {
             context.Cancel = true;
             Volatile.Write(ref terminated, 1);
@@ -794,6 +825,7 @@ public sealed class SourceHttpEnvironment
         foreach (ISourceChildTask task in tasks) task.Cancel();
         foreach (SourceStageActorRef stage in stages) stage.Stop();
         foreach (SourceLocalActorRef actor in actors) actor.Stop();
+        await RetireDurableActorsAsync();
         try
         {
             // Reverse registration order: a child ends before the actor that

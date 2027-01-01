@@ -371,6 +371,7 @@ public static partial class OresStructuredParser
         private Value ReadMailSpawn(LocalActor actor, bool awaitOperand)
         {
             if (inStateGuard) throw Error("EFFECT", "actor spawn cannot run under a state guard");
+            RequireNoOutput(actor);
             spawnArguments = true;
             string args = Arguments(actor.Init?.Parameters ?? []);
             var options = ReadSpawnOptions(stage: false);
@@ -414,12 +415,40 @@ public static partial class OresStructuredParser
             LocalActor actor = localActors[method!.ActorKey!];
             if (member == "handle_state") return StateGuard();
             if (actor.Helpers.TryGetValue(member, out Method? helper)) return CallLocalActorHelper(helper);
+            if (member == "send") return SendOutput();
             if (actor.State?.Fields.Find(field => field.Name == member) is { } sealedField)
             {
                 if (sealedField.Type.Targets) return Broadcast(actor, sealedField);
                 throw Error("SEALED", "actor state is accessible only through self.handle_state: " + member);
             }
             throw Error("ACTOR", "unknown actor member " + member);
+        }
+
+        // An output goes to the host that runs the actor, not to another actor.
+        private Value SendOutput()
+        {
+            if (inStateGuard) throw Error("EFFECT", "self.send cannot run under a state guard");
+            if (method!.ActorHook) throw Error("ACTOR", "self.send belongs to receive; a lifecycle hook has no output");
+            Expect("(");
+            Value output = Expression();
+            if (!output.Type.Scalar) throw Error("TYPE", "self.send supports int, bool and String in this version");
+            output = CheckArgument(output, output.Type, ParameterMode.Value);
+            Expect(")");
+            evaluatedEffects++;
+            return new Value(Void, Access.Value, $"SourceMailActorRef.Output({output.Code})");
+        }
+
+        // Only a host can take outputs, so a program must not start such an actor itself.
+        private void RequireNoOutput(LocalActor actor)
+        {
+            if (actor.Helpers.ContainsKey("send")) return;
+            foreach (Method member in actor.Helpers.Values.Append(actor.Receive))
+            {
+                List<Token> source = sourceByIdentity[member.Unit].Tokens;
+                for (int at = member.BodyStart; at + 3 < member.BodyEnd; at++)
+                    if (source[at].Text == "self" && source[at + 1].Text == "." && source[at + 2].Text == "send" && source[at + 3].Text == "(")
+                        throw Error("ACTOR", "nothing would take the output of self.send: only a host can run this actor, as a saved actor");
+            }
         }
 
         // Plain assignments are accepted in actor code, as chapter 05 writes them.

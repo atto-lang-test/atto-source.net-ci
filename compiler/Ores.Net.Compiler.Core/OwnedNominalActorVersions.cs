@@ -359,6 +359,7 @@ public static partial class OresStructuredParser
             List<MailMigration> blocks = mailMigrations.GetValueOrDefault(actor.Key) ?? [];
             foreach (MailMigration block in blocks) EmitMailMigration(actor, block, replaced);
             string FieldCode(Field field, bool starts) => $"new(\"{field.Name}\", \"{Definition(field.Type)}\"{(starts ? ", true" : "")})";
+            string OwnField(Field field) => FieldCode(field, LiteralField(field) && !replaced.Contains(field.Name)) + (field.Rebind ? "" : " { Fixed = true }");
             string Blocks(bool reverse) => "[" + string.Join(", ", blocks.Where(block => block.Reverse == reverse).Select(block =>
                 $"new([{string.Join(", ", block.Header.Select(field => FieldCode(field, false)))}], {block.Identifier})")) + "]";
             string?[] messages = actor.Contracts.Keys.Select(MessageCode).ToArray();
@@ -374,7 +375,7 @@ public static partial class OresStructuredParser
             Line(1, $"internal static readonly SourceActorVersion {VersionIdentifier(actor.Key)} = new(\"{QualifiedName(actor.Key, actor.Unit)}\", {kind},");
             Line(2, $"{(actor.Serial ? "true" : "false")}, [{string.Join(", ", initial.Select(formal => $"\"{Definition(formal.Type)}\""))}],");
             Line(2, messages.Contains(null) ? "null," : $"[{string.Join(", ", messages)}],");
-            Line(2, $"[{string.Join(", ", (actor.State?.Fields ?? []).Select(field => FieldCode(field, LiteralField(field) && !replaced.Contains(field.Name))))}],");
+            Line(2, $"[{string.Join(", ", (actor.State?.Fields ?? []).Select(OwnField))}],");
             Line(2, "context =>");
             Line(2, "{");
             if (actor.State is { } storage)

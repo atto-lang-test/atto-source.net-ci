@@ -353,7 +353,7 @@ internal static partial class NominalProgram
     internal static Func<long, bool> Call_u0_compose_of_int_int_bool(Func<long, bool> Local_outer_0, Func<long, long> Local_inner_1)
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
-        return ((Func<long, bool>)((long Local_value_2) => Local_outer_0(Local_inner_1(Local_value_2))));
+        return ((Func<Func<long, bool>, Func<long, long>, Func<long, bool>>)((Func<long, bool> Local_outer_3, Func<long, long> Local_inner_4) => ((Func<long, bool>)((long Local_value_2) => Local_outer_3(Local_inner_4(Local_value_2))))))(OwnedMove.Take(ref Local_outer_0), OwnedMove.Take(ref Local_inner_1));
     }
 }
 internal static partial class NominalProgram
@@ -361,6 +361,6 @@ internal static partial class NominalProgram
     internal static Func<long, long> Call_u0_compose_of_int_int_int(Func<long, long> Local_outer_0, Func<long, long> Local_inner_1)
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
-        return ((Func<long, long>)((long Local_value_2) => Local_outer_0(Local_inner_1(Local_value_2))));
+        return ((Func<Func<long, long>, Func<long, long>, Func<long, long>>)((Func<long, long> Local_outer_3, Func<long, long> Local_inner_4) => ((Func<long, long>)((long Local_value_2) => Local_outer_3(Local_inner_4(Local_value_2))))))(OwnedMove.Take(ref Local_outer_0), OwnedMove.Take(ref Local_inner_1));
     }
 }
