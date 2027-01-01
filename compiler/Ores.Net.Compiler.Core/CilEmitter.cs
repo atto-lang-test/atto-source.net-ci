@@ -842,7 +842,7 @@ public static class CilEmitter
 
             foreach (var op in caller.Blocks.SelectMany(b => b.Instructions))
             {
-                if (op.Opcode is not (CfgOpcode.Call or CfgOpcode.TrapCall)) continue;
+                if (op.Opcode is not (CfgOpcode.Call or CfgOpcode.CallVoid or CfgOpcode.TrapCall)) continue;
                 if (op.Target is null || op.Arguments is null ||
                     !positions.TryGetValue(op.Target, out int targetIndex) ||
                     !handles.ContainsKey(op.Target) ||
@@ -850,7 +850,8 @@ public static class CilEmitter
                     (index != 0 && targetIndex >= index))
                     throw new FormatException("Unlinked or cyclic CFG static call");
                 var callee = methods[targetIndex];
-                if (op.Type != callee.ResultType ||
+                var returned = op.Opcode == CfgOpcode.CallVoid ? IrValueType.Void : op.Type;
+                if (returned != callee.ResultType ||
                     op.Arguments.Count != callee.Parameters.Count)
                     throw new FormatException("CFG MethodDef call signature mismatch");
                 for (int argument = 0; argument < op.Arguments.Count; argument++)
