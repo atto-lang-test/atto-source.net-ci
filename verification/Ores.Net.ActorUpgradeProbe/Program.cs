@@ -130,20 +130,18 @@ internal sealed class App : IAsyncDisposable
 
     private App(Process process, Socket listener, string path) { _process = process; _listener = listener; _path = path; }
 
-    private static ProcessStartInfo Command(params string[] arguments)
-    {
-        var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        // `dotnet probe.dll` and the program's own launcher both work.
-        if (Path.GetFileNameWithoutExtension(Environment.ProcessPath!) == "dotnet") start.ArgumentList.Add(typeof(App).Assembly.Location);
-        foreach (string argument in arguments) start.ArgumentList.Add(argument);
-        return start;
-    }
+    /// <summary>This program with other arguments. `dotnet probe.dll` and its own launcher both work.</summary>
+    internal static string[] Self(params string[] arguments) =>
+        [Environment.ProcessPath!, .. Path.GetFileNameWithoutExtension(Environment.ProcessPath!) == "dotnet" ? new[] { typeof(App).Assembly.Location } : [], .. arguments];
+
+    private static ProcessStartInfo Command(params string[] words) =>
+        new(words[0], words[1..]) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
 
     /// <summary>What a program says that does not start with this control socket.</summary>
     internal static async Task<string> FailedStart(string program, string control, string? store = null)
     {
         string unused = Path.Combine(Path.GetTempPath(), "atto-none");
-        using Process process = Process.Start(Command(["child", program, unused, control, "0", .. store is null ? [] : new[] { store, "1000" }]))!;
+        using Process process = Process.Start(Command(Self(["child", program, unused, control, "0", .. store is null ? [] : new[] { store, "1000" }])))!;
         Task<string> output = process.StandardOutput.ReadToEndAsync(), errors = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
         if (process.ExitCode == 0 || await output != "") throw new Failed($"started with {control}: {await output}");
@@ -153,14 +151,15 @@ internal sealed class App : IAsyncDisposable
     internal int Id => _process.Id;
     internal async Task Kill() { _process.Kill(); await _process.WaitForExitAsync(); }
 
-    internal static async Task<App> StartAsync(string program, string? control = null, int drain = 0, string? store = null, int confirm = 0)
+    /// <param name="under">A command that runs the program and keeps its process.</param>
+    internal static async Task<App> StartAsync(string program, string? control = null, int drain = 0, string? store = null, int confirm = 0, string[]? under = null)
     {
         string path = Path.Combine(Path.GetTempPath(), "atto-" + Guid.NewGuid().ToString("N")[..12]);
         var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         listener.Bind(new UnixDomainSocketEndPoint(path));
         listener.Listen(1);
         string[] deploy = control is null ? [] : [control, drain.ToString(), .. store is null ? [] : new[] { store, confirm.ToString() }];
-        var app = new App(Process.Start(Command(["child", program, path, .. deploy]))!, listener, path);
+        var app = new App(Process.Start(Command([.. under ?? [], .. Self(["child", program, path, .. deploy])]))!, listener, path);
         app._process.OutputDataReceived += (_, line) => app.Add(app._lines, line.Data);
         app._process.ErrorDataReceived += (_, line) => app.Add(app._errors, line.Data);
         app._process.BeginOutputReadLine();

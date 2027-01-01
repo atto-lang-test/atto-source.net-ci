@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Compile several versions of the programs in
 # verification/fixtures/general-actor-upgrade-v1 and switch live actors between them.
+# Uses the real atto-deploy if ATTO_DEPLOY names it. If ATTO_DEPLOY_CRASH names atto-deploy-crash, every
+# moment at which the process or the power can fail while the store is written is tested as well.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="${1:-$(mktemp -d)}"
