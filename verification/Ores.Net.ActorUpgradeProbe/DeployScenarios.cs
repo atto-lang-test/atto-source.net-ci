@@ -45,11 +45,11 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
     internal string Image(string name) => image(name);
     internal string Digests(string name) => Digest(image(name));
 
-    internal static async Task<Operator> StartAsync(string program, Func<string, string> image, int drain = 30000, string? store = null, int confirm = 0)
+    internal static async Task<Operator> StartAsync(string program, Func<string, string> image, int drain = 30000, string? store = null, int confirm = 0, string[]? under = null)
     {
         // A socket path may have 103 bytes, and its directory must be private.
         string socket = Path.Combine(Directory.CreateTempSubdirectory("atto-dep-").FullName, "ctl");
-        return new Operator(await App.StartAsync(image(program), socket, drain, store, confirm), socket, image);
+        return new Operator(await App.StartAsync(image(program), socket, drain, store, confirm, under), socket, image);
     }
 
     public async ValueTask DisposeAsync()
@@ -243,8 +243,87 @@ internal static class DeployScenarios
     private static string[] Stored(string store, string extension) => [.. Directory.GetFiles(store, "*" + extension).Select(path => Path.GetFileNameWithoutExtension(path)!).Order(StringComparer.Ordinal)];
     private static void Kept(string store, params string[] digests) => Same(string.Join(' ', Stored(store, ".image")), string.Join(' ', digests.Order(StringComparer.Ordinal)), "stored images");
 
+    /// <summary>atto-deploy-crash of atto-deploy.rs. Without it, no crash between two writes to the store is tested.</summary>
+    internal static readonly string? Crash = Environment.GetEnvironmentVariable("ATTO_DEPLOY_CRASH") is { Length: > 0 } path ? path : null;
+
+    private static void CopyStore(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (string path in Directory.GetFiles(from)) File.Copy(path, Path.Combine(to, Path.GetFileName(path)));
+    }
+
+    /// <summary>Every moment at which the process or the power can fail while the store is written.
+    /// After each of them a new process must run the version that the last reply promised.</summary>
+    private static async Task Crashes(Operator other, string crash)
+    {
+        string work = Directory.CreateTempSubdirectory("atto-crash-").FullName, store = Path.Combine(work, "store");
+        if (!OperatingSystem.IsWindows()) Directory.CreateDirectory(store, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string second = other.Digests("crew-v2"), third = other.Digests("crew-v3");
+        int lives = 0, states = 0;
+
+        async Task<(int Code, string Output, string Errors)> Check(int life, string program, params string[] options)
+        {
+            string At(string name) => Path.Combine(work, name + life);
+            var start = new ProcessStartInfo(crash, ["check", "--before", At("before"), "--trace", At("trace"), "--after", At("after"), "--cohort", "Worker", "--jobs", "4", .. options,
+                "--", .. App.Self("child", other.Image(program), "/none", "{socket}", "30000", "{store}", "600000")]) { RedirectStandardOutput = true, RedirectStandardError = true };
+            using Process run = Process.Start(start)!;
+            Task<string> output = run.StandardOutput.ReadToEndAsync(), errors = run.StandardError.ReadToEndAsync();
+            await run.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(300));
+            return (run.ExitCode, await output, await errors);
+        }
+        async Task Life(string program, string stable, Func<Operator, Task> body)
+        {
+            int life = ++lives;
+            CopyStore(store, Path.Combine(work, "before" + life));
+            await using (Operator app = await Operator.StartAsync(program, other.Image, store: store, confirm: 50, under: [crash, "record", "--store", store, "--trace", Path.Combine(work, "trace" + life), "--"]))
+            {
+                Same((await app.Inspect())["stable"], stable, "life " + life);
+                await body(app);
+                await app.App.Kill();
+            }
+            CopyStore(store, Path.Combine(work, "after" + life));
+            var (code, output, errors) = await Check(life, program);
+            Same(code, 0, $"life {life}\n{output}{errors}");
+            states += int.Parse(Regex.Match(output, "states\t([0-9]+)").Groups[1].Value);
+        }
+        try
+        {
+            await Life("crew", "host", async app =>
+            {
+                await Replace(app, "crew-v2");
+                await Replace(app, "crew-v3");
+                await Replace(app, "crew-v2");
+                await app.Stage(0, "crew-v3"); // never promoted
+                await app.Worker(0, "abort");
+                Same((await app.Inspect())["after_restart"], second, "promoted");
+            });
+            // The check can fail: it sees when the first image had not been flushed.
+            var (code, _, errors) = await Check(1, "crew", "--ignore-flush", "2");
+            Same((code, errors.Contains("LOST", StringComparison.Ordinal)), (1, true), "without a flush\n" + errors);
+            // On a stored version, with what a crash left behind.
+            File.WriteAllText(Path.Combine(store, "+record"), "cut");
+            File.WriteAllText(Path.Combine(store, "+image"), "cut");
+            await Life("crew", second, async app =>
+            {
+                await app.Until("the start is not confirmed", async () => !(await app.Inspect()).ContainsKey("unconfirmed_starts"));
+                await Replace(app, "crew-v3");
+                Same((await app.Inspect())["after_restart"], third, "promoted");
+            });
+            // An ordinary release.
+            await Life("crew-v3", "host", async app =>
+            {
+                await Replace(app, "crew-v2");
+                Same((await app.Inspect())["after_restart"], second, "promoted");
+            });
+            if (states < 40) throw new Failed($"only {states} states");
+        }
+        finally { Directory.Delete(work, recursive: true); }
+        await other.App.Finish();
+    }
+
     internal static readonly (string Name, string Program, int Drain, Func<Operator, Task> Run)[] Each =
     [
+        .. Crash is null ? [] : new (string, string, int, Func<Operator, Task>)[] { ("no crash while the store is written loses a version", "crew", 30000, other => Crashes(other, Crash)) },
         ("promoted versions survive a restart", "crew", 30000, other => WithStore(async (store, start) =>
         {
             const int soon = 50;
