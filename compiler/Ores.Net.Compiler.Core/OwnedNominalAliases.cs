@@ -79,7 +79,7 @@ public static partial class OresStructuredParser
             {
                 SwitchScope(scope, aliases[(scope, name)] - 2);
                 string canonical = scope.Canonical(name);
-                if (classes.ContainsKey(canonical) || enums.ContainsKey(canonical) || templates.ContainsKey(canonical) ||
+                if (classes.ContainsKey(canonical) || errorClasses.ContainsKey(canonical) || enums.ContainsKey(canonical) || templates.ContainsKey(canonical) ||
                     localActors.ContainsKey(canonical)) throw Error("DUPLICATE", "type name " + name);
                 TryReadAlias(out NominalType type);
                 if (type.Name != "Union") ValidateType(type);

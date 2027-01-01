@@ -372,6 +372,9 @@ public static partial class OresStructuredParser
             return word;
         }
 
+        // `assert.true`: a function of a module can have one of these two names.
+        private string MemberName() => Take("true") ? "true" : Take("false") ? "false" : Name();
+
         private NominalType ReadType()
         {
             NominalType type = ReadSingleType();
@@ -489,6 +492,7 @@ public static partial class OresStructuredParser
             { Name: "String", Argument: null } => "string",
             { Function: true } => FunctionTypeCode(type),
             { Name: "Error", Argument: null } => "Ores.Net.Runtime.GuestError",
+            _ when IsErrorClass(type) => "Ores.Net.Runtime.GuestError",
             { Name: "IoError", Argument: null } => "Ores.Net.Runtime.Http.SourceIoError",
             { Name: "RequestError" } => "SourceRequestError",
             { Name: "$SendAck" } => "SourceSendAck",
@@ -597,6 +601,13 @@ public static partial class OresStructuredParser
                 if (type.Result) ValidateType(type.Error!);
                 return;
             }
+            if (IsErrorClass(type))
+            {
+                ErrorClass error = errorClasses[type.Name];
+                if (error.Scope != currentScope && !error.Public && !FromTypeArgument(type))
+                    throw Error("VISIBILITY", "private imported error class " + error.Name);
+                return;
+            }
             NominalType nominal = type.Shared ? type.Argument! : type;
             if (nominal.Argument is not null || !classes.TryGetValue(nominal.Name, out Class? declaration))
                 throw Error("TYPE", "unknown nominal type " + nominal.Name);
@@ -698,8 +709,9 @@ public static partial class OresStructuredParser
             Expect("class");
             string name = currentScope.Canonical(Name());
             if (IsTemplate(name, TemplateKind.Class)) { SkipTypeDeclaration(name); return; }
+            if (TryReadErrorClass(name, isPublic)) return;
             var owner = new Class(name, currentScope.Unit.Identity, isPublic);
-            if (!classes.TryAdd(name, owner)) throw Error("DUPLICATE", "class " + name);
+            if (errorClasses.ContainsKey(name) || !classes.TryAdd(name, owner)) throw Error("DUPLICATE", "class " + name);
             ReadClassBody(owner);
         }
 
@@ -759,7 +771,7 @@ public static partial class OresStructuredParser
             string name;
             if (constructor) { Expect("constructor"); name = "constructor"; }
             else if (named is not null) name = named;
-            else name = owner is not null && Take("set") ? "set" : Name();
+            else name = owner is not null && Take("set") ? "set" : owner is null && currentScope.ModuleName is not null ? MemberName() : Name();
             if (Current.Text == "<")
                 return ReadLifetimeSelector(name, owner, isPublic, routine, constructor, staticMethod, suspend,
                     actorKey, signatureOnly);
@@ -1152,6 +1164,7 @@ public static partial class OresStructuredParser
             FinishMailActors();
             CheckAliases();
             InferReceivers();
+            ValidateErrorClasses();
             foreach (Class owner in classes.Values.ToArray()) ValidateClass(owner);
             ValidateNominalFieldDefaults();
             declarationsRead = true;
@@ -2417,7 +2430,7 @@ public static partial class OresStructuredParser
             string name;
             if (Current.Text is "int" or "bool" or "String" or "string" or "Shared" or "Array" or "Option" or "Result" or
                 "Future" or "TaskFuture" or "ActorRef" or "ActorTargets" or "ActorTargetsBuilder" or "ActorSlot" or "RequestError" or "Channel" or "HttpExchange" or "HttpHandler" or "HttpServer" or "HttpResponse" or "IoError" or "Error" or "SelectPlan" or "SelectResult" or "TryWriteResult" or "Bytes" or "NioListener" or "NioConnection" or "NioReader" or "NioWriter" ||
-                classes.ContainsKey(currentScope.Canonical(Current.Text)) || FindEnum(Current.Text) is not null ||
+                classes.ContainsKey(currentScope.Canonical(Current.Text)) || errorClasses.ContainsKey(currentScope.Canonical(Current.Text)) || FindEnum(Current.Text) is not null ||
                 Current.Text == "DeliveryReport" && usesTargets || AtFunctionType() || typeArguments?.ContainsKey(Current.Text) == true ||
                 templates.ContainsKey(currentScope.Canonical(Current.Text)) ||
                 aliases.ContainsKey((currentScope, Current.Text)) && tokens[index + 1].Text is not ("=" or ":" or "as") ||
@@ -2963,13 +2976,7 @@ public static partial class OresStructuredParser
                 ValidateType(type);
                 if (borrowObserver is { } observer && !ReportTypeSupported(type))
                     observer.Unavailable("constructor type outside the ownership report profile");
-                if (type == ErrorValue)
-                {
-                    string message = Arguments([new Parameter("message", Text, ParameterMode.Value)]);
-                    return new Value(ErrorValue, Access.Owned,
-                        $"Ores.Net.Runtime.GuestResults.CreateError({message})",
-                        ReportOwner: borrowObserver?.InitializeTemporary(type, Current.Offset) ?? 0);
-                }
+                if (type == ErrorValue || IsErrorClass(type)) return NewError(type);
                 if (type.Array)
                 {
                     Expect("("); Expect(")");
@@ -3140,7 +3147,7 @@ public static partial class OresStructuredParser
                 if (imported.Import.Qualifies)
                 {
                     Expect(".");
-                    member = Name();
+                    member = MemberName();
                 }
                 if (Current.Text == "." && enums.TryGetValue(targetScope.Canonical(member), out EnumDeclaration? importedEnum))
                     return EnumLiteral(importedEnum);
@@ -3338,13 +3345,13 @@ public static partial class OresStructuredParser
                     receiver = TaggedMember(receiver, member);
                     continue;
                 }
-                if (receiver.Type == ErrorValue || receiver.Type == IoErrorValue)
+                if (receiver.Type == ErrorValue || receiver.Type == IoErrorValue || IsErrorClass(receiver.Type))
                 {
                     EnsureReadable(receiver);
                     string property = member switch
                     {
                         "message" => "Message",
-                        "name" when receiver.Type == ErrorValue => "Name",
+                        "name" when receiver.Type != IoErrorValue => "Name",
                         "code" when receiver.Type == IoErrorValue => "Code",
                         _ => throw Error("TYPE", "unsupported Error property " + member)
                     };
@@ -3810,7 +3817,7 @@ public static partial class OresStructuredParser
         private void RequireType(Value value, NominalType expected)
         {
             if (value.Type == expected) return;
-            if (Implements(value.Type, expected)) return;
+            if (Implements(value.Type, expected) || ExtendsError(value.Type, expected)) return;
             throw Error("TYPE", $"expected {DescribeType(expected)}, found {DescribeType(value.Type)}");
         }
 

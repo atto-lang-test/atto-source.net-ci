@@ -100,7 +100,7 @@ internal static class OwnedNominalGenericTests
         const string pick = "fnc pick<T>(bool first, take! T a, take! T b): T { if first do return a; fi return b; }\ndefine class Chunk as pub val int size = 1; end\n";
         Has(pick + Entry("return pick<int>(true, 1, 2) + (pick<bool>(false, true, false) ? 1 : 0);"), "Call_pick_of_int(", "Call_pick_of_bool(");
         Emit(pick + Entry("val c = pick<Chunk>(true, new Chunk(), new Chunk()); return c.size;"));
-        Reject(pick + Entry("return pick(true, 1, 2);"), "GENERIC");
+        Has(pick + Entry("return pick(true, 1, 2);"), "pick_of_int(");
         Reject(pick + Entry("return pick<int>(true, 1, false);"), "TYPE");
         Reject(pick + Entry("return pick<void>(true, 1, 2);"), "TYPE");
         // Each use may name a new instance; an endless chain is refused.

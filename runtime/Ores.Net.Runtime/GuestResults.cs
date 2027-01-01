@@ -77,6 +77,7 @@ public readonly struct GuestResultI64
 public static class GuestResults
 {
     public static GuestError CreateError(string message) => new("Error", message);
+    public static GuestError CreateError(string message, string name) => new(name, message);
     public static Exception Throw(GuestError error) => new GuestThrowSignal(error);
     public static Exception Panic(GuestError error) => new GuestPanicSignal(error);
     public static Exception Raise(GuestError error) => new GuestRaiseSignal(error);

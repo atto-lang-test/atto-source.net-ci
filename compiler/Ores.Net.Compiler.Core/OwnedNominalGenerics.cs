@@ -11,6 +11,8 @@ public static partial class OresStructuredParser
         /// <summary>A generic declaration. <c>Body</c> is the token after its type parameters.</summary>
         private sealed record Template(TemplateKind Kind, SourceScope Scope, int Body, string[] Parameters, bool Public, bool Suspend = false)
         {
+            /// <summary>The parameters written `T: Eq`, whose values can be compared.</summary>
+            internal required HashSet<string> Comparable { get; init; }
             /// <summary>Methods written outside a generic class: `mtd (mut self: Box&lt;T&gt;) name`, after `mtd`.</summary>
             internal List<(SourceScope Scope, int At, bool Public, bool Suspend)> Methods { get; } = [];
         }
@@ -53,8 +55,8 @@ public static partial class OresStructuredParser
                     }
                     index = at + 1;
                     string name = currentScope.Canonical(Name());
-                    if (!TryReadTypeParameters(out string[] parameters)) continue;
-                    if (!templates.TryAdd(name, new Template(kind, scope, index, parameters, isPublic, suspend)))
+                    if (!TryReadTypeParameters(out string[] parameters, out HashSet<string> comparable)) continue;
+                    if (!templates.TryAdd(name, new Template(kind, scope, index, parameters, isPublic, suspend) { Comparable = comparable }))
                         throw Error("DUPLICATE", "generic declaration " + name);
                 }
             }
@@ -75,9 +77,10 @@ public static partial class OresStructuredParser
             }
         }
 
-        // `<T, U>`. A lifetime binder among them belongs to another feature.
-        private bool TryReadTypeParameters(out string[] parameters)
+        // `<T, U: Eq>`. A lifetime binder among them belongs to another feature.
+        private bool TryReadTypeParameters(out string[] parameters, out HashSet<string> comparable)
         {
+            comparable = new HashSet<string>(StringComparer.Ordinal);
             var names = new List<string>();
             parameters = [];
             Expect("<");
@@ -87,6 +90,9 @@ public static partial class OresStructuredParser
                 string parameter = Name();
                 if (names.Contains(parameter)) throw Error("DUPLICATE", "type parameter " + parameter);
                 names.Add(parameter);
+                if (!Take(":")) continue;
+                if (!Take("Eq")) throw Error("GENERIC", "Eq is the only limit a type parameter can have here, not " + Current.Text);
+                comparable.Add(parameter);
             } while (Take(","));
             Expect(">");
             parameters = [.. names];
@@ -127,6 +133,7 @@ public static partial class OresStructuredParser
         // `<int, String>` after the name, and the name of the instance.
         private (string Key, Dictionary<string, NominalType> Arguments) ReadTypeArguments(string name, Template template)
         {
+            if (template.Kind == TemplateKind.Function && Current.Text == "(") return InstanceOf(name, template, InferTypeArguments(name, template));
             if (Current.Text != "<")
                 throw Error("GENERIC", $"{PlainName(name)} needs its type arguments, as in {PlainName(name)}<{string.Join(", ", template.Parameters)}>");
             Expect("<");
@@ -135,8 +142,17 @@ public static partial class OresStructuredParser
             Expect(">");
             if (arguments.Count != template.Parameters.Length)
                 throw Error("TYPE", $"{PlainName(name)} takes {template.Parameters.Length} type arguments");
-            foreach (NominalType argument in arguments)
+            return InstanceOf(name, template, arguments);
+        }
+
+        private (string Key, Dictionary<string, NominalType> Arguments) InstanceOf(string name, Template template, IReadOnlyList<NominalType> arguments)
+        {
+            foreach (var (parameter, argument) in template.Parameters.Zip(arguments))
+            {
                 if (argument.Void) throw Error("TYPE", "void cannot be a type argument");
+                if (template.Comparable.Contains(parameter) && !argument.Scalar && !argument.Enum)
+                    throw Error("EQUALITY", $"{PlainName(name)} compares {parameter}, and {DescribeType(argument)} has no equality");
+            }
             return ("_of" + string.Concat(arguments.Select(argument => "_" + IdentifierPart(DescribeType(argument)))),
                 template.Parameters.Zip(arguments).ToDictionary(pair => pair.First, pair => pair.Second, StringComparer.Ordinal));
         }
@@ -197,7 +213,7 @@ public static partial class OresStructuredParser
             bool first = Take("self");
             if (first) { Expect(":"); mutable |= Take("mut"); }
             Name();
-            if (Current.Text != "<" || !TryReadTypeParameters(out parameters)) throw Error("GENERIC", "a method of a generic class names its type parameters");
+            if (Current.Text != "<" || !TryReadTypeParameters(out parameters, out _)) throw Error("GENERIC", "a method of a generic class names its type parameters");
             if (!first) { mutable |= Take("mut"); Expect("self"); }
             Expect(")");
             after = index;
