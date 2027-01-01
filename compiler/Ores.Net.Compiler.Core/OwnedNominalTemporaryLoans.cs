@@ -17,12 +17,13 @@ public static partial class OresStructuredParser
 
         private bool HasManagedTemporaryStorage(NominalType type, HashSet<NominalType> path)
         {
-            if (type.Copy || type.Void || type.Function || type == BytesType || type.Inverted) return true;
+            if (type.Copy || type.Void || type.Function || type == BytesType || type == ErrorValue || type.Inverted) return true;
             if (!path.Add(type)) return false;
             try
             {
-                // Closed CLR storage: no socket, provider lease, Future or
-                // opaque external destructor may escape temporary cleanup.
+                // The task scope, not the receipt, ends what a Future waits for.
+                if (type.Name == "Future") return HasManagedTemporaryStorage(type.Argument!, path);
+                // Closed CLR storage: no socket, provider lease or opaque external destructor may escape temporary cleanup.
                 // SourceBytes owns a bounded managed byte array; provider
                 // operations synchronously check/copy its contents.
                 // SharedIdentity is a managed, immutable wrapper. Its frozen

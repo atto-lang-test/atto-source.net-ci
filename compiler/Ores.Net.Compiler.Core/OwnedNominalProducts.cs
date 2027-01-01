@@ -35,6 +35,8 @@ public static partial class OresStructuredParser
         // Whether the brackets that were just opened hold more than one element.
         private bool AtTupleElements()
         {
+            // `(try writech ch, value)` is one write in brackets.
+            if (Current.Text == "writech" || Current.Text is "try" or "nb" or "nb!" && tokens[index + 1].Text == "writech") return false;
             for (int at = index, nested = 0; tokens[at].Text.Length != 0; at++)
             {
                 if (TypeListEnd(tokens, at, signature: false) is > 0 and int types) { at = types; continue; }
