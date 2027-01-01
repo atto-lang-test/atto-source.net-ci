@@ -167,8 +167,7 @@ internal sealed class ActorQuicOperation : IAsyncDisposable
                 _stopping = true;
                 // Cancellation callbacks must run outside actor carriers.
                 // Keep the task as part of the physical retirement barrier.
-                _cancellation = Task.Run(async () =>
-                    await _cancel.CancelAsync().ConfigureAwait(false));
+                _cancellation = _cancel.CancelAsync();
             }
         }
         ScheduleCleanup();
@@ -184,8 +183,12 @@ internal sealed class ActorQuicOperation : IAsyncDisposable
             resource = _resource;
         }
         // Managed background control work only; this is not a hard-RT API.
-        _ = Task.Run(async () =>
+        _ = Retire();
+
+        async Task Retire()
         {
+            // Leave the caller, which may be an actor carrier holding its gate.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             Exception? failure = null;
             try { await _cancellation.ConfigureAwait(false); }
             catch (Exception error) { failure = error; }
@@ -204,7 +207,7 @@ internal sealed class ActorQuicOperation : IAsyncDisposable
                 if (failure is null) _completed.TrySetResult(true);
                 else _completed.TrySetException(failure);
             }
-        });
+        }
     }
 
     public ValueTask DisposeAsync()
