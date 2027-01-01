@@ -134,6 +134,11 @@ public static partial class OresStructuredParser
             first.Parameters.Select(parameter => (parameter.Type, parameter.Mode))
                 .SequenceEqual(second.Parameters.Select(parameter => (parameter.Type, parameter.Mode)));
 
+        private static bool Conforms(Method candidate, Method required) => candidate.Result == required.Result &&
+            candidate.MutableReceiver == required.MutableReceiver &&
+            candidate.Parameters.Count == required.Parameters.Count &&
+            candidate.Parameters.Zip(required.Parameters).All(pair => pair.First.Implements(pair.Second));
+
         private void ValidateInterface(Class owner)
         {
             foreach (NominalType parent in owner.Interfaces)

@@ -151,7 +151,7 @@ public static partial class OresStructuredParser
             borrowObserver?.Unavailable("function value requires its call graph");
             if (target.Suspend || target.Routine || parksForOutput.Contains(target) || target.NamedLifetime is not null || target.FieldLoan is not null ||
                 target.Parameters.Any(parameter => parameter.Mode is not (ParameterMode.Value or ParameterMode.Borrow)))
-                throw Error("FUNCTION", $"{target.Name} cannot be used as a value: it suspends, or has a take! or mut parameter");
+                throw Error("FUNCTION", $"{target.Name} cannot be used as a value: it suspends, or keeps or writes a parameter");
             NominalType type = FunctionType(target.Result, [.. target.Parameters.Select(parameter => parameter.Type)]);
             return new Value(type, Access.Value, $"new {FunctionTypeCode(type)}(NominalProgram.{CallableCode(target)})");
         }
