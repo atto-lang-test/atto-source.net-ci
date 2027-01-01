@@ -37,6 +37,7 @@
     <Content Include="../fixtures/owned-generics-v1/*" LinkBase="owned-generics-v1" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../fixtures/owned-inverted-v1/*" LinkBase="owned-inverted-v1" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../fixtures/actor-upgrade-v1/*" LinkBase="actor-upgrade-v1" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../fixtures/event-sourced-actor-v1/*" LinkBase="event-sourced-actor-v1" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../fixtures/actor-migration-v1/**/*" LinkBase="actor-migration-v1" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="GeneratedOverflowCounterActor.g.cs" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../elm-composition-rejections.json" Link="elm-composition-rejections.json"

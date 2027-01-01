@@ -1,0 +1,77 @@
+using System.Text.Json;
+using Ores.Net.Compiler;
+
+/// <summary>
+/// Which event-sourced actors are accepted, and what is stored about them. Running them needs
+/// the C++ runtime: see .github/workflows/event-sourced-actors.yml.
+/// </summary>
+internal static class EventSourcedActorTests
+{
+    // The other compilers' lexer has no hex integers and no line breaks inside strings, so these are refused.
+    private static readonly string[] OnlyInJava = ["i_hex", "t_multi"];
+
+    private static string? Refusal(string source)
+    {
+        try { _ = EventSourcedActorEmitter.EmitCSharp(EventSourcedActor.Parse(source)); }
+        catch (FormatException refused) { return refused.Message; }
+        return null;
+    }
+
+    public static void Run()
+    {
+        var root = Path.Combine(AppContext.BaseDirectory, "event-sourced-actor-v1");
+        string Fixture(string name) => File.ReadAllText(Path.Combine(root, name));
+
+        int accepted = 0, refused = 0;
+        using var programs = JsonDocument.Parse(Fixture("syntax.json"));
+        foreach (var program in programs.RootElement.EnumerateArray())
+        {
+            var (name, source) = (program.GetProperty("name").GetString()!, program.GetProperty("source").GetString()!);
+            // Most of these programs are older than the rule that the file names its namespace.
+            var refusal = Refusal(source.StartsWith("use ", StringComparison.Ordinal) ? source : "use namespace demo;\n" + source);
+            if (refusal is null != (program.GetProperty("java").GetBoolean() && !OnlyInJava.Contains(name)))
+                throw new Exception($"event-sourced actor {name}: {refusal ?? "accepted"}");
+            if (refusal is not null && !refusal.StartsWith("E_EVENT_SOURCED_ACTOR: ", StringComparison.Ordinal) && !refusal.StartsWith("E_CONST_OVERFLOW: ", StringComparison.Ordinal))
+                throw new Exception($"event-sourced actor {name}: no error code in '{refusal}'");
+            if (refusal is null) accepted++; else refused++;
+        }
+        if (accepted < 100 || refused < 100) throw new Exception("event-sourced actors: programs are missing");
+
+        // Stored data names these types and rules. If this fails, existing actors are at risk.
+        var bank = EventSourcedActor.Parse(Fixture("publishing_account.atto"));
+        Equal(bank.StoredType, "BankAccount.account");
+        Equal(bank.Types[bank.State].Text, "record\nbalance:int,owner:string\n");
+        Equal(bank.Types[bank.Event].Text, "enum\nOpened{owner:string}\nDeposited{amount:int}\nWithdrawn{amount:int}\n");
+        Equal(Convert.ToHexStringLower(EventSourcedActorEmitter.ReplayRules(bank)), "58c7d3ae3b503f1d80c30279acf14a603888cd6204fd3d9dae3b9145622e3e17");
+
+        const string counter = """
+            use namespace demo.count;
+            define enum Ev { Added { amount: int } }
+            define durable actor Counter implements EventSourced<int, int, Ev> as
+              state { let int total = 0; }
+              pure decide(int total, int change): Result<Array<Ev>, string> { return Ok([Ev.Added({ amount: change })]); }
+              pure apply_event(int total, Ev event): int { return match event over on Ev.Added { amount } -> total + amount; end; }
+            end
+            """;
+        string Rules(string source) => Convert.ToHexString(EventSourcedActorEmitter.ReplayRules(EventSourcedActor.Parse(source)));
+        // Only what replay depends on changes the rules.
+        Equal(Rules(counter.Replace("total", "sum", StringComparison.Ordinal).Replace("change", "by", StringComparison.Ordinal)), Rules(counter));
+        Equal(Rules(counter.Replace("[Ev.Added({ amount: change })]", "[]", StringComparison.Ordinal)), Rules(counter));
+        foreach (var (from, to) in new[] { ("total + amount", "amount + total"), ("total = 0", "total = 1"), ("{ amount: int }", "{ amount: int }, Other"), ("Added", "Put") })
+        {
+            var changed = counter.Replace(from, to, StringComparison.Ordinal);
+            if (to.EndsWith("Other", StringComparison.Ordinal)) changed = changed.Replace("amount;", "amount; default -> 0;", StringComparison.Ordinal);
+            if (Rules(changed) == Rules(counter)) throw new Exception($"event-sourced actors: the rules ignore '{to}'");
+        }
+        // Names that mean something in C#, and text that C# writes differently.
+        foreach (var name in new[] { "int32_", "class", "Cell", "Add", "failed", "namespace" })
+            if (!EventSourcedActorEmitter.EmitCSharp(EventSourcedActor.Parse(counter.Replace("Counter", name, StringComparison.Ordinal))).Contains($"class EventSourced_{name}\n", StringComparison.Ordinal))
+                throw new Exception($"event-sourced actors: the class of {name} has another name");
+        Console.WriteLine($"PASS EventSourcedActorTests accepted={accepted} refused={refused}");
+    }
+
+    private static void Equal(string found, string expected)
+    {
+        if (found != expected) throw new Exception($"event-sourced actors: expected '{expected}', found '{found}'");
+    }
+}

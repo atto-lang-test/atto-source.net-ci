@@ -63,6 +63,26 @@ if (args.Length > 0 && args[0] == "emit-finite-ontology-v1")
     }
 }
 
+// Event-sourced durable actors. scripts/build-event-sourced-actor.sh compiles the output.
+if (args.Length > 0 && args[0] == "emit-event-sourced-actor-v1")
+{
+    try
+    {
+        if (args.Length != 6 || args[2] != "--out" || args[4] != "--program" || Path.GetExtension(args[1]) != ".atto" ||
+            Path.GetExtension(args[3]) != ".cs" || Path.GetExtension(args[5]) != ".c")
+            throw new FormatException("usage: oresnet emit-event-sourced-actor-v1 ACTOR.atto --out Actor.cs --program program.c");
+        var actor = EventSourcedActor.Parse(ReadBoundedSource(args[1], rejectBom: true));
+        WriteAtomicSource(args[3], EventSourcedActorEmitter.EmitCSharp(actor));
+        WriteAtomicSource(args[5], EventSourcedActorEmitter.EmitProgram(actor));
+        return 0;
+    }
+    catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Console.Error.WriteLine("oresnet: " + ex.Message);
+        return 1;
+    }
+}
+
 // Explicit bounded Array source emission; no default-mode fallback.
 if (args.Length > 0 && args[0] == "emit-growing-array-host-backed-v1")
 {

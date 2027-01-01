@@ -30,6 +30,11 @@ if (args.Length == 2 && args[0] == "--electrical-dimensions-cil")
     return;
 }
 
+if (args is ["--event-sourced-actors"])
+{
+    EventSourcedActorTests.Run();
+    return;
+}
 if (args is ["--durable-keyed-actors"])
 {
     AttoDurableKeyedActorsChecks.Run();
@@ -995,6 +1000,7 @@ SuiteLedger.Run("ActorCodeRouteV1Tests.Run", () => ActorCodeRouteV1Tests.Run());
 SuiteLedger.Run("ActorGenerationSourceEmitterTests.Run", () => ActorGenerationSourceEmitterTests.Run()); // hot upgrade between .atto versions linked ahead of time
 SuiteLedger.Run("ActorScalarSourceTests.Run", () => ActorScalarSourceTests.Run()); // migration blocks on the .atto files every backend shares
 SuiteLedger.Run("ActorUpgradeCheckV1Tests.Run", () => ActorUpgradeCheckV1Tests.Run()); // build-time upgrade verdict equals the live one (atto-cbc21 HU02)
+SuiteLedger.Run("EventSourcedActorTests.Run", () => EventSourcedActorTests.Run()); // the same programs as Java, Rust and Cranelift; running them needs the C++ runtime
 SuiteLedger.Run("ActorSealedStateTests.Run", () => ActorSealedStateTests.Run()); // every actor uses handle_state, serial ones included
 SuiteLedger.Run("AttoKeyedActorShardsV1Tests.Run", () => AttoKeyedActorShardsV1Tests.Run()); // one actor per key; shards move with state and unread mail
 SuiteLedger.Run("AttoDurableKeyedActorsChecks.Run", () => AttoDurableKeyedActorsChecks.Run()); // the same over SQLite: state survives the owning process
