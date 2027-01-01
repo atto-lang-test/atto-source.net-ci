@@ -83,12 +83,11 @@ public sealed class AttoDurableActorRuntimeV1 : IAsyncDisposable
 
         internal override bool SameAs(AttoDurableCodeV1 other) => other is DurableCode { Version: var version } && ReferenceEquals(Version, version);
 
-        internal override string? SwitchProblem(AttoDurableCodeV1 to)
-        {
-            if (to is not DurableCode next) return "it is another kind of actor";
-            if (!_types.SetEquals(next._types)) return "it receives other messages";
-            return Reasons(Version.RefusalsTo(next.Version));
-        }
+        internal override string? MessageProblem(AttoDurableCodeV1 to) => to is not DurableCode next ? "it is another kind of actor"
+            : _types.SetEquals(next._types) ? null : "it receives other messages";
+
+        internal override string? SwitchProblem(AttoDurableCodeV1 to) =>
+            MessageProblem(to) ?? Reasons(Version.RefusalsTo(((DurableCode)to).Version));
 
         internal override string? MailProblem(object mail)
         {
