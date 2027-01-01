@@ -11,7 +11,7 @@ public interface IAttoDeployTargetV1
 {
     /// <summary>Loads exactly the bytes with this lower-case hexadecimal
     /// SHA-256. The result is the target's own handle: the endpoint only
-    /// compares it and passes it back. Runs off the carriers. Throws
+    /// compares it and passes it back. Must not block its caller. Throws
     /// InvalidDataException, or any other exception, if the file is unusable.</summary>
     Task<object> LoadAsync(string path, string sha256);
 

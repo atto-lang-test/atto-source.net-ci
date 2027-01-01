@@ -307,7 +307,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             if (entry.Target.State().Epoch != epoch) return Nothing(AttoDeployRouteV1.StaleEpoch);
         }
         object image;
-        try { image = await Task.Run(() => entry.Target.LoadAsync(path, sha256)); }
+        try { image = await entry.Target.LoadAsync(path, sha256); }
         catch (Exception failure)
         {
             return Nothing(failure is OutOfMemoryException ? AttoDeployRouteV1.ResourceLimit : AttoDeployRouteV1.InvalidArtifact, failure.Message);
