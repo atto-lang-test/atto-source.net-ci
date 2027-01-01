@@ -585,7 +585,7 @@ public static partial class OresStructuredParser
         }
 
         // `match value over on A -> expression, ... end`, after `match`.
-        private Value ReadMatchExpression()
+        private Value ReadMatchExpression(bool returned)
         {
             borrowObserver?.Unavailable("match ownership requires its typed arm graph");
             NominalType? result = expectedExpression;
@@ -606,6 +606,7 @@ public static partial class OresStructuredParser
                 Restore(before);
                 scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
                 string condition = MatchPattern(subject.Type, local, coverage);
+                if (returned) returnedAt = index;
                 Value value = Expression(expected: result);
                 RequireRetainableValue(value);
                 result ??= value.Type;
@@ -629,7 +630,7 @@ public static partial class OresStructuredParser
         }
 
         // `if a then x elif b then y else z fi` as a value.
-        private Value ReadConditionalValue(bool negated = false)
+        private Value ReadConditionalValue(bool negated = false, bool returned = false)
         {
             borrowObserver?.Unavailable("conditional expression requires typed result ownership join");
             NominalType? result = expectedExpression;
@@ -638,14 +639,16 @@ public static partial class OresStructuredParser
             Expect("then");
             conditionalDepth++;
             var before = LiveBindings();
+            if (returned) returnedAt = index;
             Value yes = Expression(expected: result);
             var after = LiveBindings();
             Restore(before);
             Value no;
-            if (Take("elif")) no = ReadConditionalValue();
+            if (Take("elif")) no = ReadConditionalValue(returned: returned);
             else
             {
                 if (!Take("else")) throw Error("TYPE", "an if value needs an else part");
+                if (returned) returnedAt = index;
                 no = Expression(expected: result ?? yes.Type);
                 Expect("fi");
             }

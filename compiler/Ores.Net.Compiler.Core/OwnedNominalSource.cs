@@ -2196,14 +2196,9 @@ public static partial class OresStructuredParser
                     }
                     else
                     {
-                        Value result = Expression(expected: method.Result == UnknownType ? null : method.Result);
+                        Value result = ReturnOperand(method.Result == UnknownType ? null : method.Result);
                         if (method.Result == UnknownType) InferResult(result.Type);
                         RequireWholeSelf();
-                        if (result is { Type.Owned: true, Path.Length: 0, Binding.KeptByLambda: true } && !CopyableSum(result.Type))
-                            throw Error("OWNERSHIP", $"a lambda can be called again, so its body cannot return `{result.Binding.Name}`; only lend it");
-                        // `return p` gives away what the local owns, as `return take! p` does.
-                        if (result.Mode == Access.Place && result.Path.Length == 0 && result.Type == method.Result && !CopyableSum(result.Type))
-                            result = ConsumeIntrinsicReceiver(result);
                         result = CheckArgument(result, method.Result, method.Result.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
                         Expect(";");
                         Line(indentation, $"return {result.Code};");
@@ -2801,6 +2796,7 @@ public static partial class OresStructuredParser
             if (++depth > MaxDepth) throw Error("LIMIT", "expression nesting");
             NominalType? previousExpected = expectedExpression;
             expectedExpression = expected;
+            bool returned = precedence == 0 && returnedAt == index;
             try
             {
                 Value left = Prefix(argumentMode, awaitOperand);
@@ -2832,10 +2828,12 @@ public static partial class OresStructuredParser
                     RequireType(left, Bool);
                     conditionalDepth++;
                     Dictionary<Binding, BindingLiveness> before = LiveBindings();
+                    if (returned) returnedAt = index;
                     Value yes = Expression(expected: expected, argumentMode: argumentMode, awaitOperand: awaitOperand);
                     Expect(":");
                     Dictionary<Binding, BindingLiveness> afterYes = LiveBindings();
                     Restore(before);
+                    if (returned) returnedAt = index;
                     Value no = Expression(expected: expected ?? yes.Type, argumentMode: argumentMode, awaitOperand: awaitOperand);
                     RequireType(no, yes.Type);
                     if (yes.Type.Row) throw RowEscapes("a choice cannot give a stored row");
@@ -2855,10 +2853,38 @@ public static partial class OresStructuredParser
                         ReturnedReadBorrow: yes.ReturnedReadBorrow || no.ReturnedReadBorrow,
                         ExplicitOwnershipTransfer: yes.ExplicitOwnershipTransfer || no.ExplicitOwnershipTransfer);
                 }
-                return left;
+                return returned ? MoveReturned(left, expected) : left;
             }
             finally { expectedExpression = previousExpected; depth--; }
         }
+
+        // `return p` gives away what the local owns, as `return take! p` does. That also
+        // holds where p is the payload of Some, Ok or Err, or an arm of a conditional or
+        // a match, if that is what returns. This is the token where such an operand starts.
+        private int returnedAt = -1;
+        private int returnedMoves;
+
+        private Value ReturnOperand(NominalType? expected)
+        {
+            int previous = returnedAt;
+            returnedAt = index;
+            try { return Expression(expected: expected); }
+            finally { returnedAt = previous; }
+        }
+
+        private Value MoveReturned(Value value, NominalType? expected)
+        {
+            if (value.Path.Length != 0 || CopyableSum(value.Type)) return value;
+            if (value is { Type.Owned: true, Binding: { KeptByLambda: true } kept })
+                throw Error("OWNERSHIP", $"a lambda can be called again, so its body cannot return `{kept.Name}`; only lend it");
+            if (value.Mode != Access.Place || expected is not null && value.Type != expected &&
+                !Implements(value.Type, expected) && !ExtendsError(value.Type, expected)) return value;
+            returnedMoves++;
+            return ConsumeIntrinsicReceiver(value);
+        }
+
+        private bool AtReturnedEnd() =>
+            Current.Text is ";" or ")" or ":" or "," or "}" or "on" or "is" or "else" or "elif" or "fi" or "end";
 
         private string NominalOperator()
         {
@@ -3074,7 +3100,12 @@ public static partial class OresStructuredParser
                 return new Value(operand.Type, Access.Value, operand.Code);
             }
             int effectsBefore = evaluatedEffects;
-            Value checkedOperand = Postfix(Primary(argumentMode, awaitOperand));
+            int movesBefore = returnedAt == index ? returnedMoves : -1;
+            Value primary = Primary(argumentMode, awaitOperand);
+            // `return Ok(p).is_ok()` does not return the wrapped value, so it moves nothing.
+            if (movesBefore >= 0 && returnedMoves != movesBefore && !AtReturnedEnd())
+                throw Error("OWNERSHIP", "only a returned value moves without take!; this one is used first");
+            Value checkedOperand = Postfix(primary);
             while (!awaitOperand && AtEarlyReturn()) checkedOperand = Postfix(EarlyReturn(checkedOperand, effectsBefore));
             if (checkedOperand.RequiresImmediateAwait && !awaitOperand)
             {
@@ -3086,12 +3117,14 @@ public static partial class OresStructuredParser
 
         private Value Primary(ParameterMode? argumentMode, bool awaitOperand)
         {
+            bool returned = returnedAt == index;
             if (Current.Text is "Some" or "None" or "Ok" or "Err" or "spawn" or "emit" or "Channel" or "SelectPlan" or
                 "String" or "string" or "Bytes" or "network" or "Tuple" or "tuple" or "Array" or "http" or "stdio")
                 borrowObserver?.Unavailable("aggregate or hosted operation requires its complete checked ownership graph");
             if (Take("("))
             {
                 if (AtTupleElements()) return TupleConstructor();
+                if (returned) returnedAt = index;
                 // Only grouping preserves the direct await operand. Argument, trap,
                 // selection and other nested expressions check their own use.
                 Value result = Expression(expected: expectedExpression, argumentMode: argumentMode,
@@ -3104,15 +3137,15 @@ public static partial class OresStructuredParser
             if (ReadInteger(false, out string? number)) return new Value(Int, Access.Value, number!);
             if (Current.Text.StartsWith('"')) return new Value(Text, Access.Value, ReadTextLiteral());
             if (Current.Text is "Some" or "None" or "Ok" or "Err")
-                return TaggedConstructor();
+                return TaggedConstructor(returned);
             if (Take("spawn")) return ReadLocalSpawn(awaitOperand);
-            if (Take("match")) return ReadMatchExpression();
+            if (Take("match")) return ReadMatchExpression(returned);
             if (AtLambda(tokens, index)) return ReadLambda();
-            if (Take("if")) return ReadConditionalValue();
+            if (Take("if")) return ReadConditionalValue(returned: returned);
             if (Current.Text is "ifnot" or "unless" && tokens[index + 1].Text is not ("." or "," or ")" or ";"))
             {
                 index++;
-                return ReadConditionalValue(negated: true);
+                return ReadConditionalValue(negated: true, returned: returned);
             }
             if (Current.Text is "ActorTargets" or "ActorSlot" && TryReadTargetType(out NominalType targetType)) return TargetFactory(targetType);
             if (Take("emit"))
@@ -3426,7 +3459,7 @@ public static partial class OresStructuredParser
             return Call(target, TypeIdentifier(owner.Name) + ".", null);
         }
 
-        private Value TaggedConstructor()
+        private Value TaggedConstructor(bool returned)
         {
             string variant = Current.Text;
             index++;
@@ -3445,6 +3478,7 @@ public static partial class OresStructuredParser
                 _ => null
             };
             if (payload is null) throw Error("TYPE", $"constructor {variant} does not match expected tagged type");
+            if (returned) returnedAt = index + 1;
             string arguments = Arguments([new Parameter("payload", payload,
                 payload.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake)]);
             return new Value(type, Access.Owned, $"{TypeCode(type)}.{variant}({arguments})", Writable: true);
