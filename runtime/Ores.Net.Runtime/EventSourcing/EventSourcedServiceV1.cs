@@ -144,8 +144,9 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
     private readonly Queue<Request> _requests = new();
     private string? _refuses;
     private Task? _closed;
-    /// <summary>Storage was asked to do something for the first request.</summary>
-    private volatile bool _asked;
+    private bool _stopped;
+    // Whether storage has got work for the first request, and whether it is getting some now.
+    private bool _asked, _asking;
     private volatile Now _now = new(0, 0, 0, []);
 
     private protected EventSourcedAsyncActorV1(EventSourcedServiceV1 service, EventSourcedProgramV1 program, string key)
@@ -259,14 +260,14 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
             {
                 for (var more = request.Start(_actor); more != 0; more = EventSourcedNativeV1.Next(_actor))
                 {
-                    _asked = true;
-                    await _service.Work(_actor);
+                    if (AskStorage() is not { } work) return; // Stopped has answered it.
+                    await work;
                 }
                 reply = Finished();
             }
             catch (Exception)
             {
-                // The runtime has ended and takes no more work.
+                // The library refused a call. That is final for this owner.
                 Stopped();
                 return;
             }
@@ -288,6 +289,30 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Null if the runtime has ended. While this asks, Stopped leaves the first request alone,
+    /// because only this knows whether storage got the work.
+    /// </summary>
+    private Task? AskStorage()
+    {
+        lock (_lock)
+        {
+            if (_stopped) return null;
+            _asking = true;
+        }
+        Task? work = null;
+        try { work = _service.Work(_actor); }
+        catch (Exception) { } // The runtime has ended and takes no more work.
+        lock (_lock)
+        {
+            _asking = false;
+            if (work is not null) _asked = true;
+            if (work is not null && !_stopped) return work;
+        }
+        Stopped();
+        return null;
+    }
+
     private EventSourcedReplyV1 Finished()
     {
         var reply = EventSourcedNativeV1.Reply(_actor);
@@ -300,16 +325,28 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
     /// <summary>The runtime has ended. The library may still use the actor, so the collector frees it.</summary>
     internal void Stopped()
     {
-        Request[] left;
         lock (_lock)
         {
+            _stopped = true;
             _refuses = "STOPPED";
-            left = [.. _requests];
-            _requests.Clear();
+            if (_asking)
+            {
+                // AskStorage answers the first one.
+                var first = _requests.Dequeue();
+                AnswerAll();
+                _requests.Enqueue(first);
+                return;
+            }
+            // Nobody knows whether a command that storage got is stored.
+            if (_asked && _requests.TryDequeue(out var unknown))
+                unknown.Answer(new(EventSourcedStatusV1.OutcomeUnknown, 0, false, null, "STOPPED"));
+            AnswerAll();
         }
-        // Nobody knows whether the first one is stored, if storage was asked. The others are not.
-        for (var i = 0; i < left.Length; i++)
-            left[i].Answer(i == 0 && _asked ? new(EventSourcedStatusV1.OutcomeUnknown, 0, false, null, "STOPPED") : Unavailable("STOPPED"));
+
+        void AnswerAll()
+        {
+            while (_requests.TryDequeue(out var request)) request.Answer(Unavailable("STOPPED"));
+        }
     }
 }
 

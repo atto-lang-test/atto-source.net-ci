@@ -113,7 +113,7 @@ internal static class Checks
             ("effects are sent until they are confirmed", Effects),
             ("many callers share an actor", ManyCallers),
             ("closing the service finishes the queues", ClosedService),
-            ("a runtime that ends first answers everybody", EndedRuntime),
+            ("a runtime that ends first answers everybody", EndedRuntimes),
             ("an actor that cannot start says why", CannotStart),
         ];
         for (var i = 0; i < checks.Length; i++)
@@ -293,6 +293,12 @@ internal static class Checks
         try { await host.Open("a"); }
         catch (ObjectDisposedException) { return; }
         That(false, "no actor opens any more");
+    }
+
+    // Who notices the end first differs between rounds.
+    private static async Task EndedRuntimes(string file)
+    {
+        for (var round = 0; round < 20; round++) await EndedRuntime($"{file}-{round}");
     }
 
     private static async Task EndedRuntime(string file)
