@@ -36,6 +36,9 @@ stop on. It only reads, so the current version can keep running. It also sees wh
 Java stored. It compares schemas and types, not the values of each actor: a block
 can still fail on some of them.
 
+Trying a version on some shards first, and `ConvertIdle` for keys that get no
+messages, work as in Java.
+
 ## One file, both backends
 
 A key can move between a Java and a .NET owner through a shared file, if both run
