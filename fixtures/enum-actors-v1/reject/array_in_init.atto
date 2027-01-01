@@ -1,4 +1,4 @@
-// expect: TYPE: root: enum fields are
+// expect: ACTOR: root: actor lifecycle hook signature is invalid
 define enum Held { Empty, Full { it: Array<int> } }
 define actor Keeper as
   let int n = 0;

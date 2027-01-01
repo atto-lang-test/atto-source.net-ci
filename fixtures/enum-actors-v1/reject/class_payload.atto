@@ -1,4 +1,4 @@
-// expect: TYPE: root: enum fields are
+// expect: STATE: root: actor state supports
 define class Box as pub val int v; end
 define enum Held { Empty, Full { it: Box } }
 define actor Keeper as

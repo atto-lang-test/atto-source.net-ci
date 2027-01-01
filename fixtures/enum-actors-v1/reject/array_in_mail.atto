@@ -1,4 +1,4 @@
-// expect: TYPE: root: enum fields are
+// expect: ACTOR: root: actor transfer requires
 define enum Held { Empty, Full { it: Array<int> } }
 define actor Keeper as
   receive(ActorMail<Held> mail): void { return; }
