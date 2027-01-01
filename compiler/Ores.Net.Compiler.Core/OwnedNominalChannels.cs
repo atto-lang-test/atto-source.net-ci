@@ -34,9 +34,36 @@ public static partial class OresStructuredParser
                 $"GuestChannelOps.ReadImmediate({channel.Code})", Writable: true);
         }
 
+        // `nb readch ch` and `nb writech ch, value`.
+        private Value ReadPendingChannelOperation()
+        {
+            bool write = Take("writech");
+            if (!write) Expect("readch");
+            borrowObserver?.Unavailable("pending channel operation requires its typed receipt");
+            if (method!.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
+                throw Error("EFFECT", "a pending channel operation requires a function or task without active loans");
+            Value channel = Prefix();
+            if (!channel.Type.Channel) throw Error("TYPE", "nb readch and nb writech require a typed channel");
+            EnsureReadable(channel);
+            NominalType payload = channel.Type.Argument!;
+            startsTasks = true;
+            if (!write)
+                return new Value(new NominalType("Future", payload), Access.Owned, channel.Code + ".StartRead()", Writable: true);
+            Expect(",");
+            RequireOneTask(payload);
+            Value value = CheckArgument(Expression(expected: payload), payload,
+                payload.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
+            return new Value(new NominalType("Future", Void), Access.Owned, $"{channel.Code}.StartWrite({value.Code})", Writable: true);
+        }
+
         private Value ChannelMember(Value receiver, string member)
         {
             EnsureReadable(receiver);
+            if (member == "is_closed")
+            {
+                Expect("("); Expect(")");
+                return new Value(Bool, Access.Value, receiver.Code + ".IsClosed");
+            }
             if (member == "depth") return new Value(Int, Access.Value, receiver.Code + ".Depth");
             if (member == "close")
             {

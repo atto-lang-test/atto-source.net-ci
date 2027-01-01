@@ -142,6 +142,7 @@ public static partial class OresStructuredParser
             string arguments = Arguments(FunctionParameters(function.Type));
             evaluatedEffects++;
             NominalType result = function.Type.Argument!;
+            startsTasks |= ContainsFuture(result);
             return new Value(result, result.Owned ? Access.Owned : Access.Value, $"{function.Code}({arguments})",
                 Writable: result.Owned && !result.Shared);
         }
@@ -187,7 +188,7 @@ public static partial class OresStructuredParser
                 if (lexicalScope < frame.TaskScope)
                 {
                     RequireOneTask(binding.Type);
-                    if (binding.Mutable) throw Error("OWNERSHIP", "task capture requires a fixed copied value or explicit affine TCP move");
+                    if (binding.Mutable) throw Error("OWNERSHIP", $"a task cannot use `{binding.Name}`, which can change outside it: give the task a `val` copy");
                 }
                 if (!binding.Mutable) continue;
                 Binding kept;
@@ -277,7 +278,7 @@ public static partial class OresStructuredParser
                 // As after a callable's `:`, `(A, B) ->` is a tuple and then the body.
                 if (afterResult = Take(":") || TakeTypeArrow(thin: false)) result = ReadSingleType();
                 Expect("->");
-                frame = new LambdaFrame(scopes.Count - 1, lambdas.Count == 0 ? priorCapture : lambdas[^1].TaskScope, ChangedNames());
+                frame = new LambdaFrame(scopes.Count - 1, taskBodyScope, ChangedNames());
                 lambdas.Add(frame);
                 taskCaptureScope = frame.Scope;
                 if (Take("{"))

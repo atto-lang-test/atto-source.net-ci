@@ -467,14 +467,30 @@ public sealed class SourceHttpEnvironment
 
     public static SourceChannel<T> CreateChannel<T>(long capacity)
     {
-        SourceHttpEnvironment environment = CurrentProcess();
-        var channel = new SourceChannel<T>(checked((int)capacity), retired =>
-        {
-            lock (environment._processResources) environment._processResources.Remove(retired);
-        });
-        lock (environment._processResources) environment._processResources.Add(channel);
-        return channel;
+        // Nothing to release at the end: every wait on a channel ends with its task.
+        _ = CurrentProcess();
+        return new SourceChannel<T>(checked((int)capacity));
     }
+
+    /// <summary>Starts a read or a write before returning. The enclosing task
+    /// scope owns it, and cancels it if it is still pending at the end.</summary>
+    internal static SourceTaskReady<T> StartPending<T>(Func<CancellationToken, Task<T>> operation)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        SourcePendingOperation<T> Create() => new(operation, CurrentSourceCancellation());
+        if (TaskScope.Value is { } scope) return scope.Admit(Create).Receipt;
+        lock (environment._childTasks)
+        {
+            environment._childTasks.RemoveAll(task => task.TryRetireJoined());
+            if (environment._childTasks.Count >= MaximumSourceTasks)
+                throw new InvalidOperationException("Source structured task scope exceeded its quota");
+            SourcePendingOperation<T> pending = Create();
+            environment._childTasks.Add(pending);
+            return pending.Receipt;
+        }
+    }
+
+
 
     public static async Task<SourceOperation<SourceTextTail, SourceIoError>> OpenTextTailAsync(string path, long window)
     {
@@ -695,6 +711,7 @@ public sealed class SourceHttpEnvironment
 
     public static SourceTaskHandle<T> StartTask<T>(Func<Task<T>> body, bool discard = false) =>
         StartOwnedTask([], body, discard);
+
 
     public static SourceTaskHandle<T> StartOwnedTask<T>(IReadOnlyList<ISourceTcpMove> moves,
         Func<Task<T>> body, bool discard = false)
