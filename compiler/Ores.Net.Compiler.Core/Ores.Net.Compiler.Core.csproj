@@ -19,6 +19,9 @@
     <EmbeddedResource Include="../../library/core/num.atto" LogicalName="Atto.Lib.Core.Num" />
     <EmbeddedResource Include="../../library/core/cmp.atto" LogicalName="Atto.Lib.Core.Cmp" />
     <EmbeddedResource Include="../../library/core/mem.atto" LogicalName="Atto.Lib.Core.Mem" />
+    <EmbeddedResource Include="../../stdlib/core/perf_policy.atto" LogicalName="Atto.Lib.Core.PerfPolicy" />
+    <EmbeddedResource Include="../../stdlib/core/tcp_policy.atto" LogicalName="Atto.Lib.Core.TcpPolicy" />
+    <EmbeddedResource Include="../../stdlib/sync.atto" LogicalName="Atto.Lib.Std.Sync" />
     <EmbeddedResource Include="../../stdlib/core/byte_budget.atto" LogicalName="Atto.Lib.Core.ByteBudget" />
     <EmbeddedResource Include="../../stdlib/core/borrow_ranges.atto" LogicalName="Atto.Lib.Core.BorrowRanges" />
     <EmbeddedResource Include="../../stdlib/policy/core/arena_limits.atto" LogicalName="Atto.Lib.Core.ArenaLimits" />

@@ -142,7 +142,7 @@ internal sealed class FilesSuite : IDisposable
         using TenantVM vm = _host.Open("refusals", _guest, TimeSpan.FromSeconds(5));
         string Why(int kind, string at, FileScopes scopes) => Refused(() => _files.Open(vm, kind, _types, new FileGrant(at, scopes)));
         FileScopes all = Scopes("*", "*");
-        Same(Why(Files, root, Scopes("in\0", "*")), "a path holds a NUL");
+        Same(Why(Files, root, Scopes("in\0", "*")), "a text holds a NUL");
         Same(Why(Files, root, Scopes("..", "*")).EndsWith("is not valid: Invalid argument", StringComparison.Ordinal), true);
         Same(Why(Files, Path.Combine(root, "none"), all).Contains("No such file", StringComparison.Ordinal), true);
         Same(Why(Copier, root, all), "Copier does not receive ReadText");

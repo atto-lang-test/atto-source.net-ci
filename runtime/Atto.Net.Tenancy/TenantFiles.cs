@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace Atto.Net.Tenancy;
 
 /// <summary>
@@ -78,32 +76,8 @@ public sealed class TenantFiles : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(kind);
         FileScopes[] ceilings = [grant.Host, grant.Artifact, grant.Launch, grant.Tenant, grant.Actor, grant.Delegation];
         string?[] texts = [grant.Root, .. ceilings.SelectMany(s => new[] { s.AllowRead, s.AllowWrite, s.DenyRead, s.DenyWrite })];
-        // C would cut a text at a NUL, and then it would allow something else.
-        if (texts.Any(text => text is not null && text.Contains('\0'))) throw new ValueRefusedException("a path holds a NUL");
-        // OresVmCFileGrant: these pointers, and then a 64-bit number. The core needs a 64-bit machine.
-        nint* native = stackalloc nint[texts.Length + 1];
-        new Span<nint>(native, texts.Length + 1).Clear();
-        const int Capacity = 512;
-        byte* why = stackalloc byte[Capacity];
-        var actor = new ActorHandle(vm.Handle);
-        try
-        {
-            for (int i = 0; i < texts.Length; ++i) native[i] = Marshal.StringToCoTaskMemUTF8(texts[i]);
-            *(ulong*)&native[texts.Length] = grant.MaxWrittenBytes;
-            if (actor.Own(TenantVMCore.FilesOpen(_handle, vm.Handle, (uint)kind, types.Handle, native, out TenantVMStatus status, why, Capacity)))
-                return new TenantActor(actor);
-            string reason = Marshal.PtrToStringUTF8((nint)why)!;
-            throw reason.Length != 0 ? new ValueRefusedException(reason) : new TenantVMException("cannot open files", status);
-        }
-        catch
-        {
-            actor.Dispose();
-            throw;
-        }
-        finally
-        {
-            for (int i = 0; i < texts.Length; ++i) Marshal.FreeCoTaskMem(native[i]);
-        }
+        return ServiceGrant.Open(vm, texts, [grant.MaxWrittenBytes], (nint* native, out TenantVMStatus status, byte* why, uint capacity) =>
+            TenantVMCore.FilesOpen(_handle, vm.Handle, (uint)kind, types.Handle, native, out status, why, capacity));
     }
 
     /// <summary>Waits for what is being read or written, and then answers nobody any more.</summary>

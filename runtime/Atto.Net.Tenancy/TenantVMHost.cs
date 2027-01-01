@@ -158,6 +158,33 @@ public sealed class TenantVM : IDisposable
         throw new TenantVMException($"cannot start an actor of kind {kind}", status);
     }
 
+    /// <summary>
+    /// Gives its actors the code of another guest. They keep their references, their waiting messages and the state of their
+    /// last turn. Going back to the earlier guest is another upgrade. The tenant's <see cref="ActorTypes"/> still fit its old
+    /// kinds, and <paramref name="next"/> may be disposed afterwards.
+    /// </summary>
+    /// <param name="patience">
+    /// No turn of this tenant starts from now on, and this blocks up to so long for those that run. Other tenants do not wait.
+    /// </param>
+    /// <exception cref="TenantVMException">
+    /// The core refused, and the tenant goes on with the code it had. <see cref="TenantVMStatus.Busy"/> if a turn did not end
+    /// in time.
+    /// </exception>
+    public TenantUpgrade Upgrade(TenantGuest next, TimeSpan patience)
+    {
+        ArgumentNullException.ThrowIfNull(next);
+        double milliseconds = patience.TotalMilliseconds;
+        if (milliseconds is < 0 or > uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(patience));
+        TenantVMStatus status = TenantVMCore.Upgrade(Handle.Host, _handle, next.Handle, (uint)milliseconds, out var result);
+        return status switch
+        {
+            TenantVMStatus.Ok => new((long)result.CodeGeneration, (long)result.Switched, (long)result.Left),
+            TenantVMStatus.InterfaceChanged or TenantVMStatus.StateChanged =>
+                throw new TenantVMException($"cannot upgrade the tenant, because of actor kind {result.Kind}", status, (int)result.Kind),
+            _ => throw new TenantVMException("cannot upgrade the tenant", status)
+        };
+    }
+
     /// <summary>What it has used so far. Still answers after the tenant has ended, and can wait for a moment while it ends.</summary>
     public TenantUsage Usage
     {
@@ -200,6 +227,12 @@ public sealed class TenantVM : IDisposable
         _handle.Dispose();
     }
 }
+
+/// <summary>What an upgrade did.</summary>
+/// <param name="CodeGeneration">1 for the guest that the tenant was opened with, and one more with each upgrade.</param>
+/// <param name="Switched">Actors that now run the new code.</param>
+/// <param name="Left">Actors without state to take over, as main. They run the old code until they end.</param>
+public readonly record struct TenantUpgrade(long CodeGeneration, long Switched, long Left);
 
 /// <summary>How an asynchronous turn ended.</summary>
 /// <param name="Reply">Empty unless the status is <see cref="TenantVMStatus.Ok"/>.</param>
