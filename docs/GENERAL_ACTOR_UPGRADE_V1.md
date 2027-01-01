@@ -225,6 +225,41 @@ The value is the one the actor was first started with. A reserved actor belongs
 to nobody until it is spawned; before that it changes only at 100 percent. The
 keys are those of atto-common-source, `contracts/v1/hot-deploy`.
 
+### After a restart
+
+Without a store, a restarted program runs the versions it was built with. With
+one, the actors of a type start on its promoted version:
+
+```csharp
+Deploy = new SourceActorDeploy("/run/shop/ctl", ProgramActors.Versions, SourceActorImage.LoadAsync)
+{
+    Store = "/var/lib/shop/deploy"
+}
+```
+
+- **What is kept.** `stage` copies the image into the store, so the original file
+  can go away. `promote`, and a canary that promotes, record which copy is current.
+  Actor state, operation receipts and versions that were never promoted are not kept.
+- **At start** the copy is loaded only if it still has the recorded SHA-256. A
+  version that cannot be used is reported on standard error, and the type starts
+  as it was built.
+- **A start counts as good** once the program has run for `Confirm` (10 seconds)
+  or has returned 0. After three starts in a row that were not good, the program
+  runs the version it was built with until something is promoted again.
+- **Ordinary releases win.** What was promoted on another build of the program or
+  of its runtime is removed, also if that build comes back later. Compiling the
+  same source again makes another build.
+- **If the store cannot be written**, `stage` is refused. A `promote` still
+  happens. Its answer then shows that a restart would run something else, and
+  each later request tries to record it again.
+- **One process for each store.** The directory must exist and be closed to other
+  users, or the program does not start. Do not give it to an LLVM program too: the
+  two do not see each other's lock.
+
+`inspect` shows what a restart would run as `after_restart`. The files are those of
+atto-source.llvm, [ATTO_DEPLOY_CONTROL_V1.md](https://github.com/atto-lang/atto-source.llvm/blob/main/docs/ATTO_DEPLOY_CONTROL_V1.md#surviving-a-restart).
+The store has been tested with killed processes, not with power loss.
+
 ### Time and access
 
 `Drain` is the time one actor gets to finish its suspended receives and old
@@ -238,8 +273,8 @@ the socket must be closed to other users, or the program does not start.
 
 - Loading an image needs the JIT. A NativeAOT host gets `E_UPGRADE_IMAGE`; for
   serial `int` actors it can use [native actor images](ACTOR_IMAGES_V1.md).
-- A promoted version is not stored. After a restart the program runs the version
-  it was built with, and `inspect` says so (`after_restart host`).
+- Saved actors that are offered with `Add` (`AttoDurableDeployTargetV1`) do not use
+  the store. Build their promoted version into the next program.
 - `atto-deploy` cannot compile the source (`--source`) for a .NET program yet.
 - There is no control socket on Windows.
 - The endpoint shares the carriers of `Shared` actors. Up to 6 processors there
