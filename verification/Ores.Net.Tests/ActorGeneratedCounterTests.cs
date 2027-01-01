@@ -286,10 +286,13 @@ internal static class ActorGeneratedCounterTests
         Require(deniedReentry, "actor reentered inside its own state loan");
         bool foreignThreadDenied = false;
         _ = Deliver(scheduler, tenantA, a, scope => {
-            foreignThreadDenied = Task.Run(() => {
-                try { _ = scope.AddInt64(0, 1); return false; }
-                catch (InvalidOperationException) { return true; }
-            }).GetAwaiter().GetResult();
+            // A real thread: waiting on a Task may run it on this one.
+            var foreign = new Thread(() => {
+                try { _ = scope.AddInt64(0, 1); }
+                catch (InvalidOperationException) { foreignThreadDenied = true; }
+            });
+            foreign.Start();
+            foreign.Join();
             return scope.ReadInt64(0);
         });
         Require(foreignThreadDenied, "scope crossed a foreign physical thread");

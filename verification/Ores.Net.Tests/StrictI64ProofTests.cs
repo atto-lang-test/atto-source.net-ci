@@ -110,6 +110,8 @@ static class StrictI64ProofTests
             if (OresParser.TryLowerVerifiedRefinementModule(pre + body) is null)
                 throw new InvalidOperationException("Ordinary verified binding not lowered");
         foreach (var (body, diagnostic) in new[] {
+            ("type Narrow = i32 where self > 0; pub fnc main() -> int { val Narrow a=42; val Narrow b=2; return a / b; }", "E_INT_DIVISION"),
+            ("type Narrow = i32 where self > 0; pub fnc main() -> int { val Narrow a=42; return a / 2; }", "E_INT_DIVISION"),
             ("pub fnc main() -> int { val a=a; return 42; }", "E_REFINEMENT_NAME"),
             ("pub fnc main() -> int { val a=b; val b=42; return a; }", "E_REFINEMENT_NAME"),
             ("pub fnc main() -> int { val a=1; val a=2; return a; }", "E_REFINEMENT_DUPLICATE"),

@@ -7,4 +7,3 @@ try
     return 0;
 }
 catch (OverflowException) { Console.Error.WriteLine("integer_overflow"); return 11; }
-catch (DivideByZeroException) { Console.Error.WriteLine("division_by_zero"); return 12; }
