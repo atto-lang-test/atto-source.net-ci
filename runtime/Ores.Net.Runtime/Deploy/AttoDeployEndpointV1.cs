@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Ores.Net.Runtime.Deploy;
 
@@ -27,6 +28,8 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
     private static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
 
     private readonly Socket _listener;
+    private readonly SafeFileHandle _alive;
+    private readonly Action<string>? _report;
     private readonly SocketReadinessReactor _reactor;
     private readonly HostContinuationScheduler _scheduler;
     private readonly CancellationTokenSource _stop = new();
@@ -45,17 +48,19 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         // Another process or an earlier run never has this number.
         internal ulong Namespace { get; } = BitConverter.ToUInt64(RandomNumberGenerator.GetBytes(sizeof(ulong))) | 1;
         internal long Issued, High;
+        internal string? Fault; // what its last failed tick said
         internal Receipt?[] Receipts { get; } = new Receipt?[ReceiptCapacity];
     }
 
     private sealed record Receipt(long Sequence, string Request, string Kind, AttoDeployOutcomeV1 Outcome, AttoDeployStateV1 After);
 
-    private AttoDeployEndpointV1(Socket listener, SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
-    { _listener = listener; _reactor = reactor; _scheduler = scheduler; }
+    private AttoDeployEndpointV1(Socket listener, SafeFileHandle alive, SocketReadinessReactor reactor, HostContinuationScheduler scheduler, Action<string>? report)
+    { _report = report; _listener = listener; _alive = alive; _reactor = reactor; _scheduler = scheduler; }
 
     /// <summary>Creates the socket, and replaces one that a dead process left.</summary>
     /// <exception cref="InvalidOperationException">The path cannot be used.</exception>
-    public static async Task<AttoDeployEndpointV1> OpenAsync(string path, SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
+    public static async Task<AttoDeployEndpointV1> OpenAsync(string path, SocketReadinessReactor reactor, HostContinuationScheduler scheduler,
+        Action<string>? report = null)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(reactor);
@@ -63,12 +68,17 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         InvalidOperationException Unusable(Exception? inner = null) => new(
             "the actor control socket needs an unused absolute path in a directory that only this user can enter: " + path, inner);
         Socket? listener = null;
+        SafeFileHandle? alive = null;
         try
         {
             if (OperatingSystem.IsWindows() || !path.StartsWith('/') || Path.GetDirectoryName(path) is not { } directory) throw Unusable();
             uint user = UserId();
             if (FileOf(directory, follow: true) is not (FileKind.Directory, var owner, var access) || owner != user || (access & 0x3F) != 0) throw Unusable();
             var address = new UnixDomainSocketEndPoint(path);
+            // A live socket refuses connections too while many are waiting, so that
+            // alone does not prove its process dead. This lock ends with its process.
+            // The file stays, because another process may be about to lock it.
+            alive = File.OpenHandle(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             if (FileOf(path) is { } existing)
             {
                 if (existing.Kind != FileKind.Socket || existing.Owner != user || !await DeadAsync(address).ConfigureAwait(false)) throw Unusable();
@@ -77,12 +87,14 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false };
             listener.Bind(address);
             listener.Listen(8);
-            return new AttoDeployEndpointV1(listener, reactor, scheduler);
+            return new AttoDeployEndpointV1(listener, alive, reactor, scheduler, report);
         }
-        catch (Exception failure) when (failure is SocketException or ArgumentException or IOException or UnauthorizedAccessException)
+        catch (Exception failure)
         {
             listener?.Dispose();
-            throw Unusable(failure);
+            alive?.Dispose();
+            if (failure is SocketException or ArgumentException or IOException or UnauthorizedAccessException) throw Unusable(failure);
+            throw;
         }
     }
 
@@ -125,6 +137,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         finally
         {
             _listener.Dispose(); // also removes its file
+            _alive.Dispose();
             _stop.Dispose();
         }
     }
@@ -229,15 +242,25 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
     {
         bool more = false;
         foreach (Entry entry in _entries)
-        {
-            more |= entry.Target.Tick(Environment.TickCount64);
-            if (entry.Images.Count == 0) continue;
-            AttoDeployStateV1 state = entry.Target.State();
-            foreach (object image in entry.Images.Keys.ToArray())
+            try { more |= Tick(entry); }
+            catch (Exception failure)
             {
-                if (ReferenceEquals(image, state.Stable) || ReferenceEquals(image, state.Candidate)) continue;
-                if (entry.Target.Retire(image)) entry.Images.Remove(image); else more = true;
+                // The other targets go on, and this one is asked again.
+                more = true;
+                if (entry.Fault != failure.Message) _report?.Invoke($"the rollout of {entry.Name} failed: {OneLine(entry.Fault = failure.Message)}");
             }
+        return more;
+    }
+
+    private static bool Tick(Entry entry)
+    {
+        bool more = entry.Target.Tick(Environment.TickCount64);
+        if (entry.Images.Count == 0) return more;
+        AttoDeployStateV1 state = entry.Target.State();
+        foreach (object image in entry.Images.Keys.ToArray())
+        {
+            if (ReferenceEquals(image, state.Stable) || ReferenceEquals(image, state.Candidate)) continue;
+            if (entry.Target.Retire(image)) entry.Images.Remove(image); else more = true;
         }
         return more;
     }
@@ -281,8 +304,10 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         if (fields.Length < 6 || !Number(fields[5], out ulong number)) return malformed;
         long epoch = (long)Math.Min(number, long.MaxValue);
         // The path is not part of what identifies a request, as in the native endpoint.
-        if (verb == "stage" && fields.Length == 8 && Digest(fields[6]) && fields[7].StartsWith('/'))
-            return await StageAsync(entry, own, sequence, epoch, fields[6], fields[7]);
+        ulong argument = 0;
+        if (verb == "stage" && (fields.Length == 8 || fields.Length == 9 && KeyArgument(fields[8], out argument)) &&
+            Digest(fields[6]) && fields[7].StartsWith('/'))
+            return await StageAsync(entry, own, sequence, epoch, fields[6], fields[7], argument);
         AttoDeployChangeV1? change = (verb, fields.Length) switch
         {
             ("traffic", 7) when Number(fields[6], out ulong bps) && bps <= AttoDeployRouteV1.Buckets => new AttoDeployChangeV1.SetTraffic((int)bps),
@@ -296,9 +321,9 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         lock (_work) return SubmitLocked(entry, own, sequence, string.Join('\t', fields.Skip(5).Prepend(verb)), verb, change, epoch);
     }
 
-    private async Task<string> StageAsync(Entry entry, bool own, long sequence, long epoch, string sha256, string path)
+    private async Task<string> StageAsync(Entry entry, bool own, long sequence, long epoch, string sha256, string path, ulong argument)
     {
-        string request = $"stage\t{epoch}\t{sha256}";
+        string request = $"stage\t{epoch}\t{sha256}\t{argument}";
         lock (_work)
         {
             // A request that is known or bound to be refused loads nothing.
@@ -315,7 +340,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         lock (_work)
         {
             entry.Images.Add(image, sha256);
-            return SubmitLocked(entry, own, sequence, request, "stage", new AttoDeployChangeV1.Stage(image), epoch);
+            return SubmitLocked(entry, own, sequence, request, "stage", new AttoDeployChangeV1.Stage(image, argument), epoch);
         }
     }
 
@@ -378,6 +403,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         void Put(string key, object value) => text.Append(CultureInfo.InvariantCulture, $"{key}\t{value}\n");
         Put("pid", Environment.ProcessId);
         Put("held_canary", 1);
+        Put("rollout_key", 1);
         Put("images", _entries.Sum(entry => entry.Images.Count));
         foreach (Entry entry in _entries)
         {
@@ -392,6 +418,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             Put("candidate_unhealthy", state.CandidateUnhealthy);
             Put("stable", ImageName(entry, state.Stable, "host"));
             Put("candidate", ImageName(entry, state.Candidate, "none"));
+            if (state.Candidate is not null && state.KeyArgument != 0) Put("key", $"argument:{state.KeyArgument}");
             text.Append(AfterRestart);
             if (state.Canary is not { } canary) continue;
             Put("canary", canary.Phase switch
@@ -412,6 +439,12 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
 
     private static bool Number(string text, out ulong value) =>
         ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    private static bool KeyArgument(string text, out ulong argument)
+    {
+        const string prefix = "argument:";
+        argument = 0;
+        return text.StartsWith(prefix, StringComparison.Ordinal) && Number(text[prefix.Length..], out argument) && argument != 0;
+    }
     private static bool Digest(string text) => text.Length == 64 && text.All(char.IsAsciiHexDigitLower);
 
     /// <summary><c>100,1000,10000</c> and <c>samples,milliseconds,failures</c>, then <c>,held</c> if wanted.</summary>

@@ -98,6 +98,9 @@ internal static partial class AttoDurableKeyedActorsChecks
         await NewRound();
         Equal("7", Digits(), "the built-in version");
         Require((await Stage(1, "one-way")).Contains("INCOMPATIBLE"), "a version without a way back");
+        var keyed = Field(await Ask(socket, "issue", "counters"), "operation").Split(':');
+        var refused = await Ask(socket, ["stage", "counters", .. keyed, Field(await Ask(socket, "inspect"), "epoch"), Sha("v2"), Image("v2"), "argument:1"]);
+        Require(refused.Contains("INVALID_ARGUMENT"), refused);
         Require((await Operate(socket, 1, "stage", "--image", Image("v2"), "--sha256", Sha("crash"))).Contains("INVALID_ARTIFACT"), "another file than promised");
 
         await Stage(0, "v2");
@@ -145,6 +148,8 @@ internal static partial class AttoDurableKeyedActorsChecks
         return text.EndsWith("end\n", StringComparison.Ordinal) ? text : throw new Exception("durable: no whole reply: " + text);
     }
 
+    private static string Field(string reply, string key) => reply.Split('\n').LastOrDefault(line => line.StartsWith(key + "\t", StringComparison.Ordinal))?[(key.Length + 1)..] ?? "";
+
     /// <summary>One command of atto-deploy. It must exit with <paramref name="code"/>.</summary>
     private static async Task<string> Operate(string socket, int code, string verb, params string[] options)
     {
@@ -160,7 +165,6 @@ internal static partial class AttoDurableKeyedActorsChecks
         else {
             string Option(string name) => options[Array.IndexOf(options, "--" + name) + 1];
             string Bps(string percent) => percent + "00";
-            string Field(string reply, string key) => reply.Split('\n').LastOrDefault(line => line.StartsWith(key + "\t", StringComparison.Ordinal))?[(key.Length + 1)..] ?? "";
             var epoch = Field(await Ask(socket, "inspect"), "epoch");
             var id = Field(await Ask(socket, "issue", "counters"), "operation").Split(':');
             string[] rest = verb switch {

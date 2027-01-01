@@ -1,8 +1,10 @@
 namespace Ores.Net.Runtime;
 
 /// <summary>The owned Error value passed between generated guest callables.</summary>
-public sealed class GuestError
+public class GuestError
 {
+    /// <summary>For the error classes of a program, which generated code declares.</summary>
+    protected GuestError(string name, string message) : this(name, message, null) { }
     internal GuestError(string name, string message, GuestError? originalError = null, string? originalText = null)
     { Name = name; Message = message; OriginalError = originalError; OriginalText = originalText; }
     // The closed CIL ABI admits only Error and String error payloads.
@@ -78,6 +80,14 @@ public static class GuestResults
 {
     public static GuestError CreateError(string message) => new("Error", message);
     public static GuestError CreateError(string message, string name) => new(name, message);
+    /// <summary>The error in what a guest catch clause takes: a thrown value or a failed checked operation.</summary>
+    public static GuestError Caught(Exception failure) => failure switch
+    {
+        GuestThrowSignal signal => signal.Error,
+        OverflowException => FromOverflow().Error!,
+        DivideByZeroException => FromDivisionByZero().Error!,
+        _ => throw new ArgumentException("not an ordinary guest throw", nameof(failure)),
+    };
     public static Exception Throw(GuestError error) => new GuestThrowSignal(error);
     public static Exception Panic(GuestError error) => new GuestPanicSignal(error);
     public static Exception Raise(GuestError error) => new GuestRaiseSignal(error);

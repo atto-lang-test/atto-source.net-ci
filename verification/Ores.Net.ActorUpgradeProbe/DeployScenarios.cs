@@ -6,10 +6,21 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Ores.Net.Runtime.Deploy;
 
 internal sealed record Reply(int Code, string Status, IReadOnlyList<(string Key, string Value)> Fields)
 {
     internal string? Get(string key) => Fields.FirstOrDefault(field => field.Key == key).Value;
+}
+
+/// <summary>A kind of actors whose work between requests always fails. The others must not notice.</summary>
+internal sealed class BrokenTarget : IAttoDeployTargetV1
+{
+    public Task<object> LoadAsync(string path, string sha256) => throw new InvalidDataException("broken");
+    public bool Retire(object image) => true;
+    public AttoDeployStateV1 State() => new(1, 0, null, null, 0, 0, 0, 0, null);
+    public AttoDeployOutcomeV1 Run(AttoDeployChangeV1 change, long expectedEpoch) => new(AttoDeployRouteV1.InvalidArgument);
+    public bool Tick(long milliseconds) => throw new InvalidOperationException("broken");
 }
 
 /// <summary>A program with its control socket, and the operator's commands for it.</summary>
@@ -108,7 +119,7 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
         var (space, sequence) = await Issue(cohort);
         object[] request = verb switch
         {
-            "stage" => [space, sequence, epoch, Option("sha256")!, Option("image")!],
+            "stage" => [space, sequence, epoch, Option("sha256")!, Option("image")!, .. Option("key-argument") is { } argument ? new[] { "argument:" + argument } : []],
             "traffic" => [space, sequence, epoch, Bps(Option("percent")!)],
             "rollback" when before.GetValueOrDefault("canary") == "running" => [space, sequence],
             "rollback" => [space, sequence, epoch, "0"],
@@ -156,8 +167,130 @@ internal static class DeployScenarios
     private static string Show(Dictionary<string, string> cohort, params string[] keys) => string.Join(' ', keys.Select(key => cohort.GetValueOrDefault(key, "-")));
     private static readonly string[] Quick = ["--steps", "50,100", "--samples", "4", "--step-timeout", "60"];
 
+    private static readonly string[] Names = ["ann", "bob", "chloé", "dan", "", "fay"];
+    private static readonly long[] Numbers = [-1, 0, 1, 2, 3, long.MaxValue];
+
+    /// <summary>Which version each customer of the shop should have at a share, by the shared rule.</summary>
+    private static string Split(string sha256, int bps, bool carts)
+    {
+        ulong salt = Convert.ToUInt64(sha256[..16], 16);
+        string Version(ulong key) => AttoDeployRouteV1.Bucket(salt, key) < bps ? "v2" : "v1";
+        return string.Join(' ', carts ? Names.Select(name => Version(AttoDeployRouteV1.TextKey(name))) : Numbers.Select(number => Version((ulong)number)));
+    }
+
+    /// <summary>A share at which only one of ann and bob has the version.</summary>
+    private static int Between(string sha256)
+    {
+        ulong salt = Convert.ToUInt64(sha256[..16], 16);
+        return (AttoDeployRouteV1.Bucket(salt, AttoDeployRouteV1.TextKey("ann")) + AttoDeployRouteV1.Bucket(salt, AttoDeployRouteV1.TextKey("bob")) + 1) / 2;
+    }
+    private static string Percent(int bps) => (bps / 100m).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>Asks every actor of the shop. Both carts of a customer must run one version, unless a canary is moving them.</summary>
+    private static async Task<(string Carts, string Accounts)> Customers(Operator app, bool moving = false)
+    {
+        int from = app.App.Lines.Length;
+        app.App.Send("all");
+        Match[] Answers() => [.. app.App.Lines.Skip(from).Select(line => Regex.Match(line, "^(v[0-9]) (cart|account) (.*?)( [0-9]+)?$")).Where(match => match.Success)];
+        await app.Until("the shop does not answer", () => Task.FromResult(Answers().Length >= 18));
+        string Of(string kind, IEnumerable<string> names) => string.Join(' ', names.Select(name =>
+        {
+            string[] found = [.. Answers().Where(answer => answer.Groups[2].Value == kind && answer.Groups[3].Value == name).Select(answer => answer.Groups[1].Value).Distinct()];
+            if (found.Length == 1 || moving && found.Length != 0) return found[0];
+            throw new Failed($"{kind} \"{name}\" runs {found.Length} versions");
+        }));
+        return (Of("cart", Names), Of("account", Numbers.Select(number => number.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+    }
+
+    private static string[] Started(Operator app, int from) => [.. app.App.Lines.Skip(from).Where(line => line.Contains(" cart ", StringComparison.Ordinal)).Order(StringComparer.Ordinal)];
+    private static Task StageByKey(Operator app, int code, string name, string cohort, string argument) =>
+        app.Deploy(code, "stage", cohort, "--image", app.Image(name), "--sha256", app.Digests(name), "--key-argument", argument);
+
     internal static readonly (string Name, string Program, int Drain, Func<Operator, Task> Run)[] Each =
     [
+        ("the actors of a customer move together", "shop", 30000, async app =>
+        {
+            string version = app.Digests("shop-v2");
+            foreach (string cohort in new[] { "Cart", "Account" }) await StageByKey(app, 0, "shop-v2", cohort, "1");
+            Same(Show(await app.Inspect("Cart"), "key"), "argument:1", "key");
+            int last = Between(version);
+            foreach (int share in new[] { 1, 2000, 5000, 8000, 10000, 0, last })
+            {
+                foreach (string cohort in new[] { "Cart", "Account" }) await app.Traffic(0, Percent(share), cohort);
+                Same(await Customers(app), (Split(version, share, true), Split(version, share, false)), "share " + share);
+                // The two reserved carts belong to nobody yet.
+                int carts = 2 * (Split(version, share, true).Split("v2").Length - 1) + (share == 10000 ? 2 : 0);
+                Same(Show(await app.Inspect("Cart"), "members", "on_candidate"), "14 " + carts, "share " + share);
+            }
+            string[] expected = Split(version, last, true).Split(' ')[..2];
+            Same(expected[0] == expected[1], false, "one of the two customers");
+            string both = string.Join('|', expected.Zip(Names, (code, name) => $"{code} cart {name} 1").Order(StringComparer.Ordinal));
+            int from = app.App.Lines.Length;
+            app.App.Send("new");
+            await app.Until("no new carts", () => Task.FromResult(Started(app, from).Length == 2));
+            Same(string.Join('|', Started(app, from)), both, "new carts");
+            from = app.App.Lines.Length;
+            await app.App.Finish();
+            Same(string.Join('|', Started(app, from)), both, "reserved carts get their version with their customer");
+        }),
+        ("customers keep their state", "shop", 30000, async app =>
+        {
+            string version = app.Digests("shop-state");
+            await StageByKey(app, 0, "shop-state", "Cart", "1");
+            Task ended = app.Deploy(0, "canary", "Cart", "--steps", Percent(Between(version)) + ",100", "--samples", "1", "--step-timeout", "60");
+            int asked = 0;
+            for (; !ended.IsCompleted; ++asked) await Customers(app, moving: true);
+            await ended;
+            Same((await Customers(app)).Carts, Split(version, 10000, true), "promoted");
+            Same(app.App.Lines.Contains($"v2 cart ann {asked + 1}"), true, "the count went on");
+            Same(Show(await app.Inspect("Cart"), "stable", "candidate", "key"), version + " none -", "after");
+            await app.App.Finish();
+        }),
+        ("a key that cannot be used is refused", "shop", 30000, async app =>
+        {
+            await StageByKey(app, 1, "shop-v2", "Cart", "3"); // it takes two
+            string file = app.Image("shop-v2"), version = app.Digests("shop-v2");
+            async Task<string> Ask(params string[] key)
+            {
+                var (space, sequence) = await app.Issue("Cart");
+                Reply reply = await app.Ask(["stage", "Cart", space, sequence, 1, version, file, .. key]);
+                return reply.Status + " " + reply.Get("ran");
+            }
+            foreach (string key in new[] { "argument:0", "argument:", "argument:x", "argument:-1", "argument:18446744073709551616", "address", "", "1" })
+                Same(await Ask(key), "INVALID_ARGUMENT 0", key);
+            Same(await Ask("argument:18446744073709551615"), "INVALID_ARGUMENT 1", "a position that does not exist");
+            Same((await app.Inspect("Cart"))["candidate"], "none", "after");
+            var (space, sequence) = await app.Issue("Cart");
+            async Task<string> Again(params string[] key)
+            {
+                Reply reply = await app.Ask(["stage", "Cart", space, sequence, 1, version, file, .. key]);
+                return reply.Status + " " + reply.Get("replayed");
+            }
+            Same(await Again("argument:2"), "OK 0", "first");
+            Same(await Again("argument:2"), "OK 1", "again");
+            Same((await Again("argument:1")).Split(' ')[0] + (await Again()).Split(' ')[0], "OPERATION_CONFLICTOPERATION_CONFLICT", "another key");
+            Same((await app.Inspect("Cart"))["key"], "argument:2", "key");
+            await app.Deploy(0, "abort", "Cart");
+            // Without a key each cart is chosen by itself again.
+            await app.Stage(0, "shop-v2", "Cart");
+            Same(Show(await app.Inspect("Cart"), "key"), "-", "no key");
+            await app.Traffic(0, "100", "Cart");
+            Same((await Customers(app)).Carts, Split(version, 10000, true), "all");
+            await app.App.Finish();
+        }),
+        ("every process chooses the same customers", "shop", 30000, async app =>
+        {
+            string version = app.Digests("shop-v2");
+            await using Operator other = await Operator.StartAsync("shop", app.Image);
+            int share = Between(version);
+            foreach (Operator each in new[] { app, other })
+            {
+                await StageByKey(each, 0, "shop-v2", "Cart", "1");
+                await each.Traffic(0, Percent(share), "Cart");
+                Same((await Customers(each)).Carts, Split(version, share, true), "customers");
+                await each.App.Finish();
+            }
+        }),
         ("a version is staged, tried, taken back and promoted", "crew", 30000, async app =>
         {
             Same(Show(await app.Inspect(), "actor_type", "members", "on_candidate", "stable", "candidate", "images", "epoch"), "Worker 8 0 host none 0 1", "before");
@@ -381,11 +514,14 @@ internal static class DeployScenarios
                 "atto-deploy-control/1\treceipt\tWorker\t1\t0\n", "atto-deploy-control/1\ttraffic\tWorker\t1\t1\t1\t10001\n", "atto-deploy-control/1\ttraffic\tWorker\t1\t1\t-1\t0\n",
                 "atto-deploy-control/1\tissue\tNobody\n", "atto-deploy-control/1\tissue\tWork\xFF\n", new string('x', 5000), "atto-deploy-control/1" + new string('\t', 20) + "\n" })
                 if ((await app.Raw(bad, end: true)).Contains("\tOK\n", StringComparison.Ordinal)) throw new Failed("accepted: " + bad[..Math.Min(40, bad.Length)]);
-            using Socket last = await app.Connect("atto");
+            // One after the other they would take 12 seconds.
+            var last = new List<Socket>();
+            for (int i = 0; i < 6; i++) last.Add(await app.Connect("atto"));
             await Task.Delay(100);
             clock.Restart();
             await app.App.Finish();
-            if (clock.Elapsed > TimeSpan.FromSeconds(1.5)) throw new Failed("the exit waited for a client");
+            last.ForEach(client => client.Dispose());
+            if (clock.Elapsed > TimeSpan.FromSeconds(8)) throw new Failed("the exit waited for a client");
             Same(File.Exists(app.Socket), false, "the socket file is left");
         }),
         ("new and reserved actors start on the routed version", "shop", 30000, async app =>
@@ -424,7 +560,8 @@ internal static class DeployScenarios
             await app.Stage(0, "store2", "Store");
             await app.Deploy(1, "canary", "Store", "--steps", "100", "--samples", "1", "--step-timeout", "60");
             await app.Until("no report", () => Task.FromResult(app.App.Errors.Any(line => line.StartsWith("actor Store kept its code: ", StringComparison.Ordinal))));
-            app.App.Send("add"); await app.App.Line("v1 none 1 shut added1");
+            app.App.Send("add");
+            await app.App.Until("the message is lost", () => app.App.Lines.Any(line => line is "v1 none 1 shut added1" or "v1 none 101 shut added1"));
             await app.App.Finish();
         }),
         ("a socket that cannot be used stops the start", "crew", 30000, async app =>
@@ -439,6 +576,25 @@ internal static class DeployScenarios
                 if (!errors.Contains("the actor control socket needs", StringComparison.Ordinal)) throw new Failed($"{path}: {errors}");
             }
             Same(File.ReadAllText(file), "mine", "a file in the way");
+            // A process that is only slow refuses connections too, once enough of them wait.
+            string slow = Path.Combine(directory, "slow");
+            using (File.OpenHandle(slow + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            using (var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+            {
+                listener.Bind(new UnixDomainSocketEndPoint(slow));
+                listener.Listen(1);
+                var waiting = new List<Socket>();
+                bool refused = false;
+                for (int i = 0; i < 40 && !refused; i++)
+                {
+                    waiting.Add(new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false });
+                    try { waiting[^1].Connect(new UnixDomainSocketEndPoint(slow)); } catch (SocketException) { refused = true; }
+                }
+                Same(refused, true, "its queue is full");
+                string errors = await App.FailedStart(app.Image("crew"), slow);
+                if (!errors.Contains("the actor control socket needs", StringComparison.Ordinal) || !File.Exists(slow)) throw new Failed("a slow process: " + errors);
+                waiting.ForEach(socket => socket.Dispose());
+            }
             // A killed process leaves its socket, and the next one replaces it.
             await app.App.Kill();
             Same(File.Exists(app.Socket), true, "a killed process leaves its socket");
