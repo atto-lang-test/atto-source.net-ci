@@ -263,6 +263,10 @@ public static partial class OresStructuredParser
             internal List<Method> Constructors { get; } = [];
             internal List<NominalType> Interfaces { get; } = [];
             internal Dictionary<string, List<Method>> Methods { get; } = new(StringComparer.Ordinal);
+            /// <summary>Methods with type parameters of their own.</summary>
+            internal Dictionary<string, List<Template>> GenericMethods { get; } = new(StringComparer.Ordinal);
+            /// <summary>Those of them that change the object.</summary>
+            internal HashSet<Template> WritingGenerics { get; } = new(ReferenceEqualityComparer.Instance);
         }
 
         internal sealed class Binding(string name, NominalType type, bool owns, bool mutable,
@@ -786,8 +790,10 @@ public static partial class OresStructuredParser
                 bool staticMember = Take("static");
                 if (staticMember) Expect("fnc");
                 else if (!Take("mtd")) Take("fnc");
+                if (AtGenericMethod) { ReadGenericMethod(owner, publicMember, staticMember, suspendsMember); continue; }
                 AddMember(owner, ReadMethod(owner.Name, publicMember, staticMethod: staticMember, suspend: suspendsMember));
             }
+            CheckGenericOverloads(owner);
         }
 
         private Method ReadMethod(string? owner, bool isPublic, bool routine = false,
@@ -798,6 +804,8 @@ public static partial class OresStructuredParser
             if (constructor) { Expect("constructor"); name = "constructor"; }
             else if (named is not null) name = named;
             else name = owner is not null && Take("set") ? "set" : owner is null && currentScope.ModuleName is not null ? MemberName() : Name();
+            if (Current.Text == "<" && (owner is not null || actorKey is not null) && tokens[index + 1].Text is not ("lt" or "lifetime"))
+                throw Error("GENERIC", $"{name} cannot have type parameters; only functions and methods written inside a class can");
             if (Current.Text == "<")
                 return ReadLifetimeSelector(name, owner, isPublic, routine, constructor, staticMethod, suspend,
                     actorKey, signatureOnly);
@@ -1691,11 +1699,11 @@ public static partial class OresStructuredParser
             bool stored = SavesActorFrames && Storable(owner);
             string[] bases = [.. owner.Interfaces.Select(TypeCode), .. stored ? [$"ISourceFrameCells<{TypeIdentifier(owner.Name)}>"] : Array.Empty<string>()];
             string implements = bases.Length == 0 ? "" : " : " + string.Join(", ", bases);
-            Line(0, $"internal sealed {(owner.TypeArguments is null && !UsesColumns ? "" : "partial ")}class {TypeIdentifier(owner.Name)}{implements}");
+            Line(0, $"internal sealed {(owner.TypeArguments is null && owner.GenericMethods.Count == 0 && !UsesColumns ? "" : "partial ")}class {TypeIdentifier(owner.Name)}{implements}");
             Line(0, "{");
             foreach (Field field in owner.Fields)
             {
-                string visibility = field.Public ? "internal" : "private";
+                string visibility = MemberAccess(owner, field.Public);
                 if (field.Default == "default!")
                 {
                     string storage = FieldIdentifier(field.Name);
@@ -1724,8 +1732,10 @@ public static partial class OresStructuredParser
                 foreach (Method constructor in owner.Constructors)
                     EmitMethod(constructor);
             }
-            foreach (Method member in owner.Methods.Values.SelectMany(overloads => overloads))
-                if (owner.TypeArguments is null) EmitMethod(member);
+            // A body can add instances of a generic method, which are written later.
+            foreach (Method member in owner.Methods.Values.SelectMany(overloads => overloads).ToArray())
+                if (usedMembers.Contains(member)) continue;
+                else if (owner.TypeArguments is null) EmitMethod(member);
                 else if (ContractsOf(owner).Any(contract => contract.Methods.ContainsKey(member.Name))) UseMember(member);
             if (stored) EmitClassCells(owner);
             Line(0, "}");
@@ -1783,7 +1793,7 @@ public static partial class OresStructuredParser
             string resultCode = asyncMethod
                 ? declaration.Result.Void ? "Task" : $"Task<{TypeCode(declaration.Result)}>"
                 : TypeCode(declaration.Result);
-            string visibility = declaration.Owner is null || declaration.Constructor || declaration.Public ? "internal" : "private";
+            string visibility = declaration.Owner is null || declaration.Constructor ? "internal" : MemberAccess(classes[declaration.Owner], declaration.Public);
             if (declaration.Owner is { } ownerName && !declaration.Static &&
                 ContractsOf(classes[ownerName]).Any(contract => contract.Methods.ContainsKey(declaration.Name)))
                 visibility = "public";
@@ -3306,11 +3316,12 @@ public static partial class OresStructuredParser
 
         private Value StaticCall(Class owner, string member)
         {
+            if (GenericMethod(owner, member, isStatic: true) is { } generic) return Call(generic, TypeIdentifier(owner.Name) + ".", null);
             int arity = CallArity();
             if (!owner.Methods.TryGetValue(member, out List<Method>? overloads))
                 throw Error("CALL", "unknown static method " + member);
             Method? target = overloads.Find(candidate => candidate.Static && candidate.Parameters.Count == arity);
-            if (target is null || !target.Public && !SameOwner(method!.Owner, owner.Name))
+            if (target is null || !target.Public && !MayUsePrivate(owner))
                 throw Error("VISIBILITY", "no visible static method " + member);
             return Call(target, TypeIdentifier(owner.Name) + ".", null);
         }
@@ -3472,8 +3483,15 @@ public static partial class OresStructuredParser
                 }
                 if (receiver.Type.Shared || !classes.TryGetValue(receiver.Type.Name, out Class? owner))
                     throw Error("RECEIVER", "receiver is not an accessible nominal class");
-                bool sameOwner = SameOwner(method!.Owner, owner.Name);
+                bool sameOwner = MayUsePrivate(owner);
                 string code = receiver.Code + ".";
+                if (GenericMethod(owner, member, isStatic: false) is { } generic)
+                {
+                    if (generic.MutableReceiver) EnsureWritable(receiver);
+                    else EnsureReadable(receiver);
+                    receiver = Call(generic, code, receiver);
+                    continue;
+                }
                 if (Current.Text == "(" && MethodsNamed(owner, member) is { } overloads)
                 {
                     int arity = CallArity();
@@ -3496,12 +3514,12 @@ public static partial class OresStructuredParser
                 Field? field = owner.Fields.Find(field => field.Name == member);
                 if (field is null || !field.Public && !sameOwner)
                     throw Error("VISIBILITY", "unknown or private field " + member);
-                if (InLocalActorInit && !parsingAssignmentTarget && receiver.Binding?.Type.Name == localActors[method.ActorKey!].State?.Name &&
+                if (InLocalActorInit && !parsingAssignmentTarget && receiver.Binding?.Type.Name == localActors[method!.ActorKey!].State?.Name &&
                     receiver.Path.Length == 0 && (field.Default is "default!" or "null!") && !localActorInitialized.Contains(member))
                     throw Error("INIT", "actor state field read before initialization: " + member);
                 if (InMailActor && field.Type.Targets && !parsingAssignmentTarget)
                     throw Error("SEALED", "actor targets are used only through self." + member + ".broadcast");
-                if (method.Constructor && receiver.Binding == selfBinding && receiver.Path.Length == 0 &&
+                if (method!.Constructor && receiver.Binding == selfBinding && receiver.Path.Length == 0 &&
                     !initializingField && !initializedFields.Contains(member))
                     throw Error("INIT", "field read before initialization: " + member);
                 receiver = new Value(field.Type, field.Type.Scalar ? Access.Value : Access.Borrow,
@@ -3518,25 +3536,7 @@ public static partial class OresStructuredParser
             return receiver;
         }
 
-        private int CallArity()
-        {
-            int nested = 0, count = 0;
-            for (int cursor = index; cursor < tokens.Count; cursor++)
-            {
-                string text = tokens[cursor].Text;
-                // The commas of `new Pair<int, bool>(...)` separate no arguments.
-                if (TypeListEnd(tokens, cursor, signature: false) is > 0 and int types) { cursor = types; continue; }
-                if (text == "(" || text == "[") nested++;
-                else if (text == ")" || text == "]")
-                {
-                    if (--nested == 0)
-                        return cursor == index + 1 ? 0 : count + 1;
-                }
-                else if (text == "," && nested == 1) count++;
-                else if (text.Length == 0) break;
-            }
-            throw Error("CALL", "unterminated argument list");
-        }
+        private int CallArity() => Slices(tokens, index).Count;
 
         private Value ArrayRead(Value receiver, string indexCode, bool projection)
         {
