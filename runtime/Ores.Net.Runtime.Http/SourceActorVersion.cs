@@ -49,6 +49,10 @@ public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial
     internal bool StartsAs(SourceActorVersion other) => other.Create is not null && other.Name == Name && other.Kind == Kind &&
         other.Serial == Serial && other.Initial.SequenceEqual(Initial);
 
+    /// <summary>What a rollout by start argument chooses an actor by.</summary>
+    public static ulong? Key(long value) => (ulong)value;
+    public static ulong? Key(string value) => Ores.Net.Runtime.Deploy.AttoDeployRouteV1.TextKey(value);
+
     /// <summary>Whether this actor receives an <c>int</c> or a <c>bool</c>.</summary>
     internal bool ReadsScalar(bool flag)
     {

@@ -73,8 +73,9 @@ public sealed class SourceMailActorSlot
     public SourceMailActorRef Actor { get; }
     internal SourceMailActorSlot(SourceMailActorRef actor) => Actor = actor;
     /// <param name="initial">Writes the <c>init</c> arguments down, for a version in another program.</param>
+    /// <param name="key">The key of the argument at a position that is counted from 1, or null.</param>
     public void Spawn(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, SourceActorVersion? version = null,
-        Func<string>? initial = null) => SourceHttpEnvironment.StartReserved(Actor, factory, version, initial);
+        Func<string>? initial = null, Func<int, ulong?>? key = null) => SourceHttpEnvironment.StartReserved(Actor, factory, version, initial, key);
     public Lifetime Scope() => new(Actor);
 
     /// <summary>Ends the actor when its scope is left without a spawn.</summary>

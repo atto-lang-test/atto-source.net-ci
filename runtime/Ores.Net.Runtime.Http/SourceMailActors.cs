@@ -280,10 +280,10 @@ public sealed class SourceMailActorRef
     internal static SourceMailActorRef Spawn(long id, ActorRuntime runtime, HostContinuationScheduler scheduler, ActorKind kind,
         string name, bool serial, SourceMailQuiescence quiescence, Action<string> report, Func<Func<Task>, Task> enter,
         Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory,
-        ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0, bool nested = false, SourceActorVersion? version = null, string type = "")
+        ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0, bool nested = false, SourceActorVersion? version = null, string type = "", Func<int, ulong?>? key = null)
     {
         var actor = new SourceMailActorRef(runtime, name, serial ? 1 : MaximumLiveReceives,
-            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory, version) { Id = id, Workers = workers, Type = type };
+            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory, version) { Id = id, Workers = workers, Type = type, _key = key };
         // The DATA bound is enforced here. The runtime mailbox stays wider so
         // full DATA can never refuse a resumption or a stop.
         actor._actor = nested ? runtime.SpawnFromTurn(workers, kind, actor.Dispatch)
@@ -298,11 +298,29 @@ public sealed class SourceMailActorRef
     /// <summary>The type that `atto deploy` knows this actor by, also before it starts.</summary>
     internal string Type { get; private init; } = "";
 
-    internal void StartReserved(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, SourceActorVersion? version, SourceActorStart? chosen)
+    // The keys of the arguments it was first started with.
+    private Func<int, ulong?>? _key;
+    private (int Argument, ulong? Value) _keyUsed;
+
+    /// <summary>What a rollout chooses this actor by: itself, or with
+    /// <paramref name="argument"/> that start argument. Null if it has none yet.</summary>
+    internal ulong? RolloutKey(int argument)
+    {
+        if (argument == 0) return (ulong)Id;
+        lock (_gate)
+        {
+            if (_key is null) return null;
+            if (_keyUsed.Argument != argument) _keyUsed = (argument, _key(argument));
+            return _keyUsed.Value;
+        }
+    }
+
+    internal void StartReserved(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, SourceActorVersion? version, SourceActorStart? chosen, Func<int, ulong?>? key)
     {
         lock (_gate)
         {
             if (_factory is not null || _dropped) throw new InvalidOperationException("Actor slot was already spawned or dropped");
+            _key = key;
             // It may have mail that only the program that reserved it can read.
             bool now = chosen is not null && CountOldMailLocked(chosen.Version) == 0;
             (_factory, _version) = now ? (chosen!.Factory, chosen.Version) : (factory, version);
