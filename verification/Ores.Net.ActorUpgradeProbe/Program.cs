@@ -1,6 +1,7 @@
 // Upgrades live general actors of a running program to other compiled versions.
 //
 //   Ores.Net.ActorUpgradeProbe IMAGES [NAME]  runs every scenario, or those with this name
+//   Ores.Net.ActorUpgradeProbe pause IMAGES ROUNDS   measures how long an upgrade takes, see Pause.cs
 //   Ores.Net.ActorUpgradeProbe child PROGRAM SOCKET [CONTROL_SOCKET DRAIN_MS [STORE CONFIRM_MS]]
 //
 // The child runs one compiled program. The program owns stdin and stdout, so the
@@ -17,6 +18,7 @@ using Ores.Net.Runtime.Http;
 if (args is ["child", var guest, var socket, .. { Length: 0 or 2 or 4 } control])
     return await Child.RunAsync(guest, socket, control.FirstOrDefault(), control.Length == 0 ? 0 : int.Parse(control[1]),
         control.Length == 4 ? control[2] : null, control.Length == 4 ? int.Parse(control[3]) : 1);
+if (args is ["pause", var measured, var rounds]) return await Pause.RunAsync(Path.GetFullPath(measured), int.Parse(rounds));
 if (args is not [var images, .. { Length: <= 1 } name]) { Console.Error.WriteLine("usage: Ores.Net.ActorUpgradeProbe IMAGES [NAME]"); return 2; }
 return await Scenarios.RunAsync(Path.GetFullPath(images), name.FirstOrDefault(""));
 
