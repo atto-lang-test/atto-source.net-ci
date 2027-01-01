@@ -248,6 +248,12 @@ public sealed class SourceHttpEnvironment
         using var tcpScheduler = tcpNetwork ? runtime.CreateHostContinuationScheduler(1024) : null;
         var tcp = tcpScheduler is null ? null : new SourceTcpHost(reactor, tcpScheduler, rootCancellation.Token);
         var environment = new SourceHttpEnvironment(runtime, stdout, stderr, scheduler, reactor, rootCancellation, client, tcp);
+        if (SourceActorOperator.Installing.Value is { } actorOperator)
+        {
+            // Guest code must not find the operator in its own context.
+            SourceActorOperator.Installing.Value = null;
+            actorOperator.Attach(environment);
+        }
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int terminated = 0;
         // The OS signal publisher only publishes an event. The root
@@ -542,8 +548,9 @@ public sealed class SourceHttpEnvironment
     /// <summary>Admits a general actor and returns before its start hook runs.
     /// Mail sent meanwhile waits until the actor is ready.</summary>
     public static SourceMailActorRef SpawnMailActor(ActorKind kind, string name, bool serial,
-        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0) =>
-        AdmitMailActor(kind, name, serial, factory, supervised, mailboxCapacity);
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0,
+        SourceActorVersion? version = null) =>
+        AdmitMailActor(kind, name, serial, factory, supervised, mailboxCapacity, version);
 
     /// <summary>Gives out an actor's reference before the actor is spawned.</summary>
     public static SourceMailActorSlot ReserveMailActor(ActorKind kind, string name, bool serial) =>
@@ -557,7 +564,8 @@ public sealed class SourceHttpEnvironment
     }
 
     private static SourceMailActorRef AdmitMailActor(ActorKind kind, string name, bool serial,
-        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory, bool supervised, int mailboxCapacity)
+        Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory, bool supervised, int mailboxCapacity,
+        SourceActorVersion? version = null)
     {
         SourceHttpEnvironment environment = CurrentProcess();
         SourceMailActorRef? parent = SourceMailActorRef.Current;
@@ -571,7 +579,7 @@ public sealed class SourceHttpEnvironment
                 var actor = SourceMailActorRef.Spawn(++environment._nextMailActor, environment._runtime, environment._scheduler,
                     kind, name, serial, environment._mailQuiescence,
                     message => _ = environment._stderr?.WriteLineAsync(message, default),
-                    environment.InProcessContext, factory, workers, mailboxCapacity, nested: parent is not null);
+                    environment.InProcessContext, factory, workers, mailboxCapacity, nested: parent is not null, version);
                 environment._mailActors.Add(actor);
                 return actor;
             }
@@ -582,6 +590,8 @@ public sealed class SourceHttpEnvironment
             }
         }
     }
+
+    internal SourceMailActorRef[] MailActors() { lock (_mailActors) return _mailActors.ToArray(); }
 
     // Actor state stores a reference by its number, never by address.
     internal static SourceMailActorRef MailActor(long id)

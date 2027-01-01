@@ -185,6 +185,7 @@ public static partial class OresStructuredParser
                 string saved = !SavesActorFrames ? "" : $" : {(declared.Plain ? "ISourceFrameTag" : "ISourceFrameCells")}<{type}>";
                 Line(0, $"internal readonly record struct {type}(long Tag){saved}");
                 Line(0, "{");
+                if (SavesActorFrames) Line(1, $"public static string Definition => \"{Definition(new NominalType(EnumPrefix + declared.Key))}\";");
                 if (SavesActorFrames && declared.Plain) Line(1, $"public static {type} FromTag(long tag) => new(tag);");
                 foreach (var field in fields)
                     Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : "")}");
@@ -362,6 +363,7 @@ public static partial class OresStructuredParser
             foreach (Field field in owner.Fields) Line(2, $"this.{FieldIdentifier(field.Name)} = {ReadCell(field.Type)};");
             Line(1, "}");
             Line(1, $"internal static {type} Read(ref ReadOnlySpan<char> cells) => new(ref cells);");
+            Line(1, $"public static string Definition => \"{Definition(new NominalType(owner.Name))}\";");
             EmitCellsText(type);
         }
 
@@ -579,6 +581,36 @@ public static partial class OresStructuredParser
             if (shape!.Type.Void) throw Error("TYPE", "a match expression needs a value; use `do match` for effects");
             return new Value(result!, result!.Owned ? Access.Owned : Access.Value,
                 $"({subject.Code} is var {local} ? {arms}{UnreachedArm} : {UnreachedArm})", Writable: result.Owned && !result.Shared);
+        }
+
+        // `if a then x elif b then y else z fi` as a value.
+        private Value ReadConditionalValue()
+        {
+            borrowObserver?.Unavailable("conditional expression requires typed result ownership join");
+            NominalType? result = expectedExpression;
+            Value test = Expression(expected: Bool);
+            RequireType(test, Bool);
+            Expect("then");
+            conditionalDepth++;
+            var before = LiveBindings();
+            Value yes = Expression(expected: result);
+            var after = LiveBindings();
+            Restore(before);
+            Value no;
+            if (Take("elif")) no = ReadConditionalValue();
+            else
+            {
+                if (!Take("else")) throw Error("TYPE", "an if value needs an else part");
+                no = Expression(expected: result ?? yes.Type);
+                Expect("fi");
+            }
+            conditionalDepth--;
+            RequireType(no, yes.Type);
+            if (yes.Type.Void || yes.Type.Owned && (yes.Mode != Access.Owned || no.Mode != Access.Owned))
+                throw Error("OWNERSHIP", "the parts of an if value must give a copy or a new value");
+            Join(after, LiveBindings());
+            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({test.Code} ? {yes.Code} : {no.Code})",
+                Writable: yes.Type.Owned && !yes.Type.Shared);
         }
 
         private void SetInitialized(HashSet<string> fields)
