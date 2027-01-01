@@ -1565,7 +1565,8 @@ public static partial class OresStructuredParser
 
         private readonly Dictionary<string, StructuredFunction> functions = linking is null
             ? new(StringComparer.Ordinal) : new(linking.Methods, StringComparer.Ordinal);
-        private readonly Dictionary<string, StructuredFunction> visible = linking is null
+        // Replaced while a file-local module is read: its own members come first there.
+        private Dictionary<string, StructuredFunction> visible = linking is null
             ? new(StringComparer.Ordinal) : new(linking.Bindings, StringComparer.Ordinal);
         private readonly Dictionary<string, StructuredFunction> exports = new(StringComparer.Ordinal);
         private readonly List<string> functionOrder = linking is null ? new() : new(linking.MethodOrder);
@@ -1575,6 +1576,10 @@ public static partial class OresStructuredParser
         // "end" for `define module M as ... end`, "}" for `define module M { ... }`.
         private string moduleEnd = "end";
         private bool namespaceHeader;
+        private readonly HashSet<string> declaredModules = new(StringComparer.Ordinal);
+        private Dictionary<string, StructuredFunction>? outsideModule;
+        private readonly Dictionary<string, bool> moduleMembers = new(StringComparer.Ordinal);
+        private bool mayFillFile, declarationSeen;
         private int index, statements, loopDepth;
         private IrValueType activeReturnType = IrValueType.I64;
         // Only the scalar binding clause of an explicit -> Type :: body
@@ -1662,6 +1667,7 @@ public static partial class OresStructuredParser
                         ReadPatternTypeAlias();
                     else break;
                 }
+            JoinModulePaths(tokens, 0, [], plainNames: true);
             var program = ReadDeclarations(true);
             foreach (var token in tokens)
             {
@@ -1985,81 +1991,82 @@ public static partial class OresStructuredParser
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredFunction>(exports));
         }
 
-        // A parameter or local named like the first component of a used module
-        // path could also own the path, so neither reading may win silently
-        // (atto-spec dotted module names, rule 5). A callable that does not use
-        // the path keeps the name free.
-        private void RejectAmbiguousModulePaths(IReadOnlyList<SourceImport> imports)
-        {
-            var modules = imports.Where(import => import.Kind == "module")
-                .Select(import => import.Binding).ToHashSet(StringComparer.Ordinal);
-            if (!modules.Any(name => name.Contains('.'))) return;
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            var uses = new List<Token>();
-            for (int at = index; at < tokens.Count; at++)
-            {
-                string text = tokens[at].Text, next = Text(at + 1);
-                if (text == "define" || (text is "fnc" or "routine" && next != "(")) Finish();
-                if (!PortableUnicodeIdentifier.IsName(text) || (at > 0 && tokens[at - 1].Text == ".")) continue;
-                int count = Components(at);
-                while (count > 1 && !(modules.Contains(Path(at, count)) && Text(at + 2 * count - 1) == ".")) count--;
-                if (count > 1) uses.Add(tokens[at]);
-                // A call and a one-component module qualifier declare nothing.
-                else if (next != "(" && !(next == "." && modules.Contains(text))) names.Add(text);
-            }
-            Finish();
-
-            string Text(int at) => at < tokens.Count ? tokens[at].Text : "";
-            string Path(int at, int count) => string.Join('.', Enumerable.Range(0, count).Select(i => tokens[at + 2 * i].Text));
-            int Components(int at)
-            {
-                int count = 1;
-                while (count < 8 && Text(at + 2 * count - 1) == "." && PortableUnicodeIdentifier.IsName(Text(at + 2 * count))) count++;
-                return count;
-            }
-            void Finish()
-            {
-                foreach (var use in uses)
-                    if (names.Contains(use.Text))
-                        throw new FormatException($"E_MODULE_PATH_AMBIGUOUS: '{use.Text}' starts a dotted module name and is also a name in this scope; rename it or import the module with 'as' at offset {use.Offset}");
-                names.Clear();
-                uses.Clear();
-            }
-        }
-
         internal StructuredLinkedUnit ReadLinkedUnit()
         {
-            RejectAmbiguousModulePaths(ReadImports());
-            if (Current.Text == "define" && index + 2 < tokens.Count &&
-                tokens[index + 1].Text == "pub" && tokens[index + 2].Text == "module")
-            {
-                index += 3;
-                ReadModuleHeader();
-            }
-            else if (Current.Text == "pub" && index + 2 < tokens.Count &&
-                     tokens[index + 1].Text == "define" && tokens[index + 2].Text == "module")
-            {
-                index += 3;
-                ReadModuleHeader();
-            }
-            else if (Current.Text == "define" && index + 1 < tokens.Count &&
-                     tokens[index + 1].Text == "module")
-            {
-                if (linking!.ExpectedPackageNamespace is not null)
-                    throw Error("E_PACKAGE_NAMESPACE: package module must be public");
-                index += 2;
-                ReadModuleHeader();
-            }
+            IReadOnlyList<SourceImport> imports = ReadImports();
+            JoinModulePaths(tokens, index, imports.Where(import => import.Kind == "module").Select(import => import.Binding), plainNames: true);
+            foreach (SourceImport import in imports)
+                if (import.Kind != "fnc") declaredModules.Add(import.Binding);
+            if (AtModule(out _, out bool exposed) &&
+                linking!.ExpectedPackageNamespace is not null && !exposed)
+                throw Error("E_PACKAGE_NAMESPACE: package module must be public");
             var program = ReadDeclarations(linking!.Entry);
             return new StructuredLinkedUnit(program, declaredModule,
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredFunction>(exports));
         }
 
-        private void ReadModuleHeader()
+        private bool AtModule(out int after, out bool exposed)
         {
+            bool defined = exposed = false;
+            for (after = index; after < tokens.Count; after++)
+                if (tokens[after].Text == "define" && !defined) defined = true;
+                else if (tokens[after].Text == "pub" && !exposed) exposed = true;
+                else break;
+            return defined && after < tokens.Count && tokens[after++].Text == "module";
+        }
+
+        // A module may fill its file, which makes it the module that importers
+        // name, or stand beside other declarations, where its public functions
+        // are called through its name and stay inside the file.
+        private void OpenModule()
+        {
+            if (outsideModule is not null) throw Error("A module cannot be declared inside another module");
+            AtModule(out index, out _);
+            int at = Current.Offset;
+            mayFillFile = linking is not null && !declarationSeen;
+            declarationSeen = true;
             declaredModule = ModuleName();
+            if (!declaredModules.Add(declaredModule))
+                throw new FormatException($"Duplicate module '{declaredModule}' at offset {at}");
             if (Take("{")) moduleEnd = "}";
-            else Expect("as");
+            else { Expect("as"); moduleEnd = "end"; }
+            outsideModule = visible;
+            visible = new(visible, StringComparer.Ordinal);
+            moduleMembers.Clear();
+        }
+
+        private void CloseModule()
+        {
+            Expect(moduleEnd);
+            bool fillsFile = mayFillFile && Current.Text.Length == 0;
+            var inside = visible;
+            visible = outsideModule!;
+            outsideModule = null;
+            foreach (var (name, exposed) in moduleMembers)
+                if (!exposed) continue;
+                else if (fillsFile) exports.Add(name, inside[name]);
+                else visible.Add(declaredModule + "." + name, inside[name]);
+            if (!fillsFile) declaredModule = null;
+        }
+
+        // Whether the body that starts here is the last thing in the file apart
+        // from the closer of its module, which makes this `main` the entrypoint.
+        private bool BodyEndsModuleAndFile()
+        {
+            int at = index;
+            if (Current.Text == "{")
+            {
+                int open = 0;
+                for (; tokens[at].Text.Length != 0; at++)
+                    if (tokens[at].Text == "{") open++;
+                    else if (tokens[at].Text == "}" && --open == 0) break;
+            }
+            else
+            {
+                at = tokens.Count - 3;
+                if (tokens.Skip(index).Any(token => token.Text is "fnc" or "routine" or "module")) return false;
+            }
+            return at + 2 < tokens.Count && tokens[at + 1].Text == moduleEnd && tokens[at + 2].Text.Length == 0;
         }
 
         // One flat logical name such as foo.bar.baz (atto-spec import-selectors-v1).
@@ -2068,13 +2075,13 @@ public static partial class OresStructuredParser
         {
             string path = Name();
             for (int count = 1; Take("."); path += "." + Name())
-                if (++count > 8) throw Error("Module name exceeds eight components");
+                if (++count > MaxModuleComponents) throw Error("Module name exceeds eight components");
             return path;
         }
 
         private StructuredProgram Finish(string name, IReadOnlyList<StructuredStmt> body)
         {
-            if (declaredModule is not null && !namespaceHeader) Expect(moduleEnd);
+            if (outsideModule is not null) CloseModule();
             if (Current.Text.Length != 0) throw Error("Unexpected trailing token");
             return new StructuredProgram(name, body,
                 new System.Collections.ObjectModel.ReadOnlyDictionary<string, StructuredFunction>(
@@ -2155,8 +2162,20 @@ public static partial class OresStructuredParser
             // recursion, mutual recursion and forward references fail closed.
             while (true)
             {
-                if (!entry && (Current.Text.Length == 0 || Current.Text == moduleEnd))
+                if (!frozenProvider && AtModule(out _, out _))
+                {
+                    OpenModule();
+                    continue;
+                }
+                if (outsideModule is not null && Current.Text == moduleEnd &&
+                    !(mayFillFile && tokens[index + 1].Text.Length == 0))
+                {
+                    CloseModule();
+                    continue;
+                }
+                if (!entry && (Current.Text.Length == 0 || outsideModule is not null && Current.Text == moduleEnd))
                     return Finish("library", Array.Empty<StructuredStmt>());
+                declarationSeen = true;
                 bool defined = false, exposed = false;
                 while (Current.Text is "define" or "pub")
                 {
@@ -2332,7 +2351,7 @@ public static partial class OresStructuredParser
                 }
                 if (resultType == IrValueType.FixedArrayI64)
                     throw Error("E_ARRAY_ABI_UNSUPPORTED: fixed array method results need verified scalar layout ABI");
-                if (name == "main" && entry)
+                if (name == "main" && entry && (outsideModule is null || mayFillFile && BodyEndsModuleAndFile()))
                 {
                     if (visible.ContainsKey(name)) throw Error("Entry main conflicts with an imported callable");
                     activeReturnType = IrValueType.I64;
@@ -2345,7 +2364,10 @@ public static partial class OresStructuredParser
                 }
                 if (frozenNamespaceBindings.ContainsKey(name))
                     throw Error("E_DUPLICATE: provider callable shadows namespace binding");
-                if (visible.ContainsKey(name))
+                // A module member may reuse the name of a function outside the
+                // module, but not of an import or of another member.
+                if (outsideModule is null ? visible.ContainsKey(name)
+                    : moduleMembers.ContainsKey(name) || linking?.Bindings.ContainsKey(name) == true)
                     throw new FormatException($"Duplicate typed helper at offset {at}");
                 if (functions.Count + (trapped ? 2 : 1) > MaxHelpers)
                     throw Error("Typed helper declaration budget exceeded");
@@ -2369,14 +2391,24 @@ public static partial class OresStructuredParser
                 StructuredExpr? inlineReturn =
                     helperBody.Count == 1 && helperBody[0] is StructuredReturn only
                         ? only.Value : null;
-                string methodName = linking?.CanonicalName(name) ?? (frozenMethodPrefix + name);
+                string path = outsideModule is null ? name : declaredModule + "." + name;
+                // A module that fills its file keeps the plain member names in the
+                // emitted assembly, so a first module takes them until it has ended.
+                string emitted = mayFillFile && outsideModule is not null ? name : path;
+                if (linking is not null && functions.ContainsKey(linking.CanonicalName(emitted))) emitted = "." + name;
+                string methodName = linking?.CanonicalName(emitted) ?? (frozenMethodPrefix + path);
                 var declaration = new StructuredFunction(methodName,
                     Array.AsReadOnly(parameters.ToArray()), resultType,
                     inlineReturn, helperBody);
                 if (trapped) declaration = WrapTrappedCallable(declaration, at);
                 functions.Add(methodName, declaration);
-                visible.Add(name, declaration);
-                if (exposed) exports.Add(name, declaration);
+                visible[name] = declaration;
+                if (outsideModule is not null)
+                {
+                    moduleMembers.Add(name, exposed);
+                    visible[path] = declaration;
+                }
+                else if (exposed) exports.Add(name, declaration);
                 functionOrder.Add(methodName);
             }
         }
