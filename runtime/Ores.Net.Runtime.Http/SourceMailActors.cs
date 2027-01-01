@@ -665,7 +665,7 @@ public sealed class SourceMailActorRef
                 (Frame Scheduler, Task Task) resume;
                 lock (_gate)
                     if (!_resumes.Remove(BinaryPrimitives.ReadInt64LittleEndian(bytes[1..]), out resume)) return;
-                if (_holder is not null && _holder.Held != resume.Task) _heldResumes.Enqueue(resume);
+                if (_holder is not null && !(_holder == resume.Scheduler && resume.Task is OutputSegment)) _heldResumes.Enqueue(resume);
                 else Run(context, resume.Scheduler, resume.Task);
                 return;
             }
@@ -1153,6 +1153,9 @@ public sealed class SourceMailActorRef
         frame.Owner.CommitTurn();
     }
 
+    /// <summary>What goes on after output. Nothing else of a frame runs while the frame holds the turn for it.</summary>
+    private sealed class OutputSegment(Action continuation) : Task(continuation);
+
     /// <summary>One live receive or lifecycle hook. C# captures this scheduler
     /// at each await, so a timer or I/O completion can only post a resumption
     /// to the mailbox.</summary>
@@ -1174,14 +1177,16 @@ public sealed class SourceMailActorRef
         /// <summary>Set when something in this receive panicked.</summary>
         internal Exception? Panic { get; set; }
 
-        /// <summary>The only segment that may run while this frame is the holder.</summary>
-        internal Task? Held { get; private set; }
-
         internal void HoldUntil(Task output, Action continuation)
         {
             Hold();
-            var resume = Held = new Task(continuation);
-            output.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(() => resume.Start(this));
+            var resume = new OutputSegment(continuation);
+            output.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(() =>
+            {
+                // A function that printed has returned to the one that called it, in the same turn.
+                if (s_running == this) resume.RunSynchronously(this);
+                else resume.Start(this);
+            });
         }
 
         internal void InTurn(ActorContext turn, Action<SourceMail> action)

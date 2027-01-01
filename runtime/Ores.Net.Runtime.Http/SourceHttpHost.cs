@@ -144,7 +144,7 @@ public sealed class SourceHttpEnvironment
             bool terminated = await RunCoreAsync(async () =>
             {
                 try { result = await main(); }
-                catch (GuestSignal failure)
+                catch (GuestSignal failure) when (failure is not GuestPanicSignal)
                 {
                     await ErrorLineAsync(failure.Error.Message);
                     result = 2;
@@ -152,6 +152,12 @@ public sealed class SourceHttpEnvironment
                 if (CurrentEnvironment.Value is { } environment) environment._succeeded = result == 0;
             }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
             return terminated ? 143L : result;
+        }
+        // A panic does not count as a program that completed.
+        catch (GuestPanicSignal failure)
+        {
+            await Console.Error.WriteLineAsync(failure.Error.Message).ConfigureAwait(false);
+            return 2;
         }
         catch (SourceActorFailureException failure)
         {
