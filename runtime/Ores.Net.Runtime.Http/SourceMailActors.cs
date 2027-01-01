@@ -579,7 +579,7 @@ public sealed class SourceMailActorRef
     {
         var resumed = new SourceLocalActorContext(context) { Stored = values };
         SourceMailActorBehavior? behavior = null;
-        InContext(() => behavior = version.Resume(resumed).GetAwaiter().GetResult());
+        InContext(() => behavior = version.Resume(resumed));
         if (behavior!.State is { } state)
         {
             state.TurnScoped = true;
@@ -588,7 +588,8 @@ public sealed class SourceMailActorRef
         _behavior = behavior;
     }
 
-    private void InContext(Action body) => _enter(() => { body(); return Task.CompletedTask; }).GetAwaiter().GetResult();
+    // Nothing here suspends, so the task is complete when it is returned.
+    private void InContext(Action body) => GuestAwaitResults.ObserveCompleted(_enter(() => { body(); return Task.CompletedTask; }));
 
     private void Start(ActorContext context)
     {

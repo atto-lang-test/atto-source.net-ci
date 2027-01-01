@@ -29,7 +29,7 @@ public sealed record SourceActorMigration(IReadOnlyList<SourceActorField> Fields
 /// <param name="Restart">Builds it after a failure, which runs <c>on_start</c> but not <c>init</c>.</param>
 public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial, IReadOnlyList<string> Initial,
     IReadOnlyList<SourceActorMessage>? Messages, IReadOnlyList<SourceActorField> Fields,
-    Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> Resume,
+    Func<SourceLocalActorContext, SourceMailActorBehavior> Resume,
     Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> Restart,
     IReadOnlyList<SourceActorMigration> UpgradesFrom, IReadOnlyList<SourceActorMigration> DowngradesTo)
 {

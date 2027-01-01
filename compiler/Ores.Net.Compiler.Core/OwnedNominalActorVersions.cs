@@ -341,7 +341,7 @@ public static partial class OresStructuredParser
                 Line(3, $"var actorState = new {TypeIdentifier(storage.Name)}(context);");
                 Line(3, "actorState.RequireInitialized(context);");
             }
-            Line(3, $"return Task.FromResult({behavior});");
+            Line(3, $"return {behavior};");
             Line(2, "},");
             Line(2, $"{FactoryIdentifier(actor.Key)}({string.Join(", ", initial.Select(_ => "default!"))}),");
             Line(2, $"{Blocks(reverse: false)}, {Blocks(reverse: true)});");
