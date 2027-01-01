@@ -126,7 +126,7 @@ internal static class OwnedNominalGenericTests
         Reject(Functions + Entry("return apply(inc, true);"), "TYPE");
         Reject(Functions + Entry("val f = inc; return f();"), "CALL");
         Reject("fnc eat(take! Array<int> a): int { return 0; }" + Entry("val f = eat; return 0;"), "FUNCTION");
-        Reject("susp fnc wait(): int { return 0; }" + Entry("val f = wait; return 0;"), "FUNCTION");
+        Reject("susp fnc wait(): int { return 0; }" + Entry("val f = wait; return f();"), "BORROW");
         Reject(Functions + Entry("val Channel<(fnc(int) => int)> c = Channel<(fnc(int) => int)>.bounded(1); return 0;"), "FUNCTION");
     }
 
