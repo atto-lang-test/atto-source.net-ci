@@ -190,6 +190,19 @@ Every actor type of the program is a cohort with its name. The protocol is
 - An operation runs once. A repeated request gets the first answer again.
 - A replaced image is unloaded once no actor or suspended receive uses it.
 
+### By service name
+
+Instead of a path, give the name of the service:
+
+```csharp
+Deploy = SourceActorDeploy.ForService("shop", ProgramActors.Versions, SourceActorImage.LoadAsync)
+```
+
+`atto-deploy inspect --service shop` then finds all its processes, also those of
+LLVM programs with that name. Each process has the socket `DIR/shop/PID.sock`. DIR is
+`$ATTO_DEPLOY_DIR`, or `/tmp/atto-deploy-UID`. The next process that starts removes
+the socket of one that crashed.
+
 ### By customer
 
 If an actor is started with what it belongs to, such as

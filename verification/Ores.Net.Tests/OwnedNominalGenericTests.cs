@@ -55,6 +55,8 @@ internal static class OwnedNominalGenericTests
         GenericFunctions();
         FunctionValues();
         Lambdas();
+        LambdaState();
+        SharedMembers();
         Aliases();
         if (Failures.Count != 0) throw new Exception(string.Join("\n---\n", Failures));
         Console.WriteLine("PASS .NET generic functions and classes, function values and lambdas");
@@ -133,8 +135,8 @@ internal static class OwnedNominalGenericTests
         Emit(Functions + Entry("val int by = 3; return apply(|x| -> x * by, 2) + apply(|x: int| -> x, 1) + apply(|int x| : int -> { return x; }, 1);"));
         Emit(Entry("val f = || -> 7; val g = |int a, int b| -> a + b; return f() + g(1, 2);"));
         Reject(Entry("val f = |x| -> x; return 0;"), "TYPE");
-        // A lambda keeps copies, so it cannot use a variable that may change or an object.
-        Reject(Functions + Entry("let int by = 3; set by <- 4; return apply(|x| -> x * by, 2);"), "CAPTURE");
+        // A lambda copies a variable that it only reads. It cannot keep an object.
+        Has(Functions + Entry("let int by = 3; val (fnc(int) => int) f = |x| -> x * by; set by <- 4; return apply(f, 2);"), "Func<long, Func<long, long>>");
         Reject(Functions + Entry("val Array<int> a = [1]; return apply(|x| -> x + a.size, 2);"), "CAPTURE");
         Reject("define class C as let int n = 1; pub make(): (fnc() => int) { return || -> self.n; } end" + Entry("return 0;"), "RECEIVER");
         Reject(Functions + Entry("return apply(|int x| -> x > 1, 2);"), "TYPE");
@@ -144,6 +146,55 @@ internal static class OwnedNominalGenericTests
         Reject(Entry("val (a, b) = (1, 2); a = 3; return a;"), "OWNERSHIP");
         Reject(Entry("val (a, b) = (1, true); return a;"), "TYPE");
         Reject(Entry("val (a, b) = (1, 2, 3); return a;"), "TYPE");
+    }
+
+    private static void LambdaState()
+    {
+        const string step = "let int n = 0; val f = || : int -> { set n <- n + 1; return n; }; ";
+        Emit(Entry(step + "return f() + f();"));
+        // The lambda owns a variable that it changes.
+        Reject(Entry(step + "return f() + n;"), "CAPTURE");
+        Reject(Entry(step + "set n <- 5; return f();"), "CAPTURE");
+        Reject(Entry("let String s = \"a\"; val f = || : void -> { set s <- s + \"b\"; }; set s <- \"c\"; f(); return 0;"), "CAPTURE");
+        Reject(Entry("let int n = 0; if n == 0 do " + step[15..] + "val int a = f(); fi return n;"), "CAPTURE");
+        Reject(Entry("let int n = 0; for (let int i = 0; i < 2; i++) do " + step[15..] + "val int a = f(); done return 1;"), "OWNERSHIP");
+        Reject(Entry("val int n = 0; " + step[15..] + "return f();"), "OWNERSHIP");
+        // The result type comes from the first return, and every path has to return.
+        Emit(Entry("val f = |int n| -> { if n < 0 do return \"neg\"; fi return \"pos\"; }; return f(1) == \"pos\" ? 1 : 0;"));
+        Reject(Entry("val f = |int n| -> { if n < 0 do return \"neg\"; fi return 1; }; return 0;"), "TYPE");
+        Reject(Entry("val f = |int n| : int -> { if n < 0 do return 1; fi }; return 0;"), "RETURN");
+        Reject(Entry("for (let int i = 0; i < 2; i++) do val f = || : void -> { break; }; f(); done return 1;"), "FLOW");
+        // Only one task may hold a function, because it may change what it keeps.
+        const string run = "define class Box as pub val (fnc(int) => int) f; pub constructor((fnc(int) => int) f) { self.f = f; } end\n" +
+            "fnc inc(int x): int { return x + 1; }\nsusp fnc run((fnc(int) => int) f): int { await process.sleep_async(1); return f(1); }\n" +
+            "susp fnc open(take! Box b): int { await process.sleep_async(1); return b.f(1); }\npub susp fnc main(): int { val g = inc; ";
+        Emit(run + "return await run(g); }");
+        Emit(run + "val t = task<int> { let int k = 1; val h = || : int -> { set k <- k + 1; return k; }; return h(); }; return await t; }");
+        Reject(run + "val Future<int> a = run(g); return await a; }", "BORROW");
+        Reject(run + "val Future<int> a = open(new Box(g)); return await a; }", "BORROW");
+        Reject(run + "val t = task<int> { return g(1); }; return await t; }", "FUNCTION");
+        Reject(run + "val t = task<Box> { return new Box(inc); }; val b = await t; return 1; }", "FUNCTION");
+        Reject(run + "val ch = Channel<Box>.bounded(1); writech ch, new Box(g); return 1; }", "FUNCTION");
+        Reject(run + "let int k = 1; val t = task<int> { val h = || : int -> { set k <- k + 1; return k; }; return h(); }; return await t; }", "OWNERSHIP");
+    }
+
+    // The bodies are the shared functions of alloc/option_with and alloc/result_with.
+    private static void SharedMembers()
+    {
+        const string point = "define class P as pub val int x; pub constructor(int x) { self.x = x; } end\n";
+        Has(Entry("val Option<int> o = Some(3); return o.map(|v| -> v > 1).unwrap_or(false) ? o.unwrap_or(0) : 0;"), "map_of_int_bool(");
+        Has(Entry("val Result<int, String> r = Err(\"abc\"); return r.map_err(|s| -> s.length).unwrap_or_else(|int n| -> n);"), "map_err_of_int_String_int(");
+        Emit(Entry("val Option<Result<int, String>> t = Some(Ok(5)); return t.transpose().is_ok() ? 1 : 0;"));
+        Has(point + Entry("val Option<P> o = Some(new P(1)); return o.map(|P p| -> p.x).unwrap_or(0);"), "OwnedMove.Take(");
+        Reject(point + Entry("val Option<P> o = Some(new P(1)); val int a = o.map(|P p| -> p.x).unwrap_or(0); return o.is_some() ? a : 0;"), "MOVED");
+        Reject(Entry("val Option<int> o = Some(1); return o.map_err(|int e| -> e).unwrap_or(0);"), "TAGGED");
+        Reject(Entry("val Option<int> o = Some(1); return o.map().unwrap_or(0);"), "GENERIC");
+        // A program without a member compiles to the same code as before.
+        if (Emit(Entry("val Option<int> o = Some(1); return o.unwrap();")).Contains("u1_", StringComparison.Ordinal))
+            Failures.Add("the shared members are compiled without being used");
+        // A lambda can leave out types that other arguments give.
+        Has("fnc turn<T, U>(T value, (fnc(T) => U) change): U { return change(value); }" + Entry("return turn(20, |n| -> n > 3) ? turn(4, |n| -> n * 2) : 0;"),
+            "turn_of_int_bool(", "turn_of_int_int(");
     }
 
     private static void Aliases()
