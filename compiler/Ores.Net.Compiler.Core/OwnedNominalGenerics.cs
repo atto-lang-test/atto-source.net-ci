@@ -15,8 +15,8 @@ public static partial class OresStructuredParser
             internal Class? Owner { get; init; }
             internal bool Static { get; init; }
             internal int End { get; set; }
-            /// <summary>The parameters written `T: Eq`, whose values can be compared.</summary>
-            internal required HashSet<string> Comparable { get; init; }
+            /// <summary>What a parameter promises: `Eq` if its values can be compared, `Sendable` if a task may have them.</summary>
+            internal required Dictionary<string, string> Limits { get; init; }
             /// <summary>Methods written outside a generic class: `mtd (mut self: Box&lt;T&gt;) name`, after `mtd`.</summary>
             internal List<(SourceScope Scope, int At, bool Public, bool Suspend)> Methods { get; } = [];
         }
@@ -65,9 +65,12 @@ public static partial class OresStructuredParser
                     }
                     index = at + 1;
                     string name = currentScope.Canonical(Name());
-                    if (!TryReadTypeParameters(out string[] parameters, out HashSet<string> comparable)) continue;
-                    if (!templates.TryAdd(name, new Template(kind, scope, index, parameters, isPublic, suspend) { Comparable = comparable }))
+                    if (!TryReadTypeParameters(out string[] parameters, out Dictionary<string, string> limits)) continue;
+                    if (kind != TemplateKind.Function && limits.ContainsValue("Sendable"))
+                        throw Error("GENERIC", "only a function can limit a type parameter to Sendable: a class is checked where its suspending methods are called");
+                    if (!templates.TryAdd(name, new Template(kind, scope, index, parameters, isPublic, suspend) { Limits = limits }))
                         throw Error("DUPLICATE", "generic declaration " + name);
+                    if (suspend && kind == TemplateKind.Function) RequireSendableParameters(name, parameters, limits);
                 }
             }
             foreach (SourceScope scope in sourceScopes)
@@ -87,10 +90,31 @@ public static partial class OresStructuredParser
             }
         }
 
-        // `<T, U: Eq>`. A lifetime binder among them belongs to another feature.
-        private bool TryReadTypeParameters(out string[] parameters, out HashSet<string> comparable)
+        // A function that may wait can go on in another thread, so what it takes and
+        // returns has to be safe there: atto-spec language/generic-callables-v1.md.
+        private void RequireSendableParameters(string name, string[] parameters, Dictionary<string, string> limits)
         {
-            comparable = new HashSet<string>(StringComparer.Ordinal);
+            int start = index;
+            for (; Current.Text is not ("{" or ";" or ""); index++)
+                if (parameters.Contains(Current.Text) && tokens[index - 1].Text != "." && limits.GetValueOrDefault(Current.Text) != "Sendable")
+                    throw Error("GENERIC", $"E_GENERIC_BOUND: {PlainName(name)} may wait while it holds a {Current.Text}, so it needs `{Current.Text}: Sendable`");
+            index = start;
+        }
+
+        private bool IsSendable(NominalType type) => !ContainsFunction(type) && !ContainsNioOwner(type);
+
+        // A class and a method cannot state the limit, so every call of a method that may wait proves it.
+        private void RequireSendableArguments(Method target)
+        {
+            foreach (var (parameter, argument) in target.TypeArguments ?? new Dictionary<string, NominalType>())
+                if (!IsSendable(argument))
+                    throw Error("GENERIC", $"E_GENERIC_BOUND: {PlainName(target.Name)} may wait, so its {parameter} has to be Sendable, and {DescribeType(argument)} is not");
+        }
+
+        // `<T, U: Eq, V: Sendable>`. A lifetime binder among them belongs to another feature.
+        private bool TryReadTypeParameters(out string[] parameters, out Dictionary<string, string> limits)
+        {
+            limits = new Dictionary<string, string>(StringComparer.Ordinal);
             var names = new List<string>();
             parameters = [];
             Expect("<");
@@ -101,8 +125,10 @@ public static partial class OresStructuredParser
                 if (names.Contains(parameter)) throw Error("DUPLICATE", "type parameter " + parameter);
                 names.Add(parameter);
                 if (!Take(":")) continue;
-                if (!Take("Eq")) throw Error("GENERIC", "Eq is the only limit a type parameter can have here, not " + Current.Text);
-                comparable.Add(parameter);
+                if (Current.Text is not ("Eq" or "Sendable"))
+                    throw Error("GENERIC", "a type parameter can be limited to Eq or Sendable, not to " + Current.Text);
+                limits.Add(parameter, Current.Text);
+                index++;
             } while (Take(","));
             Expect(">");
             parameters = [.. names];
@@ -160,7 +186,10 @@ public static partial class OresStructuredParser
             foreach (var (parameter, argument) in template.Parameters.Zip(arguments))
             {
                 if (argument.Void) throw Error("TYPE", "void cannot be a type argument");
-                if (template.Comparable.Contains(parameter) && !argument.Scalar && !argument.Enum)
+                string? limit = template.Limits.GetValueOrDefault(parameter);
+                if (limit == "Sendable" && !IsSendable(argument))
+                    throw Error("GENERIC", $"E_GENERIC_BOUND: {PlainName(name)} needs a Sendable {parameter}, and {DescribeType(argument)} is not");
+                if (limit == "Eq" && !argument.Scalar && !argument.Enum)
                     throw Error("EQUALITY", $"{PlainName(name)} compares {parameter}, and {DescribeType(argument)} has no equality");
             }
             return ("_of" + string.Concat(arguments.Select(argument => "_" + IdentifierPart(DescribeType(argument)))),
