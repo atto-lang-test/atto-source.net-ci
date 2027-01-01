@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace Ores.Net.Compiler;
 
 // `option.map(f)` and the other members of Option and Result whose bodies are shared
@@ -14,19 +17,23 @@ public static partial class OresStructuredParser
             "map", "map_err", "and_then", "or_else", "unwrap_or", "unwrap_or_else", "ok", "ok_or", "ok_or_else", "flatten", "transpose",
         };
 
-        // Compiled only into a program that uses a member, as units of their own.
+        // Exact copies from atto-common-source 56e7d6e6, in stdlib/alloc. They are compiled
+        // only into a program that uses a member, as units of their own.
         private static readonly ResolvedSourceUnit[] SharedMemberUnits =
         [
-            SharedMemberUnit("option_with", "Atto.Lib.Alloc.OptionWith"),
-            SharedMemberUnit("result_with", "Atto.Lib.Alloc.ResultWith"),
+            SharedMemberUnit("option_with", "Atto.Lib.Alloc.OptionWith", "8987a2bbaf01e19a76a0f20be3468692e25c1dd4b052a66582b4dfa44c02ccdc"),
+            SharedMemberUnit("result_with", "Atto.Lib.Alloc.ResultWith", "eedcc2af1661f423e2a34ec5f1c6c80e933f0b345cf3cea0218657f91e62d038"),
         ];
 
-        private static ResolvedSourceUnit SharedMemberUnit(string name, string resource)
+        private static ResolvedSourceUnit SharedMemberUnit(string name, string resource, string sha256)
         {
             using var stream = typeof(OresStructuredParser).Assembly.GetManifestResourceStream(resource)
                 ?? throw new InvalidOperationException("the compiler lacks its copy of " + name);
-            using var reader = new StreamReader(stream);
-            return new ResolvedSourceUnit(SharedPrefix + name, reader.ReadToEnd(), false, null, []);
+            using var bytes = new MemoryStream();
+            stream.CopyTo(bytes);
+            if (Convert.ToHexStringLower(SHA256.HashData(bytes.ToArray())) != sha256)
+                throw new InvalidOperationException("the copy of " + name + " differs from atto-common-source");
+            return new ResolvedSourceUnit(SharedPrefix + name, Encoding.UTF8.GetString(bytes.ToArray()), false, null, []);
         }
 
         private static bool NeedsSharedMembers(IReadOnlyList<ResolvedSourceUnit> units, SourceScope[] scopes) =>
