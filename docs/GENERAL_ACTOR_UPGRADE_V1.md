@@ -35,6 +35,18 @@ was, unless both versions have:
 | `E_UPGRADE_MIGRATE_MISSING` | a field was removed, renamed or retyped, and no block fits |
 | `E_UPGRADE_FIELD_UNSOURCED` | a new field has no literal, or a start hook replaces it |
 
+The compiler can tell before anything is shipped:
+
+```sh
+oresnet check-actor-upgrade v1/program.atto v2/program.atto
+```
+
+It applies the same rule as the running program. It prints every refusal and
+exits with 1, or exits with 0 and lists the messages that changed and whether
+the actor or its senders should be upgraded first. An actor that the new version
+no longer defines is refused with `E_UPGRADE_ACTOR_REMOVED`. Imports are looked
+up next to each program.
+
 ## Other messages
 
 Both versions can read a message if its type is the same, by its full

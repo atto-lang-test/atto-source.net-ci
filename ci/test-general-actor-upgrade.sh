@@ -64,4 +64,31 @@ start level-inplace counter "s/^define actor Counter/define enum Level { Low, Mi
 # The old enum stays as it was, and the block converts to a new one.
 start level2 counter "s/^define actor Counter/$level\ndefine enum Height { Flat, Peak { size: int, rest: int } }\n&/" "s/$label/let Height height = Height.Flat;/" 's/  init(int first)/  upgrade from (int count, Level level) as |old, s| -> { s.height = match old.level over on Level.Low -> Height.Flat, on Level.High { size } -> Height.Peak { size: size, rest: 0 } end; }\n&/' 's/val label = .*/val height = self.handle_state(critical-read |s| -> s.height);/' 's/"one " + label +/"two " + (match height over on Height.Flat -> "flat", on Height.Peak { size, rest } -> "peak" + to_string(size) + "\/" + to_string(rest) end) +/'
 for pid in "${pids[@]}"; do wait "$pid"; done
+# What the compiler says before an upgrade. The probe compares it with the live answer.
+check() { # OLDER NEWER EXPECTED_STATUS
+  local status=0
+  dotnet "$work/compiler/oresnet.dll" check-actor-upgrade "$work/source/$1/program.atto" "$work/source/$2/program.atto" \
+    > "$work/$2.allowed" 2> "$work/$2.refused" || status=$?
+  [[ $status == "$3" ]] || { echo "check $1 $2: status $status" >&2; cat "$work/$2.refused" >&2; return 1; }
+}
+pids=()
+for name in init serial retyped renamed wrong-block started; do check counter "counter-$name" 1 & pids+=($!); done
+check counter counter-more 0 & pids+=($!)
+check desk desk-variants 0 & pids+=($!)
+check desk till-field 0 & pids+=($!)
+check counter relay1 1 & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+echo "E_UPGRADE_ACTOR_REMOVED: actor Counter: not defined by this version" | diff - "$work/relay1.refused"
+diff - "$work/desk-variants.allowed" <<'END'
+actor Till: can be upgraded while it runs
+actor Desk: can be upgraded while it runs
+actor Desk: the old code finishes queued Step.Old messages; later ones are refused with CLOSED, so upgrade their senders too
+actor Desk: Step.Fresh messages are refused until it has switched, so upgrade it before their senders
+END
+diff - "$work/till-field.allowed" <<'END'
+actor Till: can be upgraded while it runs
+actor Till: the old code finishes queued Entry messages; later ones are refused with CLOSED, so upgrade their senders too
+actor Till: Entry messages are refused until it has switched, so upgrade it before their senders
+actor Desk: can be upgraded while it runs
+END
 dotnet "$work/probe/Ores.Net.ActorUpgradeProbe.dll" "$work"
