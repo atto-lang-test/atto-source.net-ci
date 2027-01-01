@@ -1,5 +1,4 @@
 // flags: --carriers 1 --threads 4
-// scheduled: yes
 // flags: --carriers 4 --threads 4
 // order: shared 30 | own 30 | 90
 // Tasks, shared and isolated actors and native threads work for each other.
@@ -12,7 +11,7 @@ define class Ask implements UnaryRequest<int> as pub val int value; end
 define unary actor Echo receives Ask sends int as
   receive(ActorMail<Ask> mail): int { return mail.value.value; }
 end
-define actor Shared as
+define actor Common as
   let int sum = 0;
   susp receive(ActorMail<int> mail): void using state.write {
     await process.sleep_async(1);
@@ -36,7 +35,7 @@ define isolated actor Own as
 end
 pub susp fnc main(): int {
   val echo = await spawn Echo();
-  val shared = await spawn Shared();
+  val shared = await spawn Common();
   val own = await spawn Own();
   let int sum = 0;
   for (let int i = 0; i < 3; set i <- i + 1) {

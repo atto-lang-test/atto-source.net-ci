@@ -67,6 +67,21 @@ the body awaits the failed child itself.
 wait if they are written in a `susp` function. They do not run after a panic inside
 an actor. An error that leaves a `defer` is a panic.
 
+A program can also start threads of its own, for long computation that should not
+occupy a pool:
+
+```atto
+let handle = thread.create(count_primes, 1000000) with { name = "primes"; }.run();
+let count = await handle.join();
+```
+
+`ATTO_THREADS` says how many may run at once. Without it there are none, and `run`
+fails. `name` has 1 to 15 bytes, and `stack_size` 256 KiB to 1 GiB. A thread that is
+not run, or a handle that is not joined, does not compile. The function takes one
+argument, does not suspend, and does not print. If the wait for a thread is
+cancelled, the thread runs to its end and its result is dropped. The program ends
+after its threads, except when it is told to stop.
+
 When the program gets SIGTERM, waits in `main`, in tasks and in general actors are
 cancelled. Mail that an actor had not begun is dropped, and its `tear_down` runs.
 After the signal, cleanup has five seconds for its own waits. Then those are cancelled too.

@@ -1,5 +1,5 @@
 // flags: --threads 4
-// order: joined 1 | not joined | void done | trapped 3 | branch 6 | last 9
+// order: joined 1 | not joined | void done | trapped 3 | branch 6 | last 9 | plain 5
 // The ways in which a handle can be used up.
 define class Box as
   pub val int n;
@@ -47,5 +47,7 @@ pub susp fnc main(): int {
   end
   stdio.println("branch " + to_string(await either(true)));
   val c = await ends_loop();
+  let plain = (trap! thread.create(work, 5).run()).unwrap();
+  stdio.println("plain " + to_string(await plain.join()));
   return 42;
 }
