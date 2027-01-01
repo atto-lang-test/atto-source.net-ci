@@ -274,7 +274,7 @@ define module path as
 
     pub constructor(String spelling, bool windows) {
       if normalized_depth(spelling, windows) < 0; do
-        rt fail("std/path: invalid relative path");
+        throw! new Error("std/path: invalid relative path");
       fi
       self.spelling = spelling;
       self.windows = windows;
