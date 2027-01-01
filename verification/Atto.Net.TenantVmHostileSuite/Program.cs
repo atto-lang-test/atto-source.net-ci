@@ -6,6 +6,7 @@ using Atto.Net.Tenancy;
 
 if (args is ["atto", _, _, _]) return AttoSuite.Run(Path.GetFullPath(args[1]), args[2], args[3]);
 if (args is ["files", _, _]) return FilesSuite.Run(Path.GetFullPath(args[1]), args[2]);
+if (args is ["http", _, _]) return HttpSuite.Run(Path.GetFullPath(args[1]), args[2]);
 if (args.Length != 4)
 {
     Console.Error.WriteLine("usage: TENANT_VM_LIBRARY GUEST_LIBRARY SHA256 CASES_TSV\n       atto TENANT_VM_LIBRARY GUESTS_FOLDER ATTO_CASES_TSV");

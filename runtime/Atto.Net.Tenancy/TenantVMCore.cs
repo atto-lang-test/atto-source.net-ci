@@ -29,7 +29,7 @@ public sealed class TenantVMException(string action, TenantVMStatus status)
 /// <summary>The C API of libtenantvm, version 6. None of the calls suppress the GC transition, because most can block.</summary>
 internal static partial class TenantVMCore
 {
-    private const uint RequiredApiVersion = 6;
+    private const uint RequiredApiVersion = 7;
     private const string Library = "tenantvm";
     private static readonly Lock Gate = new();
     private static string? _path;
@@ -124,6 +124,15 @@ internal static partial class TenantVMCore
     internal static partial void FilesFree(nint files);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_files_open")]
     internal static unsafe partial nint FilesOpen(FilesHandle files, VmHandle vm, uint kind, ActorTypes.TypesHandle types, nint* grant,
+        out TenantVMStatus status, byte* why, uint whyCapacity);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_http_has_tls")]
+    internal static partial int HttpHasTls();
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_http_new", StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial nint HttpNew(HostHandle host, uint lookups, string? caFile, byte* why, uint whyCapacity);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_http_free")]
+    internal static partial void HttpFree(nint http);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_http_open")]
+    internal static unsafe partial nint HttpOpen(HttpHandle http, VmHandle vm, uint kind, ActorTypes.TypesHandle types, nint* grant,
         out TenantVMStatus status, byte* why, uint whyCapacity);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_from_frame")]
     internal static unsafe partial int FromFrame(ActorTypes.TypesHandle types, uint kind, byte* frame, ulong frameLength,
