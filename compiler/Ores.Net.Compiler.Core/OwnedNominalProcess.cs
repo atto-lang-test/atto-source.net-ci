@@ -188,6 +188,7 @@ public static partial class OresStructuredParser
 
         private Value ReadSelectExpression()
         {
+            RequireWaitingCleanup();
             if (!method!.Suspend || method.ActorKey is not null || inStateGuard || HasActiveLocalLoans || HasCallLoans)
                 throw Error("EFFECT", "selection requires an admitted suspended root without active loans");
             if (!Take("<"))
@@ -202,9 +203,9 @@ public static partial class OresStructuredParser
             NominalType result = ReadType();
             ValidateType(result);
             Expect(">");
-            // `select<T> { when ... }` or `select<T> fair over when ... end`.
+            // `select<T> { when ... }` or `select<T> over when ... end`, also with `fair`.
             string close = Take("{") ? "}" : "end";
-            if (close == "end") { Expect("fair"); Expect("over"); }
+            if (close == "end") { Take("fair"); Expect("over"); }
             var cases = new List<string>();
             var arms = new List<string>();
             var bodies = new List<(int Start, int Next, NominalType Payload)>();
@@ -229,7 +230,7 @@ public static partial class OresStructuredParser
                 SkipSelectArm(close);
                 bool more = Take(",");
                 bodies.Add((body, index, endpoint.Payload));
-                if (!more) break;
+                if (!more && Current.Text != "when") break;
             }
             Expect(close);
             int afterSelection = index;
@@ -276,7 +277,8 @@ public static partial class OresStructuredParser
             for (; Current.Text.Length != 0; index++)
             {
                 string token = Current.Text;
-                if (nested == 0 && (token == close ||
+                // The comma between two arms can be left out.
+                if (nested == 0 && (token == close || token == "when" ||
                         token == "," && index + 1 < tokens.Count && (tokens[index + 1].Text == "when" || tokens[index + 1].Text == close)))
                     return;
                 if (token is "(" or "[" or "{" or "match" or "over") nested++;

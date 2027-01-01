@@ -52,6 +52,18 @@ public sealed class SourceHttpEnvironment
     internal static readonly AsyncLocal<CancellationToken> TaskCancellation = new();
     internal static readonly AsyncLocal<long> TaskIdentity = new();
     internal static readonly AsyncLocal<SourceTaskScope?> TaskScope = new();
+    /// <summary>Whether cleanup runs, whose waits end with <see cref="CleanupCancellation"/>.</summary>
+    internal static readonly AsyncLocal<bool> Cleaning = new();
+    private static readonly TimeSpan CleanupTime = TimeSpan.FromSeconds(5);
+    private readonly CancellationTokenSource _cleanup = new();
+    private SocketReadinessReactor.Watch? _cleanupLimit;
+    private void LimitCleanup()
+    {
+        _cleanupLimit = _reactor.TryTimer(CleanupTime, _ => _cleanup.Cancel());
+        if (_cleanupLimit is null) _cleanup.CancelAfter(CleanupTime);
+    }
+    internal static CancellationToken? CleanupCancellation => CurrentEnvironment.Value?._cleanup.Token;
+    internal static void ReportLine(string text) => _ = CurrentEnvironment.Value?._stderr?.WriteLineAsync(text, default);
     private long _nextTaskIdentity;
     private readonly List<SourceHttpListener> _listeners = [];
     private readonly object _listenerGate = new();
@@ -132,7 +144,7 @@ public sealed class SourceHttpEnvironment
             bool terminated = await RunCoreAsync(async () =>
             {
                 try { result = await main(); }
-                catch (GuestThrowSignal failure)
+                catch (GuestSignal failure) when (failure is not GuestPanicSignal)
                 {
                     await ErrorLineAsync(failure.Error.Message);
                     result = 2;
@@ -140,6 +152,12 @@ public sealed class SourceHttpEnvironment
                 if (CurrentEnvironment.Value is { } environment) environment._succeeded = result == 0;
             }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
             return terminated ? 143L : result;
+        }
+        // A panic does not count as a program that completed.
+        catch (GuestPanicSignal failure)
+        {
+            await Console.Error.WriteLineAsync(failure.Error.Message).ConfigureAwait(false);
+            return 2;
         }
         catch (SourceActorFailureException failure)
         {
@@ -359,6 +377,7 @@ public sealed class SourceHttpEnvironment
             if (outcome != mainTask)
             {
                 environment._interrupted = true;
+                environment.LimitCleanup();
                 await environment.StopListenersAsync();
                 environment.EndActorsIfInterrupted();
             }
@@ -374,6 +393,7 @@ public sealed class SourceHttpEnvironment
             try { await monitor.ConfigureAwait(false); }
             finally
             {
+                if (environment._cleanupLimit is { } limit) reactor.Cancel(limit);
                 ExceptionDispatchInfo? failure = null;
                 IDisposable[] resources;
                 lock (environment._processResources)
@@ -449,7 +469,14 @@ public sealed class SourceHttpEnvironment
     // generated code. A root call resolves its scheduler-owned context.
     public static Task PrintAsync(string text, SourceHttpMail? mail = null) =>
         (mail?.Output ?? CurrentEnvironment.Value?._stdout ??
-            throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? TaskCancellation.Value);
+            throw new InvalidOperationException("stdout requires a source execution context")).WriteLineAsync(text, mail?.OutputCancellation ?? OutputCancellation());
+
+    // Output is not a wait of the source, so a cancelled task still prints. A
+    // program or an actor that was told to end does so only while it cleans up.
+    private static CancellationToken OutputCancellation() => CurrentEnvironment.Value is not { } environment ? TaskCancellation.Value
+        : Cleaning.Value ? environment._cleanup.Token
+        : SourceMailActorRef.Running is { } actor ? actor.Ending
+        : ReferenceEquals(TaskScheduler.Current, environment._scheduler) ? environment._rootCancellation.Token : TaskCancellation.Value;
 
     public static Task WriteStreamTextAsync(string text) => WriteStreamTextAsync(text, CurrentSourceCancellation());
 
@@ -816,7 +843,7 @@ public sealed class SourceHttpEnvironment
                         move.MoveTo(owner, identity);
                         ++transferred;
                     }
-                    return new SourceTaskHandle<T>(environment._scheduler, body, CurrentSourceCancellation(), identity,
+                    return new SourceTaskHandle<T>(SourceMailActorRef.CurrentScheduler ?? environment._scheduler, body, CurrentSourceCancellation(), identity,
                         environment._tcp is null ? null : environment._tcp.RetireOwnerAsync, discard);
                 }
                 if (TaskScope.Value is { } scope) return scope.Admit(Create);
@@ -837,6 +864,14 @@ public sealed class SourceHttpEnvironment
     {
         _ = CurrentProcess();
         return new SourceTaskScope();
+    }
+
+    /// <summary>For `task scope { }`: a failed task stops the code inside.</summary>
+    public static SourceTaskScope OpenStoppingScope()
+    {
+        CancellationToken outer = CurrentSourceCancellation();
+        outer.ThrowIfCancellationRequested();
+        return new SourceTaskScope(outer);
     }
 
     private async Task RetireSourceChildrenAsync()
@@ -891,7 +926,7 @@ public sealed class SourceHttpEnvironment
     public static async Task CooperateAsync()
     {
         SourceHttpEnvironment environment = CurrentProcess();
-        if (!ReferenceEquals(TaskScheduler.Current, environment._scheduler))
+        if (!ReferenceEquals(TaskScheduler.Current, environment._scheduler) && SourceMailActorRef.Running is null)
             throw new InvalidOperationException("Cooperation requires the owning root scheduler");
         CancellationToken cancellation = CurrentSourceCancellation();
         cancellation.ThrowIfCancellationRequested();

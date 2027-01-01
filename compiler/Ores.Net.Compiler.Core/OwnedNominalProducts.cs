@@ -37,14 +37,17 @@ public static partial class OresStructuredParser
         {
             // `(try writech ch, value)` is one write in brackets.
             if (Current.Text == "writech" || Current.Text is "try" or "nb" or "nb!" && tokens[index + 1].Text == "writech") return false;
-            for (int at = index, nested = 0; tokens[at].Text.Length != 0; at++)
+            // The commas between the arms of `match x over … end` belong to the match.
+            var open = new Stack<string>();
+            for (int at = index; tokens[at].Text.Length != 0; at++)
             {
                 if (TypeListEnd(tokens, at, signature: false) is > 0 and int types) { at = types; continue; }
                 switch (tokens[at].Text)
                 {
-                    case "(" or "[" or "{": nested++; break;
-                    case ")" or "]" or "}": if (--nested < 0) return false; break;
-                    case "," when nested == 0: return true;
+                    case "(" or "[" or "{" or "over": open.Push(tokens[at].Text); break;
+                    case "end": if (open.TryPeek(out string? arms) && arms == "over") open.Pop(); break;
+                    case ")" or "]" or "}": if (!open.TryPop(out _)) return false; break;
+                    case "," when open.Count == 0: return true;
                 }
             }
             return false;

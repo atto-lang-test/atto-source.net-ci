@@ -54,8 +54,22 @@ by default, 0 to 1024. A spawn past the limit fails with `E_SPAWN_QUOTA`, which
 `trap!` can take. Isolated HTTP actors, and actors whose state is saved by key,
 still share the isolated pool.
 
+A general actor may start tasks and use `task scope { }`. Its tasks run on the same
+pool as its turns: the shared one for a shared actor, its own for an `isolated`
+one. They end with the actor, and it may have 128 of them at once. A task cannot
+read the state of the actor or keep `self`; it gets what it needs when it starts.
+
+When a child of a `task scope` fails, its siblings are cancelled and the body stops
+at its next wait. `catch` and `trap!` in the body do not see that failure, unless
+the body awaits the failed child itself.
+
+`defer` and `finally` run on every way out, also when a task is cancelled, and may
+wait if they are written in a `susp` function. They do not run after a panic inside
+an actor. An error that leaves a `defer` is a panic.
+
 When the program gets SIGTERM, waits in `main`, in tasks and in general actors are
 cancelled. Mail that an actor had not begun is dropped, and its `tear_down` runs.
+After the signal, cleanup has five seconds for its own waits. Then those are cancelled too.
 
 `ci/test-shared-programs.sh` runs programs that the other compilers run too.
 
