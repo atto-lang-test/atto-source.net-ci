@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Ores.Net.Compiler;
+using Ores.Net.Runtime.EventSourcing;
+using static Atto.Generated.EventSourced_Names;
 
 /// <summary>
 /// Which event-sourced actors are accepted, and what is stored about them. Running them needs
@@ -78,7 +80,59 @@ internal static class EventSourcedActorTests
         foreach (var name in new[] { "int32_", "class", "Cell", "Add", "failed", "namespace" })
             if (!EventSourcedActorEmitter.EmitHostCSharp(EventSourcedActor.Parse(counter.Replace("Counter", name, StringComparison.Ordinal))).Contains($"class EventSourced_{name}\n", StringComparison.Ordinal))
                 throw new Exception($"event-sourced actors: the class of {name} has another name");
+        Equal(Fixture("csharp_names.g.cs"), EventSourcedActorEmitter.EmitHostCSharp(EventSourcedActor.Parse(Fixture("csharp_names.atto"))));
+        CSharpTypes();
         Console.WriteLine($"PASS EventSourcedActorTests accepted={accepted} refused={refused}");
+    }
+
+    /// <summary>The bytes are those of "Event-sourced actor storage v2". The actor's names all need care in C#.</summary>
+    private static void CSharpTypes()
+    {
+        static void Same<T>(EventSourcedTypeV1<T> type, T value, string hex)
+        {
+            Equal(Convert.ToHexStringLower(type.Encode(value)), hex);
+            if (!Equals(type.Decode(Convert.FromHexString(hex)), value)) throw new Exception($"event-sourced actors: {hex} gives another value");
+        }
+        static void Refused<T>(EventSourcedTypeV1<T> type, params string[] values)
+        {
+            foreach (var hex in values)
+            {
+                try { type.Decode(Convert.FromHexString(hex)); }
+                catch (FormatException) { continue; }
+                throw new Exception($"event-sourced actors: {hex} is accepted");
+            }
+        }
+        static void Invalid(Action encode)
+        {
+            try { encode(); }
+            catch (ArgumentException) { return; }
+            throw new Exception("event-sourced actors: an invalid value is encoded");
+        }
+
+        var program = Atto.Generated.EventSourced_Names.Program;
+        Equal(program.State.Text, "record\nProgram:int,Program_:int,ToString:bool,class:string,line1:string,line:string\n");
+        var state = new Program_ { Program = -2, Program__ = long.MaxValue, ToString_ = true, @class = "é😀", line = "", line1 = "x" };
+        Same(program.State, state, "fffffffffffffffe" + "7fffffffffffffff" + "01" + "00000006c3a9f09f9880" + "0000000178" + "00000000");
+        Refused(program.State, "", "fffffffffffffffe7fffffffffffffff02000000000000000000000000", "fffffffffffffffe7fffffffffffffff010000000000000000ffffffff");
+
+        Same(program.Command, new Open_.Open { Open_ = 1, Clone_ = "b" }, "00000001" + "0000000162" + "0000000000000001");
+        Same(program.Command, new Open_.Close(), "00000002");
+        Same(program.Command, new Open_.Equals__ { @long = false }, "0000000300");
+        Same(program.Command, new Open_.Equals_(), "00000004");
+        // No case, unknown cases, a byte too many, a byte missing, and text that is not UTF-8.
+        Refused(program.Command, "", "00000000", "00000005", "ffffffff", "0000000200", "000003", "00000001000000020000000000000001",
+            "0000000100000001ff0000000000000001", "0000000100000003eda0800000000000000001");
+
+        Same(program.Effect, "a", "0000000161");
+        Invalid(() => program.Effect.Encode("\ud800"));
+        Invalid(() => program.Effect.Encode(null!));
+        Invalid(() => program.Command.Encode(null!));
+
+        // An enum reads values from when it had fewer cases, and no others.
+        var text = program.Command.Text;
+        if (!program.Command.CanRead(text) || !program.Command.CanRead("enum\nOpen{Clone:string,Open:int}\n") || program.Command.CanRead(text + "New{}\n") ||
+            program.Command.CanRead("enum\nClose{}\n") || program.Effect.CanRead("int") || program.State.CanRead("record\n"))
+            throw new Exception("event-sourced actors: wrong types can be read");
     }
 
     private static void Equal(string found, string expected)

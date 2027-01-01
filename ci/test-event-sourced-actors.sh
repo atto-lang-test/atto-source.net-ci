@@ -52,7 +52,7 @@ set -euo pipefail
 out="\$2.d"
 mkdir "\$out"
 dotnet "$ORESNET" emit-event-sourced-actor-v1 "\$1" --out "\$out/Actor.g.cs"
-name="\$(sed -n 's/^public static unsafe class //p' "\$out/Actor.g.cs")"
+name="\$(sed -n 's/^public static unsafe class //p' "\$out/Actor.g.cs")" # The only public class.
 dotnet ${build[@]} --no-restore "$probe" -p:ActorDirectory="\$out" -p:ActorName="\$name" \
   -p:RuntimeLibrary="$work/runtime/Ores.Net.Runtime.dll" -o "\$out/bin" >&2
 cp "$work/library"/* "\$out/bin/"
@@ -66,7 +66,11 @@ cd "$llvm"
 case $part in
   host | native) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1.test.mjs ;;
   storage) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1.test.mjs ;;
-  syntax) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1_syntax.test.mjs ;;
+  syntax)
+    ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1_syntax.test.mjs
+    mkdir "$work/types"
+    node "$root/ci/event-sourced-types.mjs" "$ORESNET" "$work/types"
+    ;;
   service) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_service_v1.test.mjs ;;
   power) ATTO_LLVM="$work/compiler.sh" node tests/event_sourced_service_v1_power_cut.mjs 40 ;;
   compare) ATTO_OTHER="$work/compiler.sh" node --test tests/event_sourced_two_compilers.test.mjs ;;

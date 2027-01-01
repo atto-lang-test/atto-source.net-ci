@@ -14,18 +14,27 @@ oresnet emit-event-sourced-actor-v1 bank_account.atto --out BankAccount.g.cs
 bash scripts/build-event-sourced-runtime.sh path/to/atto-source.llvm path/to/program
 ```
 
-The first command writes C# that belongs in your project. The second one builds the
-native library `atto_event_sourced`, which must be next to your program. It needs SQLite.
+The first command writes C# that belongs in your project, which must set
+`AllowUnsafeBlocks`. The second one builds the native library `atto_event_sourced`, which
+must be next to your program. It needs SQLite.
 
 ```csharp
 using Ores.Net.Runtime.EventSourcing;
+using static Atto.Generated.EventSourced_BankAccount;
 
 using var store = new EventSourcedStoreV1("/var/lib/bank/bank.db", "tenant-a");
-using var account = new EventSourcedActorV1(store, EventSourced_BankAccount.Program, "account-42");
-EventSourcedReplyV1 reply = account.Submit("operation-1", command);
+using var account = Open(store, "account-42");
+
+var reply = account.Submit("operation-1", new Command.Deposit { amount = 50 });
+if (reply.Status == EventSourcedStatusV1.Refused) Console.WriteLine(reply.Detail);
+Console.WriteLine(account.State.balance);
 ```
 
 - The class is called `EventSourced_` and the name of the actor, in `Atto.Generated`.
+- It has a C# record for each record of the actor, and a record with one nested record per
+  case for each enum. `int` is `long` in C#. The names are those of the .atto file. If C# does
+  not allow a name in its place, it gets an underscore at the end, such as `Equals_`.
+- `reply.State` is there only if `reply.HasState`. A command that was stored before has none.
 - Opening an actor makes you its only owner. The owner before you gets `Stale`.
 - To retry, send the same operation ID with the same command. It is stored once.
 - `Refused` is stored and final. `Fault` means that nothing was stored.
@@ -36,12 +45,17 @@ EventSourcedReplyV1 reply = account.Submit("operation-1", command);
 If the actor `Publishes` effects, send them after each command and after opening:
 
 ```csharp
-foreach (EventSourcedEffectV1 effect in account.TakeEffects())
+foreach (var effect in account.TakeEffects())
 {
-    receiver.Submit(effect.Id, CommandFor(effect)); // The ID makes a repeat harmless.
-    account.Confirm(effect);                        // Once the receiver has stored it.
+    receiver.Submit(effect.Id, CommandFor(effect.Value)); // The ID makes a repeat harmless.
+    account.Confirm(effect);                              // Once the receiver has stored it.
 }
 ```
+
+`effect.Value` throws `EFFECT_TYPE_CHANGED` if an older version of the actor stored the effect
+with a different type. `effect.Type` and `effect.Encoded` still have it then.
+
+`SubmitEncoded`, `EncodedState` and `TakeEncodedEffects` do the same with the stored bytes.
 
 ## As an object file
 
@@ -61,7 +75,6 @@ wrote. If another one wrote it, the owner computes the state again from the even
 
 ## Limits
 
-- Commands, states and effects are encoded bytes in C#. There are no typed records yet.
 - Each call blocks its thread. There is no service on the .NET actor runtime yet.
 - The data is in a SQLite file on one computer. Journals on several computers work only
   in C++ programs.
@@ -82,7 +95,7 @@ actors from this compiler. `LLVM` is a checkout of the commit in
 | `host` | stored bytes, kills, replaced owners and damaged files, in .NET programs |
 | `native` | the same, in .NET programs that were compiled ahead of time |
 | `storage` | the same as `host`, in C++ programs |
-| `syntax` | the same programs are accepted, and each one compiles |
+| `syntax` | the same programs are accepted, and each one compiles, also its C# types |
 | `service` | the actors on the C++ actor runtime, with random kills |
 | `compare` | the same results as atto-llvm on random values, and files that both use in turn |
 | `power` | power cuts of a simulated disk (Linux, root) |
