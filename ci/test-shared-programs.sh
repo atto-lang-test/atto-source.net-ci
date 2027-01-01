@@ -47,6 +47,7 @@ settings() { # settings FLAGS: the variables that mean the same on .NET
         case "$want" in
             --carriers) printf 'ATTO_ROOT_CARRIERS=%s\n' "$word"; want=; continue ;;
             --isolated-actors) printf 'ATTO_ISOLATED_ACTORS=%s\n' "$word"; want=; continue ;;
+            --threads) printf 'ATTO_THREADS=%s\n' "$word"; want=; continue ;;
         esac
         want="$word"
     done
