@@ -28,6 +28,14 @@ happens to saved state when the code changes.
 A message or state of a kind that .NET does not support stops the key. Nothing is
 overwritten, and Java can still run it.
 
+## Before a deploy
+
+`AttoDurableKeyedActorsV1.Check` lists every state schema in storage with its number
+of actors, and every type of waiting message, and says which of them a version would
+stop on. It only reads, so the current version can keep running. It also sees what
+Java stored. It compares schemas and types, not the values of each actor: a block
+can still fail on some of them.
+
 ## One file, both backends
 
 A key can move between a Java and a .NET owner through a shared file, if both run
@@ -38,8 +46,9 @@ the other. If both run, the store still stops the earlier one from saving.
 
 ## Limits
 
-- A message that another version accepted is always read as an `int`. The actor
-  gets it even if its own message type has another meaning.
+- All messages are stored as an `int`. If the next version gives that `int` another
+  meaning, nothing notices. A value for a version whose messages carry none stops
+  the key.
 - The sink runs under the shard's lock, so it must be short.
 - A key's actor stays in memory once started.
 - Needs the system's `sqlite3` library.
