@@ -1,7 +1,7 @@
 // Upgrades live general actors of a running program to other compiled versions.
 //
 //   Ores.Net.ActorUpgradeProbe IMAGES [NAME]  runs every scenario, or those with this name
-//   Ores.Net.ActorUpgradeProbe child PROGRAM SOCKET
+//   Ores.Net.ActorUpgradeProbe child PROGRAM SOCKET [CONTROL_SOCKET DRAIN_MS]
 //
 // The child runs one compiled program. The program owns stdin and stdout, so the
 // scenario talks to its operator over a socket.
@@ -14,7 +14,8 @@ using System.Runtime.Loader;
 using System.Security.Cryptography;
 using Ores.Net.Runtime.Http;
 
-if (args is ["child", var guest, var socket]) return await Child.RunAsync(guest, socket);
+if (args is ["child", var guest, var socket, .. { Length: 0 or 2 } control])
+    return await Child.RunAsync(guest, socket, control.FirstOrDefault(), control.Length == 0 ? 0 : int.Parse(control[1]));
 if (args is not [var images, .. { Length: <= 1 } name]) { Console.Error.WriteLine("usage: Ores.Net.ActorUpgradeProbe IMAGES [NAME]"); return 2; }
 return await Scenarios.RunAsync(Path.GetFullPath(images), name.FirstOrDefault(""));
 
@@ -24,12 +25,16 @@ internal static class Child
     private static readonly ConcurrentDictionary<int, SourceActorImage> Images = new();
     private static int s_last = 1;
 
-    internal static async Task<int> RunAsync(string path, string socket)
+    internal static async Task<int> RunAsync(string path, string socket, string? control, int drain)
     {
         Assembly program = Assembly.LoadFrom(path);
         var own = (IReadOnlyList<SourceActorVersion>)program.GetType("Oreslang.Generated.ProgramActors")!.GetProperty("Versions")!.GetValue(null)!;
         var run = (Func<Task<long>>)program.GetType("Oreslang.Generated.NominalProgram")!.GetMethod("RunAsync")!.CreateDelegate(typeof(Func<Task<long>>));
-        var actorOperator = new SourceActorOperator();
+        var actorOperator = new SourceActorOperator
+        {
+            Deploy = control is null ? null : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = TimeSpan.FromMilliseconds(drain) }
+        };
+        actorOperator.Deploy?.Add("Broken", "Broken", new BrokenTarget());
         _ = Task.Run(() => ServeAsync(socket, actorOperator, own));
         return (int)await actorOperator.RunAsync(run);
     }
@@ -73,6 +78,9 @@ internal static class Child
             case ["unload", var image]:
                 Forget(int.Parse(image));
                 return "ok";
+            case ["contexts"]: // images whose code is still in memory
+                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                return AssemblyLoadContext.All.Count(context => context.Name?.StartsWith("atto-actors-", StringComparison.Ordinal) == true).ToString();
             case ["collected", var image]:
                 for (int i = 0; i < 20 && Contexts[int.Parse(image)].IsAlive; i++)
                 {
@@ -115,17 +123,36 @@ internal sealed class App : IAsyncDisposable
 
     private App(Process process, Socket listener, string path) { _process = process; _listener = listener; _path = path; }
 
-    internal static async Task<App> StartAsync(string program)
+    private static ProcessStartInfo Command(params string[] arguments)
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        // `dotnet probe.dll` and the program's own launcher both work.
+        if (Path.GetFileNameWithoutExtension(Environment.ProcessPath!) == "dotnet") start.ArgumentList.Add(typeof(App).Assembly.Location);
+        foreach (string argument in arguments) start.ArgumentList.Add(argument);
+        return start;
+    }
+
+    /// <summary>What a program says that does not start with this control socket.</summary>
+    internal static async Task<string> FailedStart(string program, string control)
+    {
+        string unused = Path.Combine(Path.GetTempPath(), "atto-none");
+        using Process process = Process.Start(Command("child", program, unused, control, "0"))!;
+        Task<string> output = process.StandardOutput.ReadToEndAsync(), errors = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        if (process.ExitCode == 0 || await output != "") throw new Failed($"started with {control}: {await output}");
+        return await errors;
+    }
+
+    internal async Task Kill() { _process.Kill(); await _process.WaitForExitAsync(); }
+
+    internal static async Task<App> StartAsync(string program, string? control = null, int drain = 0)
     {
         string path = Path.Combine(Path.GetTempPath(), "atto-" + Guid.NewGuid().ToString("N")[..12]);
         var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         listener.Bind(new UnixDomainSocketEndPoint(path));
         listener.Listen(1);
-        var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        // `dotnet probe.dll` and the program's own launcher both work.
-        if (Path.GetFileNameWithoutExtension(Environment.ProcessPath!) == "dotnet") start.ArgumentList.Add(typeof(App).Assembly.Location);
-        foreach (string argument in new[] { "child", program, path }) start.ArgumentList.Add(argument);
-        var app = new App(Process.Start(start)!, listener, path);
+        string[] deploy = control is null ? [] : [control, drain.ToString()];
+        var app = new App(Process.Start(Command(["child", program, path, .. deploy]))!, listener, path);
         app._process.OutputDataReceived += (_, line) => app.Add(app._lines, line.Data);
         app._process.ErrorDataReceived += (_, line) => app.Add(app._errors, line.Data);
         app._process.BeginOutputReadLine();
@@ -538,7 +565,8 @@ internal static class Scenarios
         {
             string next = await app.Load(image("till-field"));
             long till = (await app.Actor("Till")).Id;
-            app.Send("busy sale"); await app.Line("desk1 is busy"); await app.Queued("Till", 1);
+            // Not "desk1 is busy": with few processors that line waits for the end of the turn.
+            app.Send("busy sale"); await app.Queued("Till", 1);
             Task<string> upgrade = app.Publish(till, next, 0);
             while (!(await app.Actor("Till")).Upgrading) { }
             if (app.Lines.Any(line => line.StartsWith("desk1 is done", StringComparison.Ordinal))) throw new Failed("the turn ended too early to test this");
@@ -606,7 +634,15 @@ internal static class Scenarios
     internal static async Task<int> RunAsync(string images, string name)
     {
         string Image(string name) => Path.Combine(images, name + ".net", "Program.dll");
-        var chosen = All.Where(scenario => scenario.Name.Contains(name, StringComparison.Ordinal)).ToArray();
+        (string Name, Func<Task> Run)[] chosen = [.. All.Select(scenario => (scenario.Name, (Func<Task>)(async () =>
+        {
+            await using App app = await App.StartAsync(Image(scenario.Program));
+            await scenario.Run(app, Image);
+        }))).Concat(DeployScenarios.Each.Select(scenario => (scenario.Name, (Func<Task>)(async () =>
+        {
+            await using Operator app = await Operator.StartAsync(scenario.Program, Image, scenario.Drain);
+            await scenario.Run(app);
+        })))).Where(scenario => scenario.Name.Contains(name, StringComparison.Ordinal))];
         int failed = chosen.Length == 0 ? 1 : 0;
         using var slots = new SemaphoreSlim(4);
         await Task.WhenAll(chosen.Select(async scenario =>
@@ -614,8 +650,7 @@ internal static class Scenarios
             await slots.WaitAsync();
             try
             {
-                await using App app = await App.StartAsync(Image(scenario.Program));
-                await scenario.Run(app, Image);
+                await scenario.Run();
                 Console.WriteLine("PASS " + scenario.Name);
             }
             catch (Exception failure)
