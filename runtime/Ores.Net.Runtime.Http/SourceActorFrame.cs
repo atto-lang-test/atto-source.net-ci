@@ -10,6 +10,8 @@ public interface ISourceFrameTag<TSelf> : ISourceMessageValue where TSelf : ISou
 {
     SourceMessageCodec ISourceMessageValue.Codec => SourceTagCodec<TSelf>.Instance;
     long Tag { get; }
+    /// <summary>The name and full definition. Equal definitions store equal values.</summary>
+    static virtual string Definition => "";
     static abstract TSelf FromTag(long tag);
 }
 
@@ -19,6 +21,8 @@ public interface ISourceFrameCells<TSelf> : ISourceMessageValue where TSelf : IS
 {
     SourceMessageCodec ISourceMessageValue.Codec => SourceCellsCodec<TSelf>.Instance;
     string Encode();
+    /// <summary>The name and full definition. Equal definitions store equal values.</summary>
+    static virtual string Definition => "";
     static abstract TSelf Decode(string cells);
 }
 

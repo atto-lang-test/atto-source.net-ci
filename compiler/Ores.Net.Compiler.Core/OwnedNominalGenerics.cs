@@ -204,6 +204,7 @@ public static partial class OresStructuredParser
         // `map<int, bool>`, after its name.
         private Method InstantiateFunction(string name, Template template)
         {
+            RefuseInMigration();
             (string suffix, Dictionary<string, NominalType> arguments) = ReadTypeArguments(name, template);
             if (functions.TryGetValue(name + suffix, out Method? known)) return known;
             Method? declaration = null;

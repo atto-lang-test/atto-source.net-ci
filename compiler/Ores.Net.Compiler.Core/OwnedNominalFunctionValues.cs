@@ -147,6 +147,7 @@ public static partial class OresStructuredParser
         // A function named without calling it.
         private Value FunctionReference(Method target)
         {
+            RefuseInMigration();
             borrowObserver?.Unavailable("function value requires its call graph");
             if (target.Suspend || target.Routine || parksForOutput.Contains(target) || target.NamedLifetime is not null || target.FieldLoan is not null ||
                 target.Parameters.Any(parameter => parameter.Mode is not (ParameterMode.Value or ParameterMode.Borrow)))
@@ -158,6 +159,7 @@ public static partial class OresStructuredParser
         // `|int x, y| -> expression`. It may use copyable values that never change.
         private Value ReadLambda()
         {
+            RefuseInMigration();
             borrowObserver?.Unavailable("lambda requires its capture graph");
             if (inStateGuard) throw Error("STATE", "a lambda cannot be made under a state guard");
             NominalType[]? expected = expectedExpression is { Function: true } wanted ? [.. ParameterTypes(wanted)] : null;

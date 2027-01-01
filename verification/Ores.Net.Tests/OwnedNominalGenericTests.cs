@@ -50,12 +50,29 @@ internal static class OwnedNominalGenericTests
 
     internal static void Run()
     {
+        RunsCommittedGuest();
         Classes();
         GenericFunctions();
         FunctionValues();
         Lambdas();
         if (Failures.Count != 0) throw new Exception(string.Join("\n---\n", Failures));
         Console.WriteLine("PASS .NET generic functions and classes, function values and lambdas");
+    }
+
+    // The committed C# is what the compiler writes today, and it is part of this test build.
+    // After a deliberate change: `Ores.Net.Tests --interfaces` prints where the new text is.
+    private static void RunsCommittedGuest()
+    {
+        string folder = Path.Combine(AppContext.BaseDirectory, "owned-generics-v1");
+        string now = OresStructuredParser.EmitOwnedNominalCSharp(File.ReadAllText(Path.Combine(folder, "guest.atto")));
+        if (now != File.ReadAllText(Path.Combine(folder, "guest.g.cs")))
+        {
+            string written = Path.Combine(Path.GetTempPath(), "owned-generics-v1.guest.g.cs");
+            File.WriteAllText(written, now);
+            Failures.Add("guest.g.cs is out of date; the new text is in " + written);
+        }
+        long answer = Oreslang.Generated.NominalProgram.Run();
+        if (answer != 42) Failures.Add($"guest.atto answered {answer}, not 42");
     }
 
     private static void Classes()

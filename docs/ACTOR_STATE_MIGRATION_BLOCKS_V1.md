@@ -1,5 +1,9 @@
 # Actor state migration blocks v1
 
+For actors with other state types, messages and suspending receives, see
+[Hot upgrade of a general actor](GENERAL_ACTOR_UPGRADE_V1.md). This page is about
+serial `int` actors whose versions are linked into the program.
+
 `oresnet emit-actor-generation-csharp Counter.atto --label V2 --out Counter_V2.g.cs`
 emits one version of an actor as C# that is linked into the program. A running
 actor can then move between the linked versions without losing its state, also

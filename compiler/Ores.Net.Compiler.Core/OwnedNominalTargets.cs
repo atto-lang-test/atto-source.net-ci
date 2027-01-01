@@ -139,7 +139,7 @@ public static partial class OresStructuredParser
                     spawnArguments = true;
                     string args = Arguments(actor.Init?.Parameters ?? []);
                     receiver = ConsumeIntrinsicReceiver(receiver);
-                    return new Value(Void, Access.Value, $"{receiver.Code}.Spawn(NominalProgram.{FactoryIdentifier(actor.Key)}({args}))");
+                    return new Value(Void, Access.Value, $"{receiver.Code}.Spawn(NominalProgram.{FactoryIdentifier(actor.Key)}({args}), NominalProgram.{VersionIdentifier(actor.Key)})");
                 }
             }
             throw Error("ACTOR", type.Name switch
