@@ -53,13 +53,15 @@ internal abstract class AttoDurableCodeV1
 internal abstract class AttoDurableNodeV1
 {
     internal abstract AttoDurableCodeV1 Code { get; }
-    /// <summary>The first state of a new key.</summary>
-    internal abstract AttoDurableFieldV1[] Initial();
+    /// <summary>Whether an actor may wait. If not, every task here is complete when it is returned.</summary>
+    internal virtual bool Waits => false;
+    /// <summary>The first state of a new key. Called under a shard's lock, so it must not run the actor on this thread.</summary>
+    internal abstract ValueTask<AttoDurableFieldV1[]> Initial();
     /// <summary>An actor with this state, converted if another version saved it.</summary>
-    internal abstract object Start(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions);
-    /// <summary>Returns when the receive has ended. Throws if it failed.</summary>
-    internal abstract (AttoDurableFieldV1[] State, IReadOnlyList<object> Outputs) Run(object actor, object mail);
-    internal abstract AttoDurableFieldV1[] Snapshot(object actor);
+    internal abstract ValueTask<object> Start(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions);
+    /// <summary>Complete when the receive has ended, faulted if it failed.</summary>
+    internal abstract ValueTask<(AttoDurableFieldV1[] State, IReadOnlyList<object> Outputs)> Run(object actor, object mail);
+    internal abstract ValueTask<AttoDurableFieldV1[]> Snapshot(object actor);
     /// <summary>The result of the message that it runs is no longer wanted. Run may end early.</summary>
     internal virtual void Abandon(object actor) { }
     internal abstract void Retire(object actor, bool faulted);
@@ -261,9 +263,9 @@ internal sealed class AttoDurableIntNodeV1(AttoShardNodeV1 at, string actorType)
     private ulong _nextActorId = at.FirstActorId != 0 ? at.FirstActorId - 1 : throw new ArgumentException("actor ids start at 1", nameof(at));
 
     internal override AttoDurableCodeV1 Code => _code;
-    internal override AttoDurableFieldV1[] Initial() => _code.Fields(at.Code.Fields);
+    internal override ValueTask<AttoDurableFieldV1[]> Initial() => new(_code.Fields(at.Code.Fields));
 
-    internal override object Start(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions)
+    internal override ValueTask<object> Start(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions)
     {
         var descriptor = AttoDurableBytesV1.Describe(actorType, saved);
         var fields = saved.Select(field => field.Value is bool flag
@@ -271,10 +273,10 @@ internal sealed class AttoDurableIntNodeV1(AttoShardNodeV1 at, string actorType)
         var actor = at.Host.RegisterActor(at.Isolate, Interlocked.Increment(ref _nextActorId));
         try {
             at.Host.ConfigureNamedActorState(at.Isolate, actor, actorType, ActorCodeRouteV1.LayoutIdentityOf(descriptor, fields)!, fields);
-            if (schema == _code.Schema) return actor;
+            if (schema == _code.Schema) return new(actor);
             var status = ActorCodeRouteV1.ConvertState(
                 at.Host, at.Isolate, actor, descriptor, AttoDurableIntCodeV1.DowngradesOf(schema, versions), at.Code);
-            return status == OresVmHost.AttoActorStateUpgradeStatus.Ok ? actor
+            return status == OresVmHost.AttoActorStateUpgradeStatus.Ok ? new(actor)
                 : throw new InvalidOperationException("saved by a version with another state schema: "
                     + (status == OresVmHost.AttoActorStateUpgradeStatus.Declined ? "the migration block failed" : "refused: " + status));
         }
@@ -284,16 +286,18 @@ internal sealed class AttoDurableIntNodeV1(AttoShardNodeV1 at, string actorType)
         }
     }
 
-    internal override (AttoDurableFieldV1[] State, IReadOnlyList<object> Outputs) Run(object actor, object mail)
+    internal override ValueTask<(AttoDurableFieldV1[] State, IReadOnlyList<object> Outputs)> Run(object actor, object mail)
     {
         var ticket = (OresVmHost.ActorTicket)actor;
         if (_code.TakesMail) at.Scheduler.Enqueue(at.Isolate, ticket, (long)mail);
         else at.Scheduler.Enqueue(at.Isolate, ticket);
         object reply = at.Scheduler.DispatchNext(at.Isolate, ticket, at.Code.LayoutIdentity, at.Code.Dispatch);
-        return (Snapshot(actor), [reply]);
+        return new((State(actor), [reply]));
     }
 
-    internal override AttoDurableFieldV1[] Snapshot(object actor)
+    internal override ValueTask<AttoDurableFieldV1[]> Snapshot(object actor) => new(State(actor));
+
+    private AttoDurableFieldV1[] State(object actor)
     {
         var status = at.Host.SnapshotActorForHandoffV1(at.Isolate, (OresVmHost.ActorTicket)actor, at.Code.StateDescriptor, out var state);
         return status == OresVmHost.AttoActorStateUpgradeStatus.Ok ? _code.Fields(state)

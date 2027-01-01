@@ -26,6 +26,7 @@ table can only change between versions of the same kind:
 | Outputs of a message | its reply | every `self.send(value)`, up to 4,096 |
 | `await` inside a receive | No | Yes |
 | `init` and `on_start` | No | Once in a key's life |
+| Calls | `Tell`, `DispatchNext`, `ConvertIdle` | `TellAsync`, `DispatchNextAsync`, `ConvertIdleAsync` |
 | `atto-deploy` | Yes | Not yet |
 
 ```csharp
@@ -33,9 +34,12 @@ await using var actors = await AttoDurableActorRuntimeV1.StartAsync();
 var order = ProgramActors.Versions.Single(version => version.Name == "Order");
 using var table = new AttoDurableKeyedActorsV1(store, "tenant", "shop", "Order", 64,
     [actors.Node("v1", order)], (key, id, value) => Publish(key, id, value));
-table.Tell("order-7", "message-1", "add two apples");
-table.DispatchNext(table.ShardOf("order-7"));   // a carrier of your own calls this
+await table.TellAsync("order-7", "message-1", "add two apples");
+await table.DispatchNextAsync(table.ShardOf("order-7"));   // in a loop, for each shard
 ```
+
+`MoveAsync` is `Move` for both kinds, without holding a thread while the shard's
+message finishes.
 
 For a general actor:
 
@@ -56,13 +60,13 @@ The .NET column is for general actors.
 
 | | Java | .NET |
 |---|---|---|
-| Who runs messages | The executor given to the table | The caller of `DispatchNext(shard)`; the table has no thread |
+| Who runs messages | The executor given to the table | The caller of `DispatchNext(shard)`, or the carriers of `AttoDurableActorRuntimeV1`; the table has no thread |
 | Order | One message at a time per key | One message at a time per shard; keys take turns |
 | Storage calls | On the executor | On the caller's thread, also in `Tell` |
 | Messages and outputs | `int`, `double`, `bool`, `String` | `int`, `bool`, `String` |
 | State fields | `int`, `bool`, `String` | The same |
 | State that an `upgrade from` or `downgrade to` block converts | `int`, `bool`, `String` | The same. `int` only for the other kind |
-| A receive that waits | Holds no thread | Holds the caller of `DispatchNext` |
+| A receive that waits | Holds no thread, and its key waits | Holds no thread, and its shard waits |
 
 A message or state of a kind that .NET does not support stops the key. Nothing is
 overwritten, and Java can still run it.

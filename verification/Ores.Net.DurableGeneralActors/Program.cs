@@ -37,6 +37,13 @@ internal static class Checks
         throw new Exception("saved general actors: not refused: " + label);
     }
 
+    private static async Task<T> RefusedAsync<T>(Func<Task> action, string label) where T : Exception
+    {
+        try { await action(); }
+        catch (T refused) { return refused; }
+        throw new Exception("saved general actors: not refused: " + label);
+    }
+
     private static string NewFile() => Path.Combine(_folder, $"{_files++}.db");
 
     /// <summary>What a key sends for these messages, if each is handled once and in order.</summary>
@@ -72,17 +79,17 @@ internal static class Checks
         public string[] Of(string key) => Out.Where(one => one.Key == key).Select(one => one.Output).ToArray();
 
         /// <summary>The messages are m1, m2, ... after <paramref name="before"/>.</summary>
-        public void Tell(string key, int before, params string[] texts)
+        public async Task TellAsync(string key, int before, params string[] texts)
         {
-            for (var i = 0; i < texts.Length; i++) Equal(Durable.Ok, Table.Tell(key, $"m{before + i + 1}", texts[i]), "accepted");
+            for (var i = 0; i < texts.Length; i++) Equal(Durable.Ok, await Table.TellAsync(key, $"m{before + i + 1}", texts[i]), "accepted");
         }
 
         /// <summary>Returns the last turn that stopped a key.</summary>
-        public AttoDurableTurnV1? RunAll()
+        public async Task<AttoDurableTurnV1?> RunAllAsync()
         {
             AttoDurableTurnV1? stopped = null;
             for (var shard = 0; shard < Table.ShardCount; shard++)
-                for (AttoDurableTurnV1 turn; (turn = Table.DispatchNext(shard)).Status != Durable.Idle;) {
+                for (AttoDurableTurnV1 turn; (turn = await Table.DispatchNextAsync(shard)).Status != Durable.Idle;) {
                     Require(turn.Status is Durable.Ok or Durable.Stopped, "turn: " + turn);
                     if (turn.Status == Durable.Stopped) stopped = turn;
                 }
@@ -102,18 +109,18 @@ internal static class Checks
         var file = NewFile();
         string[] texts = ["a", "ä€😀", "wait", ""];
         await using (var h = await Host.OpenAsync(file, V1)) {
-            h.Tell("x", 0, texts[..2]);
-            Require(h.RunAll() is null, "nothing stops");
-            h.Tell("x", 2, texts[2..]);
-            Equal(Durable.Duplicate, h.Table.Tell("x", "m1", "a"), "a repeat");
-            Refused<ArgumentException>(() => h.Table.Tell("x", "m1", "b"), "the same ID with another text");
-            Refused<ArgumentException>(() => h.Table.Tell("x", "m9", 5), "an int for an actor of Strings");
-            Refused<ArgumentException>(() => h.Table.Tell("x", "m9", "\ud83d"), "half a character");
+            await h.TellAsync("x", 0, texts[..2]);
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            await h.TellAsync("x", 2, texts[2..]);
+            Equal(Durable.Duplicate, await h.Table.TellAsync("x", "m1", "a"), "a repeat");
+            await RefusedAsync<ArgumentException>(async () => await h.Table.TellAsync("x", "m1", "b"), "the same ID with another text");
+            await RefusedAsync<ArgumentException>(async () => await h.Table.TellAsync("x", "m9", 5), "an int for an actor of Strings");
+            await RefusedAsync<ArgumentException>(async () => await h.Table.TellAsync("x", "m9", "\ud83d"), "half a character");
             Same(Outputs(texts[..2]), h.Of("x"), "before");
         }
         await using (var h = await Host.OpenAsync(file, V1)) {
             h.Table.Resume("x", Resume.Retry);
-            h.RunAll();
+            await h.RunAllAsync();
             Same(Outputs(texts)[6..], h.Of("x"), "after"); // on_start did not run again
             Equal(new AttoDurableNodeStatsV1(2, 0, 0), h.Table.Stats("a"), "stats");
         }
@@ -122,59 +129,87 @@ internal static class Checks
     private static async Task AFailureStopsOnlyItsKeyAndNothingOfItLeavesAsync()
     {
         await using var h = await Host.OpenAsync(NewFile(), V1, shards: 1);
-        h.Tell("x", 0, "a", "panic", "b");
-        h.Tell("y", 0, "a");
-        var stopped = h.RunAll();
+        await h.TellAsync("x", 0, "a", "panic", "b");
+        await h.TellAsync("y", 0, "a");
+        var stopped = await h.RunAllAsync();
         Require(stopped is { Key: "x" } && stopped.Failure!.ToString().Contains("asked to fail"), "stopped: " + stopped);
         Same(Outputs("a"), h.Of("x"), "the failed message had sent something");
         Same(Outputs("a"), h.Of("y"), "the other key");
         h.Table.Resume("x", Resume.Retry);
-        Equal("x", h.RunAll()?.Key, "it fails again");
+        Equal("x", (await h.RunAllAsync())?.Key, "it fails again");
         h.Table.Resume("x", Resume.Discard);
-        h.RunAll();
+        await h.RunAllAsync();
         Same([.. Outputs("a"), "m3/0=start,a,b,", "m3/1=2", "m3/2=False"], h.Of("x"), "without the message");
     }
 
     private static async Task ATakeoverDoesNotWaitForAReceiveThatWaitsAsync()
     {
         await using var h = await Host.OpenAsync(NewFile(), V1, V1, shards: 1);
-        h.Tell("x", 0, "a", "long");
-        h.Table.DispatchNext(0);
-        var turn = Task.Run(() => h.Table.DispatchNext(0)); // sleeps for a minute
+        await h.TellAsync("x", 0, "a", "long");
+        await h.Table.DispatchNextAsync(0);
+        var turn = h.Table.DispatchNextAsync(0).AsTask(); // sleeps for a minute
         await Task.Delay(100);
         Require(!turn.IsCompleted, "it waits");
-        Equal(Durable.Busy, h.Table.DispatchNext(0).Status, "the shard is busy");
-        Equal(Durable.Busy, h.Table.Move(0, "b", 1, TimeSpan.FromMilliseconds(20)).Status, "a move waits for the message");
+        Equal(Durable.Busy, (await h.Table.DispatchNextAsync(0)).Status, "the shard is busy");
+        Equal(Durable.Busy, (await h.Table.MoveAsync(0, "b", 1, TimeSpan.FromMilliseconds(20))).Status, "a move waits for the message");
         Equal(new AttoDurableMoveV1(Durable.Ok, 2), h.Table.TakeOver(0, "b", 1), "a takeover does not");
         Equal(Durable.StaleEpoch, (await turn.WaitAsync(TimeSpan.FromSeconds(10))).Status, "the old turn ends");
         Same(Outputs("a"), h.Of("x"), "the unfinished message sent nothing");
         h.Table.Resume("x", Resume.Discard); // not stopped, so this drops nothing
-        turn = Task.Run(() => h.Table.DispatchNext(0));
+        turn = h.Table.DispatchNextAsync(0).AsTask();
         await Task.Delay(100);
         Require(!turn.IsCompleted, "the message runs again on the new owner");
         h.Table.Dispose(); // also does not wait
         Equal(Durable.Closed, (await turn.WaitAsync(TimeSpan.FromSeconds(10))).Status, "closed");
     }
 
+    private static async Task AWaitingReceiveHoldsNoThreadAsync()
+    {
+        await using var h = await Host.OpenAsync(NewFile(), V1, shards: 64);
+        for (var k = 0; k < 400; k++) await h.TellAsync("k" + k, 0, "long");
+        // Each call returns to this thread although its receive sleeps for a minute.
+        var turns = Enumerable.Range(0, 64).Select(shard => h.Table.DispatchNextAsync(shard).AsTask()).ToArray();
+        await Task.Delay(300);
+        Equal(64, turns.Count(turn => !turn.IsCompleted), "shards that wait at once");
+        h.Table.Dispose();
+        foreach (var turn in turns) Equal(Durable.Closed, (await turn.WaitAsync(TimeSpan.FromSeconds(10))).Status, "closed");
+        Refused<InvalidOperationException>(() => h.Table.Tell("x", "m1"), "a call that could not wait");
+        Refused<InvalidOperationException>(() => h.Table.DispatchNext(0), "a call that could not wait");
+    }
+
+    private static async Task OnStartRunsOnceForSeveralFirstMessagesAsync()
+    {
+        await using var h = await Host.OpenAsync(NewFile(), V1, V2, shards: 1);
+        for (var round = 0; round < 20; round++) {
+            var key = "x" + round;
+            var (_, owner, epoch, _) = h.Table.Placement(0);
+            var told = Enumerable.Range(0, 8).Select(n => h.Table.TellAsync(key, "m" + n, "t").AsTask()).ToArray();
+            h.Table.TakeOver(0, owner == "a" ? "b" : "a", epoch); // the state may be from the earlier owner
+            foreach (var one in told) Equal(Durable.Ok, await one, "accepted");
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Require(h.Of(key)[^3].EndsWith("=start,t,t,t,t,t,t,t,t,"), "one start: " + h.Of(key)[^3]);
+        }
+    }
+
     private static async Task ABlockConvertsSavedStateAndAnotherGoesBackAsync()
     {
         var file = NewFile();
-        await using (var h = await Host.OpenAsync(file, V1)) { h.Tell("x", 0, "a", "b"); h.Tell("y", 0, "a"); h.RunAll(); }
+        await using (var h = await Host.OpenAsync(file, V1)) { await h.TellAsync("x", 0, "a", "b"); await h.TellAsync("y", 0, "a"); await h.RunAllAsync(); }
         await using (var h = await Host.OpenAsync(file, V2)) {
-            h.Tell("x", 2, "c");
-            h.RunAll();
+            await h.TellAsync("x", 2, "c");
+            await h.RunAllAsync();
             Same(Outputs("a", "b", "c")[6..], h.Of("x"), "converted");
             Equal(1L, h.Table.Stats("a").Converted, "converted");
-            Equal(1, h.Table.ConvertIdle(null, 10).Converted, "y has no message and is converted too");
+            Equal(1, (await h.Table.ConvertIdleAsync(null, 10)).Converted, "y has no message and is converted too");
         }
         await using (var h = await Host.OpenAsync(file, V1)) {
-            h.Tell("x", 3, "d");
-            Require(h.RunAll()?.Failure?.Message.Contains("E_UPGRADE_MIGRATE_MISSING: actor Ledger: field 'history'") == true, "the old version cannot read it alone");
+            await h.TellAsync("x", 3, "d");
+            Require((await h.RunAllAsync())?.Failure?.Message.Contains("E_UPGRADE_MIGRATE_MISSING: actor Ledger: field 'history'") == true, "the old version cannot read it alone");
         }
         await using (var h = await Host.OpenAsync(file, V1, newer: V2)) {
             h.Table.Resume("x", Resume.Retry);
-            h.Tell("y", 1, "b");
-            Require(h.RunAll() is null, "with the newer version's block it can");
+            await h.TellAsync("y", 1, "b");
+            Require(await h.RunAllAsync() is null, "with the newer version's block it can");
             Same(Outputs("a", "b", "c", "d")[9..], h.Of("x"), "x went back");
             Same(Outputs("a", "b")[3..], h.Of("y"), "y went back");
         }
@@ -183,17 +218,17 @@ internal static class Checks
     private static async Task AFailedBlockStopsTheKeyAndChangesNothingAsync()
     {
         var file = NewFile();
-        await using (var h = await Host.OpenAsync(file, V1)) { h.Tell("x", 0, "a", "b", "c"); h.Tell("y", 0, "a"); h.RunAll(); }
+        await using (var h = await Host.OpenAsync(file, V1)) { await h.TellAsync("x", 0, "a", "b", "c"); await h.TellAsync("y", 0, "a"); await h.RunAllAsync(); }
         await using (var h = await Host.OpenAsync(file, Fails)) { // its block divides by count - 3
-            h.Tell("x", 3, "d");
-            h.Tell("y", 1, "b");
-            Equal("x", h.RunAll()?.Key, "stopped");
+            await h.TellAsync("x", 3, "d");
+            await h.TellAsync("y", 1, "b");
+            Equal("x", (await h.RunAllAsync())?.Key, "stopped");
             Equal(Key.Stopped, h.Table.KeyStatus("x").State, "status");
             Equal(1L, h.Table.Stats("a").Converted, "y goes on");
         }
         await using (var h = await Host.OpenAsync(file, V1)) {
             h.Table.Resume("x", Resume.Retry);
-            h.RunAll();
+            await h.RunAllAsync();
             Same(Outputs("a", "b", "c", "d")[9..], h.Of("x"), "the old version still can");
         }
     }
@@ -201,16 +236,16 @@ internal static class Checks
     private static async Task TwoVersionsRunSideBySideAsync()
     {
         await using var h = await Host.OpenAsync(NewFile(), V1, V2, shards: 1);
-        h.Tell("x", 0, "a"); h.RunAll();
-        Equal(Durable.Ok, h.Table.Move(0, "b", 1).Status, "to the new version");
-        h.Tell("x", 1, "b"); h.RunAll();
+        await h.TellAsync("x", 0, "a"); await h.RunAllAsync();
+        Equal(Durable.Ok, (await h.Table.MoveAsync(0, "b", 1)).Status, "to the new version");
+        await h.TellAsync("x", 1, "b"); await h.RunAllAsync();
         Equal(Durable.Busy, h.Table.RemoveNode("b").Status, "it owns the shard");
-        Equal(Durable.Ok, h.Table.Move(0, "a", 2).Status, "and back");
+        Equal(Durable.Ok, (await h.Table.MoveAsync(0, "a", 2)).Status, "and back");
         var kept = h.Table.RemoveNode("b");
         Equal((Durable.Busy, 1L), (kept.Status, kept.Unconverted), "its block is still needed");
-        Equal(1, h.Table.ConvertIdle(null, 10).Converted, "converted back");
+        Equal(1, (await h.Table.ConvertIdleAsync(null, 10)).Converted, "converted back");
         Equal(Durable.Ok, h.Table.RemoveNode("b").Status, "no longer needed");
-        h.Tell("x", 2, "c"); h.RunAll();
+        await h.TellAsync("x", 2, "c"); await h.RunAllAsync();
         Same(Outputs("a", "b", "c"), h.Of("x"), "nothing lost");
         h.Table.AddNode(h.Node("c", V2));
         Require(Refused<ArgumentException>(() => h.Table.AddNode(h.Node("d", OneWay)), "no way back").Message.Contains("E_UPGRADE_MIGRATE_MISSING"), "the reason");
@@ -222,19 +257,19 @@ internal static class Checks
         var file = NewFile();
         object[] mail = [7L, true, "x", false, long.MinValue, ""];
         await using (var h = await Host.OpenAsync(file, Mixed)) {
-            for (var i = 0; i < mail.Length; i++) Equal(Durable.Ok, h.Table.Tell("x", "m" + (i + 1), mail[i]), "accepted");
-            Require(Refused<ArgumentException>(() => h.Table.Tell("x", "m7", 1.5), "double").Message.Contains("does not receive double"), "the reason");
+            for (var i = 0; i < mail.Length; i++) Equal(Durable.Ok, await h.Table.TellAsync("x", "m" + (i + 1), mail[i]), "accepted");
+            Require((await RefusedAsync<ArgumentException>(async () => await h.Table.TellAsync("x", "m7", 1.5), "double")).Message.Contains("does not receive double"), "the reason");
         }
         await using var after = await Host.OpenAsync(file, Mixed);
         after.Table.Resume("x", Resume.Retry);
-        Require(after.RunAll() is null, "nothing stops");
+        Require(await after.RunAllAsync() is null, "nothing stops");
         Same(Outputs("7", "true", "x", "false", long.MinValue.ToString(), ""), after.Of("x"), "in order, with their types");
     }
 
     private static async Task AVersionIsCheckedBeforeItRunsAsync()
     {
         var file = NewFile();
-        await using (var h = await Host.OpenAsync(file, V1)) { h.Tell("x", 0, "a"); h.RunAll(); h.Tell("x", 1, "b"); }
+        await using (var h = await Host.OpenAsync(file, V1)) { await h.TellAsync("x", 0, "a"); await h.RunAllAsync(); await h.TellAsync("x", 1, "b"); }
         using var store = new AttoSqliteActorStoreV1(file);
         AttoDurableUpgradeCheckV1 Check(SourceActorVersion version, SourceActorVersion? newer = null) =>
             AttoDurableKeyedActorsV1.Check(store, "tenant", "test", "Ledger", version, newer);
@@ -251,7 +286,7 @@ internal static class Checks
         foreach (var (code, why) in new[] { (WithInit, "init has parameters") })
             Require((await RefusedAsync(code)).Contains(why), why);
         await using var h = await Host.OpenAsync(NewFile(), StartFails);
-        var failed = Refused<Exception>(() => h.Table.Tell("x", "m1", "a"), "on_start fails");
+        var failed = await RefusedAsync<Exception>(async () => await h.Table.TellAsync("x", "m1", "a"), "on_start fails");
         Require(failed.Message.Contains("failed to start"), failed.ToString());
         Equal(Key.Idle, h.Table.KeyStatus("x").State, "nothing was stored");
 
@@ -274,7 +309,7 @@ internal static class Checks
         var message = Convert.FromHexString("53C3A4E282ACF09F9880");
         AttoDurableAddressV1 At(string key) => new("tenant", "test", "Ledger", key);
         var file = NewFile();
-        await using (var h = await Host.OpenAsync(file, V1)) { h.Tell("k", 0, "a", "ä€😀"); h.RunAll(); h.Tell("k", 2, "ä€😀"); }
+        await using (var h = await Host.OpenAsync(file, V1)) { await h.TellAsync("k", 0, "a", "ä€😀"); await h.RunAllAsync(); await h.TellAsync("k", 2, "ä€😀"); }
         using (var store = new AttoSqliteActorStoreV1(file)) {
             var saved = store.Activate(At("k"));
             Equal((schema, 2L), (saved.Snapshot.Schema, saved.Snapshot.Version), "schema and version");
@@ -285,7 +320,7 @@ internal static class Checks
         }
         await using (var h = await Host.OpenAsync(file, V1)) {
             h.Table.Resume("j", Resume.Retry);
-            h.RunAll();
+            await h.RunAllAsync();
             Same(Outputs("a", "ä€😀", "ä€😀")[6..], h.Of("j"), "continued");
         }
     }
@@ -297,8 +332,8 @@ internal static class Checks
         var keys = OperatingSystem.IsMacOS() ? 200 : 5000;
         await using var h = await Host.OpenAsync(NewFile(), V1, shards: 8);
         for (var round = 0; round < 2; round++) {
-            for (var k = 0; k < keys; k++) h.Tell("k" + k, round, "a");
-            Require(h.RunAll() is null, "nothing stops");
+            for (var k = 0; k < keys; k++) await h.TellAsync("k" + k, round, "a");
+            Require(await h.RunAllAsync() is null, "nothing stops");
         }
         Equal(keys * 6, h.Out.Count, "outputs");
         Same(Outputs("a", "a"), h.Of("k" + (keys - 1)), "the last key");
@@ -309,15 +344,15 @@ internal static class Checks
         await using var h = await Host.OpenAsync(NewFile(), V1, V2);
         var keys = Enumerable.Range(0, 8).Select(i => "key-" + i).ToArray();
         var texts = Enumerable.Range(1, 12).Select(n => n % 4 == 0 ? "wait" : "t" + n).ToArray();
-        var sender = Task.Run(() => { for (var n = 0; n < texts.Length; n++) foreach (var key in keys) h.Tell(key, n, texts[n]); });
+        var sender = Task.Run(async () => { for (var n = 0; n < texts.Length; n++) foreach (var key in keys) await h.TellAsync(key, n, texts[n]); });
         var clock = Stopwatch.StartNew();
         bool Done() => h.Out.Count >= keys.Length * texts.Length * 3 || clock.Elapsed > TimeSpan.FromSeconds(100);
-        var carriers = Enumerable.Range(0, 2).Select(_ => Task.Run(() => { while (!Done()) for (var s = 0; s < 4; s++) h.Table.DispatchNext(s); })).ToArray();
+        var carriers = Enumerable.Range(0, 2).Select(_ => Task.Run(async () => { while (!Done()) for (var s = 0; s < 4; s++) await h.Table.DispatchNextAsync(s); })).ToArray();
         var moves = 0;
         for (var i = 0; !Done(); i++) {
             var (_, owner, epoch, _) = h.Table.Placement(i % 4);
             var target = owner == "a" ? "b" : "a";
-            if ((i % 3 == 0 ? h.Table.TakeOver(i % 4, target, epoch) : h.Table.Move(i % 4, target, epoch)).Status == Durable.Ok) moves++;
+            if ((i % 3 == 0 ? h.Table.TakeOver(i % 4, target, epoch) : (await h.Table.MoveAsync(i % 4, target, epoch))).Status == Durable.Ok) moves++;
             await Task.Delay(3);
         }
         await Task.WhenAll([sender, .. carriers]).WaitAsync(TimeSpan.FromSeconds(60));
@@ -366,16 +401,16 @@ internal static class Checks
         h.OnOutput = (key, output) => writer.Write($"{key} {output};\n");
         Console.WriteLine("ready");
         string[] keys = ["x", "y"];
-        if (versions == "new") h.Table.ConvertIdle(null, 8);
+        if (versions == "new") await h.Table.ConvertIdleAsync(null, 8);
         foreach (var key in keys) h.Table.Resume(key, Resume.Retry);
         for (var n = 1; n <= messages; n++) {
-            foreach (var key in keys) h.Table.Tell(key, "m" + n, Text(n));
+            foreach (var key in keys) await h.Table.TellAsync(key, "m" + n, Text(n));
             if (n % 3 != 0) continue;
-            Require(h.RunAll() is null, "no key stops");
+            Require(await h.RunAllAsync() is null, "no key stops");
             var (_, owner, epoch, _) = h.Table.Placement(n % 4);
-            h.Table.Move(n % 4, owner == "a" ? "b" : "a", epoch);
+            await h.Table.MoveAsync(n % 4, owner == "a" ? "b" : "a", epoch);
         }
-        h.RunAll();
+        await h.RunAllAsync();
     }
 
     internal static async Task RunAsync(int kills, int seed)
@@ -383,7 +418,7 @@ internal static class Checks
         _folder = Directory.CreateTempSubdirectory("atto-durable-").FullName;
         try {
             foreach (var check in new Func<Task>[] { StateAndUnreadMessagesSurviveARestartAsync, AFailureStopsOnlyItsKeyAndNothingOfItLeavesAsync,
-                ATakeoverDoesNotWaitForAReceiveThatWaitsAsync, ABlockConvertsSavedStateAndAnotherGoesBackAsync, AFailedBlockStopsTheKeyAndChangesNothingAsync,
+                ATakeoverDoesNotWaitForAReceiveThatWaitsAsync, AWaitingReceiveHoldsNoThreadAsync, OnStartRunsOnceForSeveralFirstMessagesAsync, ABlockConvertsSavedStateAndAnotherGoesBackAsync, AFailedBlockStopsTheKeyAndChangesNothingAsync,
                 TwoVersionsRunSideBySideAsync, OneKeyReceivesEveryTypeAsync, AVersionIsCheckedBeforeItRunsAsync, CodeThatCannotBeSavedIsRefusedAsync, SavedStateIsTheSameAsJavasAsync,
                 ManyKeysRunAsync, NothingIsLostRepeatedOrReorderedWhileShardsMoveAsync }) {
                 var clock = Stopwatch.StartNew();

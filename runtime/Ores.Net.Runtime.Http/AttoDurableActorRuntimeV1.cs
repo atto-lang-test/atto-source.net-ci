@@ -37,8 +37,8 @@ public sealed class AttoDurableActorRuntimeV1 : IAsyncDisposable
         return runtime;
     }
 
-    /// <summary>A node for a table. A call of its <c>DispatchNext</c> returns when
-    /// the receive has ended, also if that awaits something.</summary>
+    /// <summary>A node for a table. Its actors can wait, so the table needs
+    /// <c>TellAsync</c>, <c>DispatchNextAsync</c> and <c>ConvertIdleAsync</c>.</summary>
     public IAttoDurableNodeV1 Node(string name, SourceActorVersion code)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -121,44 +121,44 @@ public sealed class AttoDurableActorRuntimeV1 : IAsyncDisposable
     {
         internal override AttoDurableCodeV1 Code => code;
 
+        // The actors run on the runtime's carriers.
+        internal override bool Waits => true;
+
         /// <summary>Runs <c>init</c> and <c>on_start</c>, once in the key's life.</summary>
-        internal override AttoDurableFieldV1[] Initial()
+        internal override async ValueTask<AttoDurableFieldV1[]> Initial()
         {
-            SourceMailActorRef actor = Ready(code.Version.Create!(""));
-            try { return Snapshot(actor); }
+            SourceMailActorRef actor = await ReadyAsync(code.Version.Create!("")).ConfigureAwait(false);
+            try { return await Snapshot(actor).ConfigureAwait(false); }
             finally { actor.Abandon(); }
         }
 
-        internal override object Start(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions)
+        internal override async ValueTask<object> Start(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions)
         {
             object?[] values = saved.Select(field => field.Value is bool flag ? flag ? 1L : 0L : field.Value).ToArray();
-            return Ready(start =>
+            return await ReadyAsync(start =>
             {
                 // On the new actor's own turn, because a migration block is guest code.
                 if (schema != code.Schema) values = code.Saver(schema, saved, versions).Migrate(code.Version, values);
                 return Task.FromResult(code.Version.Resume(new SourceLocalActorContext(start.Actor) { Stored = values }));
-            });
+            }).ConfigureAwait(false);
         }
 
-        private SourceMailActorRef Ready(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory)
+        private async Task<SourceMailActorRef> ReadyAsync(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory)
         {
             SourceMailActorRef actor = environment.SpawnDurableActor(code.Version, factory);
-            Wait(actor.GetReady());
+            await actor.GetReady().ConfigureAwait(false);
             return actor;
         }
 
-        internal override (AttoDurableFieldV1[] State, IReadOnlyList<object> Outputs) Run(object actor, object mail)
+        internal override async ValueTask<(AttoDurableFieldV1[] State, IReadOnlyList<object> Outputs)> Run(object actor, object mail)
         {
-            var (state, outputs) = Wait(((SourceMailActorRef)actor).RunDurableAsync(mail));
+            var (state, outputs) = await ((SourceMailActorRef)actor).RunDurableAsync(mail).ConfigureAwait(false);
             return (code.FieldsOf(state), outputs);
         }
 
-        internal override AttoDurableFieldV1[] Snapshot(object actor) => code.FieldsOf(Wait(((SourceMailActorRef)actor).SnapshotAsync()));
+        internal override async ValueTask<AttoDurableFieldV1[]> Snapshot(object actor) =>
+            code.FieldsOf(await ((SourceMailActorRef)actor).SnapshotAsync().ConfigureAwait(false));
         internal override void Abandon(object actor) => ((SourceMailActorRef)actor).Abandon();
         internal override void Retire(object actor, bool faulted) => ((SourceMailActorRef)actor).Abandon();
-
-        // The actor runs on the runtime's carriers, never on this thread.
-        private static T Wait<T>(Task<T> task) => task.GetAwaiter().GetResult();
-        private static void Wait(Task task) => task.GetAwaiter().GetResult();
     }
 }
