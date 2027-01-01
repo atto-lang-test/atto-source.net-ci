@@ -1423,10 +1423,12 @@ public static partial class OresStructuredParser
                 // the typed Statement path validates and lowers it below.
                 // The separate shipping scalar lexer remains fail-closed.
                 if (word is "cpu" or "gpu" or "quantum" ||
-                    (word == "nb" && !StaticSelectAdmission.FollowedByStaticSelect(source, index)))
+                    (word == "nb" && !ownedNominal && !StaticSelectAdmission.FollowedByStaticSelect(source, index)))
                     throw new FormatException(
                         $"execution region '{word}' requires verified CPU/GPU Task lowering; no implicit CPU fallback at offset {offset}");
-                if (word == "task" && !previousWasSync)
+                // `nb! readch` is the same operation as `nb readch`.
+                if (ownedNominal && word == "nb" && index < source.Length && source[index] == '!') index++;
+                if (word == "task" && !previousWasSync && !ownedNominal)
                 {
                     if (ContextualTaskBoundary.OpensBlock(source, index))
                         throw new FormatException(
@@ -4341,7 +4343,7 @@ public static partial class OresStructuredParser
             if (Current.Text == "<|")
                 throw Error("E_VALUE_PIPE_DIRECTION: parenthesize mixed |> and <| applications");
             if (Current.Text == "^")
-                throw Error("Reserved AttoLang operator '^' in expressions; use Integer.bitXor(a, b)");
+                throw Error("Reserved AttoLang operator '^' in expressions; use Integer.bit_xor(a, b)");
             return value;
         }
 
@@ -4858,7 +4860,7 @@ public static partial class OresStructuredParser
                 return TaggedPostfix(new StructuredGuestError(offset, message), depth);
             }
             if (Current.Text == "Integer" && index + 2 < tokens.Count &&
-                tokens[index + 1].Text == "." && tokens[index + 2].Text is "rem" or "mod" or "div_trunc" or "bitXor")
+                tokens[index + 1].Text == "." && tokens[index + 2].Text is "rem" or "mod" or "div_trunc" or "bit_xor")
             {
                 var operation = tokens[index + 2].Text switch
                 {

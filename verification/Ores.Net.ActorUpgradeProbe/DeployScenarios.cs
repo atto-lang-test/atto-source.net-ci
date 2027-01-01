@@ -45,11 +45,11 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
     internal string Image(string name) => image(name);
     internal string Digests(string name) => Digest(image(name));
 
-    internal static async Task<Operator> StartAsync(string program, Func<string, string> image, int drain = 30000)
+    internal static async Task<Operator> StartAsync(string program, Func<string, string> image, int drain = 30000, string? store = null, int confirm = 0, string[]? under = null)
     {
         // A socket path may have 103 bytes, and its directory must be private.
         string socket = Path.Combine(Directory.CreateTempSubdirectory("atto-dep-").FullName, "ctl");
-        return new Operator(await App.StartAsync(image(program), socket, drain), socket, image);
+        return new Operator(await App.StartAsync(image(program), socket, drain, store, confirm, under), socket, image);
     }
 
     public async ValueTask DisposeAsync()
@@ -220,8 +220,244 @@ internal static class DeployScenarios
     private static Task StageByKey(Operator app, int code, string name, string cohort, string argument) =>
         app.Deploy(code, "stage", cohort, "--image", app.Image(name), "--sha256", app.Digests(name), "--key-argument", argument);
 
+    /// <summary>Runs the program several times, one after the other, on one store.</summary>
+    internal static async Task WithStore(Func<string, Func<string, int, Func<Operator, Task>, Task>, Task> run, Func<string, string> image)
+    {
+        string store = Directory.CreateTempSubdirectory("atto-store-").FullName;
+        try
+        {
+            await run(store, async (program, confirm, body) =>
+            {
+                await using Operator app = await Operator.StartAsync(program, image, store: store, confirm: confirm);
+                await body(app);
+            });
+        }
+        finally { Directory.Delete(store, recursive: true); }
+    }
+    private static async Task Replace(Operator app, string version, string cohort = "Worker")
+    {
+        await app.Stage(0, version, cohort);
+        await app.Traffic(0, "100", cohort);
+        await app.Deploy(0, "promote", cohort);
+    }
+    private static string[] Stored(string store, string extension) => [.. Directory.GetFiles(store, "*" + extension).Select(path => Path.GetFileNameWithoutExtension(path)!).Order(StringComparer.Ordinal)];
+    private static void Kept(string store, params string[] digests) => Same(string.Join(' ', Stored(store, ".image")), string.Join(' ', digests.Order(StringComparer.Ordinal)), "stored images");
+
+    /// <summary>atto-deploy-crash of atto-deploy.rs. Without it, no crash between two writes to the store is tested.</summary>
+    internal static readonly string? Crash = Environment.GetEnvironmentVariable("ATTO_DEPLOY_CRASH") is { Length: > 0 } path ? path : null;
+
+    private static void CopyStore(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (string path in Directory.GetFiles(from)) File.Copy(path, Path.Combine(to, Path.GetFileName(path)));
+    }
+
+    /// <summary>Every moment at which the process or the power can fail while the store is written.
+    /// After each of them a new process must run the version that the last reply promised.</summary>
+    private static async Task Crashes(Operator other, string crash)
+    {
+        string work = Directory.CreateTempSubdirectory("atto-crash-").FullName, store = Path.Combine(work, "store");
+        if (!OperatingSystem.IsWindows()) Directory.CreateDirectory(store, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string second = other.Digests("crew-v2"), third = other.Digests("crew-v3");
+        int lives = 0, states = 0;
+
+        async Task<(int Code, string Output, string Errors)> Check(int life, string program, params string[] options)
+        {
+            string At(string name) => Path.Combine(work, name + life);
+            var start = new ProcessStartInfo(crash, ["check", "--before", At("before"), "--trace", At("trace"), "--after", At("after"), "--cohort", "Worker", "--jobs", "4", .. options,
+                "--", .. App.Self("child", other.Image(program), "/none", "{socket}", "30000", "{store}", "600000")]) { RedirectStandardOutput = true, RedirectStandardError = true };
+            using Process run = Process.Start(start)!;
+            Task<string> output = run.StandardOutput.ReadToEndAsync(), errors = run.StandardError.ReadToEndAsync();
+            await run.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(300));
+            return (run.ExitCode, await output, await errors);
+        }
+        async Task Life(string program, string stable, Func<Operator, Task> body)
+        {
+            int life = ++lives;
+            CopyStore(store, Path.Combine(work, "before" + life));
+            await using (Operator app = await Operator.StartAsync(program, other.Image, store: store, confirm: 50, under: [crash, "record", "--store", store, "--trace", Path.Combine(work, "trace" + life), "--"]))
+            {
+                Same((await app.Inspect())["stable"], stable, "life " + life);
+                await body(app);
+                await app.App.Kill();
+            }
+            CopyStore(store, Path.Combine(work, "after" + life));
+            var (code, output, errors) = await Check(life, program);
+            Same(code, 0, $"life {life}\n{output}{errors}");
+            states += int.Parse(Regex.Match(output, "states\t([0-9]+)").Groups[1].Value);
+        }
+        try
+        {
+            await Life("crew", "host", async app =>
+            {
+                await Replace(app, "crew-v2");
+                await Replace(app, "crew-v3");
+                await Replace(app, "crew-v2");
+                await app.Stage(0, "crew-v3"); // never promoted
+                await app.Worker(0, "abort");
+                Same((await app.Inspect())["after_restart"], second, "promoted");
+            });
+            // The check can fail: it sees when the first image had not been flushed.
+            var (code, _, errors) = await Check(1, "crew", "--ignore-flush", "2");
+            Same((code, errors.Contains("LOST", StringComparison.Ordinal)), (1, true), "without a flush\n" + errors);
+            // On a stored version, with what a crash left behind.
+            File.WriteAllText(Path.Combine(store, "+record"), "cut");
+            File.WriteAllText(Path.Combine(store, "+image"), "cut");
+            await Life("crew", second, async app =>
+            {
+                await app.Until("the start is not confirmed", async () => !(await app.Inspect()).ContainsKey("unconfirmed_starts"));
+                await Replace(app, "crew-v3");
+                Same((await app.Inspect())["after_restart"], third, "promoted");
+            });
+            // An ordinary release.
+            await Life("crew-v3", "host", async app =>
+            {
+                await Replace(app, "crew-v2");
+                Same((await app.Inspect())["after_restart"], second, "promoted");
+            });
+            if (states < 40) throw new Failed($"only {states} states");
+        }
+        finally { Directory.Delete(work, recursive: true); }
+        await other.App.Finish();
+    }
+
     internal static readonly (string Name, string Program, int Drain, Func<Operator, Task> Run)[] Each =
     [
+        .. Crash is null ? [] : new (string, string, int, Func<Operator, Task>)[] { ("no crash while the store is written loses a version", "crew", 30000, other => Crashes(other, Crash)) },
+        ("promoted versions survive a restart", "crew", 30000, other => WithStore(async (store, start) =>
+        {
+            const int soon = 50;
+            string state = other.Digests("crew-state"), plain = other.Digests("crew-v2"), last = other.Digests("crew-state4");
+            await start("crew", soon, async app =>
+            {
+                Same((await app.Inspect())["after_restart"], "host", "before");
+                await Replace(app, "crew-state");
+                Same(Show(await app.Inspect(), "stable", "after_restart", "unconfirmed_starts"), $"{state} {state} -", "promoted");
+                await Replace(app, "crew-v2", "Late");
+                await app.Stage(0, "crew-state4"); // never promoted
+                await app.Traffic(0, "100");
+                Same(await app.Work(), All("v4"), "a version without promotion");
+                Kept(store, state, plain, last);
+                await app.App.Kill();
+            });
+            await start("crew", soon, async app =>
+            {
+                // No actor of Late exists for a while, and its version stays all the same.
+                Same(await app.Work(), All("v2"), "after a crash");
+                await app.Until("the start is not confirmed", async () => !(await app.Inspect("Late")).ContainsKey("unconfirmed_starts"));
+                Same(Show(await app.Inspect("Late"), "members", "stable", "after_restart"), $"0 {plain} {plain}", "Late");
+                Same(Show(await app.Inspect(), "stable", "candidate", "after_restart"), $"{state} none {state}", "Worker");
+                await app.Until("the copy of the staged version stays", async () => { await app.Inspect(); return !Stored(store, ".image").Contains(last); });
+                app.App.Send("late"); await app.App.Line("v2 late 8");
+                app.App.Send("new"); await app.App.Line("v2 worker 8 job 1");
+                // Another version goes on top of the stored one.
+                await app.Stage(0, "crew-state4");
+                Task ended = app.Worker(0, "canary", Quick);
+                while (!ended.IsCompleted) await app.Work();
+                await ended;
+                Same(Show(await app.Inspect(), "stable", "after_restart"), $"{last} {last}", "after the canary");
+                await app.App.Finish();
+            });
+            for (int i = 0; i < 4; i++)
+                await start("crew", 600_000, async app =>
+                {
+                    Same(await app.Work(), All("v4"), "a program that returns 0 has started well");
+                    await app.App.Finish();
+                });
+            Kept(store, plain, last);
+            // An ordinary release replaces what was deployed to the one before it, and that does not come back.
+            await start("crew-v3", soon, async app =>
+            {
+                Same(await app.Work(), All("v3"), "release");
+                Same((await app.Inspect())["after_restart"], "host", "release");
+                Kept(store);
+                await app.App.Finish();
+            });
+            await start("crew", soon, async app => { Same(await app.Work(), All("v1"), "the earlier release"); await app.App.Finish(); });
+            await other.App.Finish();
+        }, other.Image)),
+        ("a stored version that never starts well is given up", "crew", 30000, other => WithStore(async (store, start) =>
+        {
+            const int never = 600_000;
+            string version = other.Digests("crew-v2");
+            await start("crew", never, async app => { await Replace(app, "crew-v2"); await app.App.Kill(); });
+            for (int i = 1; i <= 3; i++)
+                await start("crew", never, async app =>
+                {
+                    Same(await app.Work(), All("v2"), "start " + i);
+                    Same(Show(await app.Inspect(), "stable", "after_restart", "unconfirmed_starts"), $"{version} {(i < 3 ? version : "host")} {i}", "start " + i);
+                    await app.App.Kill();
+                });
+            await start("crew", 50, async app =>
+            {
+                Same(await app.Work(), All("v1"), "start 4");
+                Same(app.App.Errors.Contains("actor Worker starts on the program's own version: none of its last 3 starts with the stored version was a good one"), true, "report");
+                await Task.Delay(300); // this start is good, but not one with the stored version
+                Same((await app.Inspect())["after_restart"], "host", "start 4");
+                await Replace(app, "crew-v2");
+                Same(Show(await app.Inspect(), "after_restart", "unconfirmed_starts"), version + " -", "promoted again");
+                // One process for each store, which others leave alone.
+                string socket = Path.Combine(Path.GetDirectoryName(app.Socket)!, "other");
+                foreach (var (directory, why) in new[] { (store, "another process uses the store"), (Path.Combine(store, "none"), "needs an absolute path"), ("store", "needs an absolute path") })
+                    if (!(await App.FailedStart(app.Image("crew"), socket, directory)).Contains(why, StringComparison.Ordinal))
+                        throw new Failed("no reason for " + directory);
+                await app.App.Kill();
+            });
+            string[] Damage(string extension, string text)
+            {
+                string[] files = Directory.GetFiles(store, "*" + extension);
+                foreach (string path in files) File.WriteAllText(path, text);
+                return files;
+            }
+            Damage(".image", "damaged");
+            await start("crew", never, async app =>
+            {
+                Same(await app.Work(), All("v1"), "a damaged image");
+                Same(app.App.Errors.Contains("actor Worker starts on the program's own version: E_UPGRADE_IMAGE: the file has another SHA-256"), true, "report");
+                await app.App.Finish();
+            });
+            string record = File.ReadAllText(Directory.GetFiles(store, "*.record").Single());
+            foreach (string text in new[] { "", "damaged", record + "x", record.Replace("starts\t1", "starts\t01"), record[..^4], record.Replace("record/1", "record/2") })
+            {
+                Same(Damage(".record", text).Length, 1, "records");
+                await start("crew", never, async app =>
+                {
+                    Same(await app.Work(), All("v1"), "a damaged record");
+                    Same(app.App.Errors.Contains("actor Worker starts on the program's own version: the record of its stored version is damaged"), true, "report of " + text);
+                    Same((await app.Inspect())["after_restart"], "unknown", "a damaged record");
+                    Kept(store, version); // the record might name it
+                    await app.App.Finish();
+                });
+            }
+            await start("crew", 50, async app =>
+            {
+                await Replace(app, "crew-v2");
+                Same((await app.Inspect())["after_restart"], version, "a new record");
+                await app.App.Finish();
+            });
+            await start("crew", 50, async app => { Same(await app.Work(), All("v2"), "restored"); await app.App.Finish(); });
+            await other.App.Finish();
+        }, other.Image)),
+        ("a store that cannot be written changes no actor", "crew", 30000, other => WithStore((store, start) => start("crew", 50, async app =>
+        {
+            await app.Stage(0, "crew-v2");
+            await app.Traffic(0, "100");
+            void Access(UnixFileMode mode) { if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(store, mode); }
+            Access(UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            try
+            {
+                await app.Deploy(0, "promote", "Worker");
+                Same(await app.Work(), All("v2"), "promoted all the same");
+                Same(Show(await app.Inspect(), "stable", "after_restart"), app.Digests("crew-v2") + " host", "not stored");
+                await app.Stage(1, "crew-v3");
+                Same(Show(await app.Inspect(), "candidate"), "none", "not staged");
+                Same(app.App.Errors.Count(line => line.StartsWith("the promoted version of Worker could not be stored: ", StringComparison.Ordinal)), 1, "reports");
+            }
+            finally { Access(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+            Same((await app.Inspect())["after_restart"], app.Digests("crew-v2"), "stored by the next request");
+            await app.App.Finish();
+            await other.App.Finish();
+        }), other.Image)),
         ("the actors of a customer move together", "shop", 30000, async app =>
         {
             string version = app.Digests("shop-v2");

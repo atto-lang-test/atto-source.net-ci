@@ -87,9 +87,12 @@ public static class OresSourceModuleCompiler
     private static readonly IReadOnlyDictionary<string, (string Layer, string Resource, string Sha256)> V1Units =
         new Dictionary<string, (string, string, string)>(StringComparer.Ordinal)
         {
-            ["core/num"] = ("core", "Atto.Lib.Core.Num", "6957d368bab112e85351171ff28aeea13e82693a9e33ebdb2b96da35dfde0941"),
+            ["core/num"] = ("core", "Atto.Lib.Core.Num", "b24ac2dc8edf162176d80ca9fea293afc1c991ef2652bc245c8b96380ee94c7c"),
             ["core/cmp"] = ("core", "Atto.Lib.Core.Cmp", "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d"),
             ["core/mem"] = ("core", "Atto.Lib.Core.Mem", "68fc25df29f43c70ba10aead8d30969363ea5f0be2aaf1e98d07db0352c27a83"),
+            ["core/perf_policy"] = ("core", "Atto.Lib.Core.PerfPolicy", "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee"),
+            ["core/tcp_policy"] = ("core", "Atto.Lib.Core.TcpPolicy", "bf20d1603dd6323a23ec911c5c7fa1ad25efee18f1126b7ab86ab5288a05cce0"),
+            ["std/sync"] = ("std", "Atto.Lib.Std.Sync", "4a0450ec7c5d2293310dee7ef3f51695f0eaf022e9e94a74439b3c8fd9cd8bb8"),
             ["core/byte_budget"] = ("core", "Atto.Lib.Core.ByteBudget", "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876"),
             ["core/borrow_ranges"] = ("core", "Atto.Lib.Core.BorrowRanges", "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44"),
             ["core/arena_limits"] = ("core", "Atto.Lib.Core.ArenaLimits", "c472fde2c33e6abcd43d62709e1825bb1a1bb22ff13a2669413cf28b3252df5c"),

@@ -105,9 +105,17 @@ public static partial class OresStructuredParser
                 var fields = new List<(string? Name, NominalType Type)>();
                 NominalType FieldType()
                 {
-                    NominalType type = ReadSingleType();
-                    if (!type.Scalar && !type.Enum || ++fieldCount > MaximumEnumFields)
-                        throw Error("TYPE", "enum fields are int, bool, String or another enum");
+                    // Other actors are not known yet, and have no number to store.
+                    NominalType type;
+                    if (Take("ActorRef"))
+                    {
+                        Expect("<");
+                        type = LocalActorReference(NominalName());
+                        Expect(">");
+                    }
+                    else type = ReadSingleType();
+                    if (!type.Scalar && !type.Enum && !IsMailActorReference(type) || ++fieldCount > MaximumEnumFields)
+                        throw Error("TYPE", "enum fields are int, bool, String, another enum or the ActorRef of a general actor");
                     return type;
                 }
                 if (Take("{"))
@@ -201,7 +209,7 @@ public static partial class OresStructuredParser
                 if (SavesActorFrames) Line(1, $"public static string Definition => \"{Definition(new NominalType(EnumPrefix + declared.Key))}\";");
                 if (SavesActorFrames && declared.Plain) Line(1, $"public static {type} FromTag(long tag) => new(tag);");
                 foreach (var field in fields)
-                    Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : "")}");
+                    Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : field.Type.ActorReference ? " = null!;" : "")}");
                 if (!declared.Plain)
                 {
                     Line(1, "internal void Write(StringBuilder cells)");
@@ -646,7 +654,9 @@ public static partial class OresStructuredParser
             if (yes.Type.Void || yes.Type.Owned && (yes.Mode != Access.Owned || no.Mode != Access.Owned))
                 throw Error("OWNERSHIP", "the parts of an if value must give a copy or a new value");
             Join(after, LiveBindings());
-            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({(negated ? "!" : "")}({test.Code}) ? {yes.Code} : {no.Code})",
+            // One part can be a Task that the runtime made, and the other a receipt.
+            string shared = yes.Type is { Future: true, Argument.Void: true } ? $"({TypeCode(yes.Type)})" : "";
+            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({(negated ? "!" : "")}({test.Code}) ? {shared}{yes.Code} : {shared}{no.Code})",
                 Writable: yes.Type.Owned && !yes.Type.Shared);
         }
 
@@ -684,6 +694,7 @@ public static partial class OresStructuredParser
             if (conditionalDepth != 0 || effectsBefore != hoistedEffects)
                 throw Error("EFFECT", "bind the result of this postfix ? to a local first");
             operand = ConsumeIntrinsicReceiver(operand);
+            RequireUsedBeforeReturn();
             string local = "__early_" + nextBinding++;
             Line(statementIndentation, $"var {local} = {operand.Code};");
             Line(statementIndentation, type.Result
