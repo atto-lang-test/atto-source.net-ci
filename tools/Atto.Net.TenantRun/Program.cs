@@ -175,13 +175,13 @@ internal sealed class Options
                               {"ActorRef": 0}. Each message is then sent after all work of the one before it is done
           --files-root FOLDER all paths are relative to it, and cannot leave it (.)
           --allow-read[=PATH], --allow-write[=PATH]   this folder or file, or everything
-          --deny-read=PATH, --deny-write=PATH         wins over what is allowed
+          --deny-read[=PATH], --deny-write[=PATH]     wins over what is allowed
 
         Web servers, in the same way:
           --http N            this kind of actor calls them. It is {"ActorRef": 0}, or 1 if there is --files as well
           --allow-net[=LIST]  as in example.com,*.example.org:443, or every public server. Those of this machine or a private
                               network have to be allowed by address as well, or as localhost
-          --deny-net=LIST     wins over what is allowed
+          --deny-net[=LIST]   wins over what is allowed
           --ca-file FILE      the certificates to trust, in place of the system's
 
         Exit status: 0 every message was answered, 1 one was not, 2 wrong arguments, 3 the program was refused
@@ -263,7 +263,7 @@ internal sealed class Options
 
         string Scope()
         {
-            if (equals < 0) return name.StartsWith("--allow", StringComparison.Ordinal) ? "*" : throw new FormatException(name + " needs a value, after =");
+            if (equals < 0) return "*";
             return equals + 1 < argument.Length ? argument[(equals + 1)..] : throw new FormatException(name + "= is empty");
         }
     }
