@@ -577,7 +577,13 @@ internal static class Scenarios
                 ("counter-wrong-block", "E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'label' was removed or renamed, and no 'upgrade from' block names exactly the previous fields"),
                 ("counter-started", "E_UPGRADE_FIELD_UNSOURCED: actor Counter: new field 'extra' has no literal to start from"),
             })
-                Contains(await app.Publish(counter, await app.Load(image(name)), 0), "Refused 0 " + reason);
+            {
+                string answer = await app.Publish(counter, await app.Load(image(name)), 0);
+                Contains(answer, "Refused 0 " + reason);
+                // The compiler gave the same reasons before the program ran.
+                string[] told = await File.ReadAllLinesAsync(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(image(name)))!, name + ".refused"));
+                Same(answer, "Refused 0 " + string.Join("; ", told), name + " at build time");
+            }
             Same(await app.Publish(counter, await app.Load(image("counter-more")), 3), "StaleGeneration 0", "stale");
             string file = image("counter-more"), other = new('0', 64);
             Contains(await app.Ask($"load {other} {file}"), "E_UPGRADE_IMAGE: the file has another SHA-256");

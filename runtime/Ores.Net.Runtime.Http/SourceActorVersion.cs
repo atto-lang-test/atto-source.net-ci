@@ -1,9 +1,5 @@
 namespace Ores.Net.Runtime.Http;
 
-/// <summary>A state field: its name, its type with the full definition of an
-/// enum, and whether an upgraded actor may start it from its literal.</summary>
-public sealed record SourceActorField(string Name, string Type, bool Starts = false);
-
 /// <summary>A message type an actor receives, by definition. Two programs that
 /// define it alike can exchange it, although their .NET types differ.</summary>
 public sealed class SourceActorMessage
@@ -81,53 +77,28 @@ public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial
         return null;
     }
 
+    private SourceActorContract? _contract;
+    internal SourceActorContract Contract => _contract ??= new(Name, Kind, Serial, Initial,
+        Messages?.Select(message => message.Definition).ToArray(), Fields,
+        UpgradesFrom.Select(block => block.Fields).ToArray(), DowngradesTo.Select(block => block.Fields).ToArray());
+
     /// <summary>Every reason why a live actor of this version cannot become
     /// <paramref name="next"/>. Empty means that it can.</summary>
     public IReadOnlyList<string> RefusalsTo(SourceActorVersion next)
     {
         ArgumentNullException.ThrowIfNull(next);
-        var reasons = new List<string>();
-        void Refuse(string code, string why) => reasons.Add($"{code}: actor {Name}: {why}");
-        if (next.Name != Name) Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "the other version is of actor " + next.Name);
-        if (next.Kind != Kind || next.Serial != Serial)
-            Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "the actor kind changed");
-        if (Messages is null || next.Messages is null)
-            Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "it receives a message type that cannot be compared");
-        // A restart uses the first arguments again.
-        if (!Initial.SequenceEqual(next.Initial)) Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "the init parameters changed");
-        if (reasons.Count != 0 || Block(next) is not null) return reasons;
-        string block = next.UpgradesFrom.Count == 0 ? ", which needs an 'upgrade from' block"
-            : ", and no 'upgrade from' block names exactly the previous fields";
-        foreach (SourceActorField old in Fields)
-            if (next.Fields.FirstOrDefault(field => field.Name == old.Name) is not { } now)
-                Refuse("E_UPGRADE_MIGRATE_MISSING", $"field '{old.Name}' was removed or renamed{block}");
-            else if (now.Type != old.Type)
-                Refuse("E_UPGRADE_MIGRATE_MISSING", $"field '{old.Name}' changed its type{block}");
-        foreach (SourceActorField now in next.Fields)
-            if (!now.Starts && Fields.All(field => field.Name != now.Name))
-                Refuse("E_UPGRADE_FIELD_UNSOURCED", $"new field '{now.Name}' has no literal to start from");
-        return reasons;
+        return Contract.RefusalsTo(next.Contract);
     }
 
     /// <summary>The stored values of this version's fields, as
     /// <paramref name="next"/> needs them. Runs guest arithmetic, so it can fail.</summary>
     internal object?[] Migrate(SourceActorVersion next, object?[] values)
     {
-        if (Block(next) is not { } block) return Ordered(Fields, values, next.Fields);
+        if (Contract.BlockTo(next.Contract) is not var (upgrade, at)) return Ordered(Fields, values, next.Fields);
         // A block reads and builds the other version's fields in its header's order.
-        bool upgrade = next.UpgradesFrom.Contains(block);
+        SourceActorMigration block = (upgrade ? next.UpgradesFrom : DowngradesTo)[at];
         return upgrade ? block.Run(Ordered(Fields, values, block.Fields)) : Ordered(block.Fields, block.Run(values), next.Fields);
     }
-
-    // The order of atto-spec chapter 27: the new version's block, then the old
-    // version's way back. Neither is used when the fields are the same.
-    private SourceActorMigration? Block(SourceActorVersion next) => SameFields(Fields, next.Fields) ? null :
-        next.UpgradesFrom.FirstOrDefault(block => SameFields(block.Fields, Fields)) ??
-        DowngradesTo.FirstOrDefault(block => SameFields(block.Fields, next.Fields));
-
-    private static bool SameFields(IReadOnlyList<SourceActorField> first, IReadOnlyList<SourceActorField> second) =>
-        first.Count == second.Count && first.All(field =>
-            second.Any(other => other.Name == field.Name && other.Type == field.Type));
 
     private static object?[] Ordered(IReadOnlyList<SourceActorField> from, object?[] values, IReadOnlyList<SourceActorField> to) =>
         to.Select(field =>
