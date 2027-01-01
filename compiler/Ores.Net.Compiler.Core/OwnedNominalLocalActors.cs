@@ -74,6 +74,7 @@ public static partial class OresStructuredParser
                 Binding? binding = scopes.Take(scopes.Count - 1).Skip(Math.Max(0, floor))
                     .Select(scope => scope.GetValueOrDefault(name)).FirstOrDefault(found => found is not null);
                 if (binding is null || !binding.Type.Owned || !binding.Live || ContainsNioOwner(binding.Type)) continue;
+                RequireUsedHere(binding);
                 RequireOneTask(binding.Type);
                 if (!binding.Owns)
                     throw Error("OWNERSHIP", $"a task takes over the objects that it uses, and `{name}` is only lent here");

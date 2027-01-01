@@ -694,6 +694,7 @@ public static partial class OresStructuredParser
             if (conditionalDepth != 0 || effectsBefore != hoistedEffects)
                 throw Error("EFFECT", "bind the result of this postfix ? to a local first");
             operand = ConsumeIntrinsicReceiver(operand);
+            RequireUsedBeforeReturn();
             string local = "__early_" + nextBinding++;
             Line(statementIndentation, $"var {local} = {operand.Code};");
             Line(statementIndentation, type.Result

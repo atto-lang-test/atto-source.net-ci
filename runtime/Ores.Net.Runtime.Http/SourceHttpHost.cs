@@ -62,6 +62,8 @@ public sealed class SourceHttpEnvironment
         _cleanupLimit = _reactor.TryTimer(CleanupTime, _ => _cleanup.Cancel());
         if (_cleanupLimit is null) _cleanup.CancelAfter(CleanupTime);
     }
+    private readonly SourceThreads _threads = new(ReadCount("ATTO_THREADS", 0, SourceThreads.MaximumLimit) ?? 0);
+    internal static SourceThreads Threads => CurrentProcess()._threads;
     internal static CancellationToken? CleanupCancellation => CurrentEnvironment.Value?._cleanup.Token;
     internal static void ReportLine(string text) => _ = CurrentEnvironment.Value?._stderr?.WriteLineAsync(text, default);
     private long _nextTaskIdentity;
@@ -356,7 +358,12 @@ public sealed class SourceHttpEnvironment
                 try { await environment.StopListenersAsync(); }
                 finally
                 {
-                    try { await environment.RetireSourceChildrenAsync(); }
+                    try
+                    {
+                        try { await environment.RetireSourceChildrenAsync(); }
+                        // Only a program that is told to stop leaves its threads behind.
+                        finally { await Task.WhenAny(environment._threads.WhenIdle(), signal.Task); }
+                    }
                     finally
                     {
                         try

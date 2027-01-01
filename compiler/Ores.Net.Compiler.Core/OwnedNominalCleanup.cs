@@ -75,7 +75,7 @@ public static partial class OresStructuredParser
             Restore(normal.ToDictionary(pair => pair.Key, pair =>
                 !interrupted.TryGetValue(pair.Key, out BindingLiveness entry) || !after.TryGetValue(pair.Key, out BindingLiveness end) ||
                 entry.Live == end.Live && entry.TakenByLambda == end.TakenByLambda && entry.MovedProjections.Length == end.MovedProjections.Length
-                    ? pair.Value : end.Live && !entry.Live ? end : pair.Value.Join(end)));
+                    ? pair.Value : (end.Live && !entry.Live ? end : pair.Value.Join(end)) with { Pending = pair.Value.Pending && end.Pending }));
             return leaves;
         }
 
