@@ -62,6 +62,8 @@ EXPECTED = {
     "saved-errors": (0, {"1Errorfirsttrue", "2Errorfalse", "Error plain 1 -79é12true", "err no é1", "caught 1",
                          "Error plain 2 -158é22true", "ok 2", "caught 2"}),
     "saved-errors-off-gc-heap": (0, {"1", "2", "3", "4"}),
+    "saved-interfaces": (0, {"plain 12fixed71", "truefixed", "é2 24sub2141", "truesub2"}),
+    "saved-interfaces-off-gc-heap": (0, {"1", "2", "3", "4"}),
     "saved-large-array": (0, ["604999450000", "after"]),
     "saved-owned-off-gc-heap": (0, {str(n * 12500) for n in range(1, 5)}),
     "queued-class-off-gc-heap": (0, ["seen 400"]),

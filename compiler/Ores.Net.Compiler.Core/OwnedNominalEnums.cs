@@ -337,6 +337,7 @@ public static partial class OresStructuredParser
             type == ErrorValue ? $"GuestCells.Write(cells, {code}.Parts());" :
             type == SendAckType ? $"GuestCells.Write(cells, {code}.Sequence);" :
             CodedError(type) ? $"GuestCells.Write(cells, {code}.Code); GuestCells.Write(cells, {code}.Message);" :
+            InterfaceCells(type) is { } contract ? $"{contract}.Write(cells, {code});" :
             type.Option || type.Array || type.Tuple ? $"{code}.Write(cells, {CellWriter(type.Argument!)});" :
             type.Result ? $"{code}.Write(cells, {CellWriter(type.Argument!)}, {CellWriter(type.Error!)});" :
             type.Owned || type.Enum && !EnumOf(type).Plain ? $"{code}.Write(cells);"
@@ -347,6 +348,7 @@ public static partial class OresStructuredParser
             type == ErrorValue ? "Ores.Net.Runtime.GuestError.OfParts(GuestCells.ReadTexts(ref cells))" :
             type == SendAckType ? "new SourceSendAck(GuestCells.ReadInt(ref cells))" :
             CodedError(type) ? $"new {TypeCode(type)}(GuestCells.ReadInt(ref cells), GuestCells.ReadText(ref cells))" :
+            InterfaceCells(type) is { } contract ? $"{contract}.Read(ref cells)" :
             type.Option || type.Array || type.Tuple ? $"{TypeCode(type)}.Read(ref cells, {CellReader(type.Argument!)})" :
             type.Result ? $"{TypeCode(type)}.Read(ref cells, {CellReader(type.Argument!)}, {CellReader(type.Error!)})" :
             type.Owned || type.Enum && !EnumOf(type).Plain ? $"{TypeCode(type)}.Read(ref cells)"
@@ -367,6 +369,7 @@ public static partial class OresStructuredParser
         // A value can be stored when it is a number, a String, an enum, a
         // reference to a general actor, an Error, or a tuple, Option, Result,
         // array or class of such values. A class that can contain itself cannot.
+        // A value of an interface can, when every class that implements it can.
         private bool Storable(NominalType type) => type.Scalar || type.Enum || IsMailActorReference(type) ||
             type == ErrorValue || type == SendAckType || CodedError(type) ||
             (type.Option || type.Array || type.Tuple) && Storable(type.Argument!) ||
@@ -378,8 +381,9 @@ public static partial class OresStructuredParser
         {
             if (storable.TryGetValue(owner.Name, out bool known)) return known;
             storable.Add(owner.Name, false);
-            return storable[owner.Name] = !owner.Interface && !owner.ActorState && !owner.NativeState && owner.Fields.All(field =>
-                field.Default != "default!" && Storable(field.Type));
+            return storable[owner.Name] = owner.Interface ? !HasGenericImplementer(owner) && Implementers(owner).All(Storable)
+                : !owner.ActorState && !owner.NativeState && owner.Fields.All(field =>
+                    field.Default != "default!" && Storable(field.Type));
         }
 
         // Reading runs no source constructor: the object already exists, and

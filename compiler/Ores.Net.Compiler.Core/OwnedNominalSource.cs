@@ -1418,6 +1418,7 @@ public static partial class OresStructuredParser
             EmitInstances(emittedFunctions, EmitClasses);
             EmitFixedTuples();
             EmitSavedFrames();
+            EmitInterfaceCells();
         }
 
         private readonly HashSet<int> fixedTupleArities = [];
