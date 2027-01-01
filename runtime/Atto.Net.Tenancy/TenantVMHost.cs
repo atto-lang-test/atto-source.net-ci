@@ -55,18 +55,35 @@ public sealed class TenantVMHost : IDisposable
         throw new InvalidDataException($"{path} is not a guest library with that SHA-256");
     }
 
-    /// <param name="tenantId">Up to 128 ASCII letters, digits, and the characters . _ -</param>
-    /// <param name="turnDeadline">CPU time that one turn may use. A turn that takes longer ends its tenant.</param>
-    /// <exception cref="TenantVMException">The core refused, for example because the tenant is already open.</exception>
+    /// <summary>The core's own defaults. Change them with <c>with</c>.</summary>
+    public TenantLimits DefaultLimits
+    {
+        get
+        {
+            TenantVMCore.DefaultLimits(out TenantLimits limits);
+            return limits;
+        }
+    }
+
+    /// <summary>Opens a tenant with the default limits and this deadline for one turn.</summary>
+    /// <param name="turnDeadline">CPU time that one turn may use.</param>
+    /// <inheritdoc cref="Open(string, TenantGuest, TenantLimits)"/>
     public TenantVM Open(string tenantId, TenantGuest guest, TimeSpan turnDeadline)
+    {
+        double milliseconds = turnDeadline.TotalMilliseconds;
+        if (milliseconds is < 1 or > uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(turnDeadline));
+        return Open(tenantId, guest, DefaultLimits with { TurnDeadlineMs = (uint)milliseconds });
+    }
+
+    /// <param name="tenantId">Up to 128 ASCII letters, digits, and the characters . _ -</param>
+    /// <exception cref="TenantVMException">The core refused, for example because the tenant is already open.</exception>
+    public TenantVM Open(string tenantId, TenantGuest guest, TenantLimits limits)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         CheckText(tenantId, nameof(tenantId));
         ArgumentNullException.ThrowIfNull(guest);
-        double milliseconds = turnDeadline.TotalMilliseconds;
-        if (milliseconds is < 1 or > uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(turnDeadline));
         var vm = new VmHandle(_handle);
-        if (vm.Own(TenantVMCore.OpenGuest(_handle, tenantId, guest.Handle, (uint)milliseconds, out TenantVMStatus status)))
+        if (vm.Own(TenantVMCore.OpenGuest(_handle, tenantId, guest.Handle, limits, out TenantVMStatus status)))
             return new TenantVM(vm);
         vm.Dispose();
         throw new TenantVMException($"cannot open tenant {tenantId}", status);
@@ -120,6 +137,16 @@ public sealed class TenantVM : IDisposable
             return new TenantActor(actor);
         actor.Dispose();
         throw new TenantVMException($"cannot start an actor of kind {kind}", status);
+    }
+
+    /// <summary>What it has used so far. Still answers after the tenant has ended, and can wait for a moment while it ends.</summary>
+    public TenantUsage Usage
+    {
+        get
+        {
+            TenantVMStatus status = TenantVMCore.Usage(Handle.Host, _handle, out TenantUsage usage);
+            return status == TenantVMStatus.Ok ? usage : throw new TenantVMException("cannot read the usage", status);
+        }
     }
 
     /// <summary>Ends the tenant now, also in the middle of a turn. Does not wait.</summary>
