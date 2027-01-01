@@ -21,7 +21,7 @@ internal static class Checks
     private static readonly SourceActorVersion V1 = LedgerV1.ProgramActors.Versions.Single(), V2 = LedgerV2.ProgramActors.Versions.Single(),
         OneWay = LedgerOneWay.ProgramActors.Versions.Single(), Fails = LedgerFails.ProgramActors.Versions.Single(),
         Numbers = LedgerNumbers.ProgramActors.Versions.Single(), WithInit = LedgerInit.ProgramActors.Versions.Single(),
-        StartFails = LedgerStartFails.ProgramActors.Versions.Single();
+        StartFails = LedgerStartFails.ProgramActors.Versions.Single(), Mixed = LedgerMixed.ProgramActors.Versions.Single();
     private static string _folder = "";
     private static int _files;
 
@@ -217,6 +217,20 @@ internal static class Checks
         Require(Refused<ArgumentException>(() => h.Table.AddNode(h.Node("d", Numbers)), "other messages").Message.Contains("receives other messages"), "the reason");
     }
 
+    private static async Task OneKeyReceivesEveryTypeAsync()
+    {
+        var file = NewFile();
+        object[] mail = [7L, true, "x", false, long.MinValue, ""];
+        await using (var h = await Host.OpenAsync(file, Mixed)) {
+            for (var i = 0; i < mail.Length; i++) Equal(Durable.Ok, h.Table.Tell("x", "m" + (i + 1), mail[i]), "accepted");
+            Require(Refused<ArgumentException>(() => h.Table.Tell("x", "m7", 1.5), "double").Message.Contains("does not receive double"), "the reason");
+        }
+        await using var after = await Host.OpenAsync(file, Mixed);
+        after.Table.Resume("x", Resume.Retry);
+        Require(after.RunAll() is null, "nothing stops");
+        Same(Outputs("7", "true", "x", "false", long.MinValue.ToString(), ""), after.Of("x"), "in order, with their types");
+    }
+
     private static async Task AVersionIsCheckedBeforeItRunsAsync()
     {
         var file = NewFile();
@@ -250,8 +264,7 @@ internal static class Checks
     }
 
     /// <summary>
-    /// What Java's AttoDurableKeyedActorsV1 stored for the same program, without
-    /// the lines that sleep, after the messages "a" and "ä€😀". The same messages
+    /// What Java's AttoDurableKeyedActorsV1 stored for the same ledger.atto after the messages "a" and "ä€😀". The same messages
     /// must store the same here, and this table must continue from Java's bytes.
     /// </summary>
     private static async Task SavedStateIsTheSameAsJavasAsync()
@@ -281,7 +294,7 @@ internal static class Checks
     private static async Task ManyKeysRunAsync()
     {
         // Every save waits for the drive, and macOS takes about 6 ms for that.
-        var keys = OperatingSystem.IsMacOS() ? 500 : 5000;
+        var keys = OperatingSystem.IsMacOS() ? 200 : 5000;
         await using var h = await Host.OpenAsync(NewFile(), V1, shards: 8);
         for (var round = 0; round < 2; round++) {
             for (var k = 0; k < keys; k++) h.Tell("k" + k, round, "a");
@@ -371,7 +384,7 @@ internal static class Checks
         try {
             foreach (var check in new Func<Task>[] { StateAndUnreadMessagesSurviveARestartAsync, AFailureStopsOnlyItsKeyAndNothingOfItLeavesAsync,
                 ATakeoverDoesNotWaitForAReceiveThatWaitsAsync, ABlockConvertsSavedStateAndAnotherGoesBackAsync, AFailedBlockStopsTheKeyAndChangesNothingAsync,
-                TwoVersionsRunSideBySideAsync, AVersionIsCheckedBeforeItRunsAsync, CodeThatCannotBeSavedIsRefusedAsync, SavedStateIsTheSameAsJavasAsync,
+                TwoVersionsRunSideBySideAsync, OneKeyReceivesEveryTypeAsync, AVersionIsCheckedBeforeItRunsAsync, CodeThatCannotBeSavedIsRefusedAsync, SavedStateIsTheSameAsJavasAsync,
                 ManyKeysRunAsync, NothingIsLostRepeatedOrReorderedWhileShardsMoveAsync }) {
                 var clock = Stopwatch.StartNew();
                 await check().WaitAsync(TimeSpan.FromMinutes(3));

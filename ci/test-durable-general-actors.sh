@@ -48,6 +48,7 @@ version V2 "${renamed[@]}" "s/^  on_start/  $up $down &/"
 version OneWay "${renamed[@]}" "s/^  on_start/  $up &/"
 version Fails "${renamed[@]}" "s/^  on_start/  ${up/= old.count/= Integer.div_trunc(old.count, old.count - 3)} $down &/"
 version Numbers 's/ActorMail<String>/ActorMail<int>/; s/val text = mail.value/val text = to_string(mail.value)/'
+version Mixed 's/ActorMail<String>/ActorMail<int | bool | String>/; s/val text = mail.value;/let String text = ""; do match mail.value over is int as n -> { set text <- to_string(n); } is bool as b -> { set text <- to_string(b); } is String as t -> { set text <- t; } end/'
 version Init 's/^  on_start/  init(int first): void using state.write { self.handle_state(critical-write |s| -> { set s.count <- first; }); }\n&/'
 version StartFails 's/set s.log <- s.log + "start,";/set s.count <- Integer.div_trunc(s.count, s.count);/'
 reject ACTOR Spawned 's/^pub fnc main.*/pub susp fnc main(): int { val ledger = await spawn Ledger(); return 0; }/'

@@ -13,17 +13,56 @@ with the same guarantees, the same SQLite tables and the same bytes. That page
 explains the guarantees, what happens in a crash, changing owner, and what
 happens to saved state when the code changes.
 
+## Two kinds of actor code
+
+A table takes its versions as `IAttoDurableNodeV1`. There are two kinds, and one
+table can only change between versions of the same kind:
+
+| | `AttoShardNodeV1` | `AttoDurableActorRuntimeV1.Node` |
+|---|---|---|
+| Declared with | a receive that takes an `int` | `receive(ActorMail<T> mail)`, a general actor |
+| Messages | `int` | `int`, `bool`, `String`; `T` can also be a union of them |
+| State | 1 to 16 fields of `int` and `bool` | fields of `int`, `bool` and `String` |
+| Outputs of a message | its reply | every `self.send(value)`, up to 4,096 |
+| `await` inside a receive | No | Yes |
+| `init` and `on_start` | No | Once in a key's life |
+| `atto-deploy` | Yes | Not yet |
+
+```csharp
+await using var actors = await AttoDurableActorRuntimeV1.StartAsync();
+var order = ProgramActors.Versions.Single(version => version.Name == "Order");
+using var table = new AttoDurableKeyedActorsV1(store, "tenant", "shop", "Order", 64,
+    [actors.Node("v1", order)], (key, id, value) => Publish(key, id, value));
+table.Tell("order-7", "message-1", "add two apples");
+table.DispatchNext(table.ShardOf("order-7"));   // a carrier of your own calls this
+```
+
+For a general actor:
+
+- State, outputs and the message that caused them are saved in one step. Output `i`
+  of message `m` has the ID `m/i`, and the sink may see it again after a crash.
+- A failure in a receive saves nothing. The key stops, and its message waits.
+- A takeover does not wait for a receive that is waiting. What that receive still
+  does is not saved, and the message runs again on the new owner.
+- `tear_down` does not run when an owner lets go of a key, because the key lives on.
+- `init` cannot have parameters, because a key has no values for them.
+- `self.send` is a compile error in an actor that Atto code spawns itself
+  (`ACTOR`), in `on_start` and other lifecycle hooks (`ACTOR`), inside
+  `handle_state` (`EFFECT`), and for other types than the three above (`TYPE`).
+
 ## Differences from Java
+
+The .NET column is for general actors.
 
 | | Java | .NET |
 |---|---|---|
 | Who runs messages | The executor given to the table | The caller of `DispatchNext(shard)`; the table has no thread |
 | Order | One message at a time per key | One message at a time per shard; keys take turns |
 | Storage calls | On the executor | On the caller's thread, also in `Tell` |
-| Messages and replies | `int`, `double`, `bool`, `String` | `int` |
-| State fields | `int`, `bool`, `String` | `int`, `bool`, 1 to 16 of them |
-| State that an `upgrade from` or `downgrade to` block converts | `int`, `bool`, `String` | `int` |
-| Waiting inside a receive | Yes | No |
+| Messages and outputs | `int`, `double`, `bool`, `String` | `int`, `bool`, `String` |
+| State fields | `int`, `bool`, `String` | The same |
+| State that an `upgrade from` or `downgrade to` block converts | `int`, `bool`, `String` | The same. `int` only for the other kind |
+| A receive that waits | Holds no thread | Holds the caller of `DispatchNext` |
 
 A message or state of a kind that .NET does not support stops the key. Nothing is
 overwritten, and Java can still run it.
@@ -103,11 +142,14 @@ the other. If both run, the store still stops the earlier one from saving.
 
 ## Limits
 
-- All messages are stored as an `int`. If the next version gives that `int` another
+- An `int` message has no other type than `int`. If the next version gives it another
   meaning, nothing notices. A value for a version whose messages carry none stops
   the key.
 - The sink runs under the shard's lock, so it must be short.
-- A key's actor stays in memory once started.
+- A key's actor stays in memory once started. One `AttoDurableActorRuntimeV1` holds at
+  most 65,536.
+- The state of one key is at most 1 MiB.
+- A message needs one save to arrive and one to finish, and each waits for the drive.
 - Needs the system's `sqlite3` library.
 
 ## Evidence
@@ -126,5 +168,10 @@ order:
 dotnet run --project verification/Ores.Net.DurableKeyedActors -c Release -- 100
 ```
 
-The workflow `durable-keyed-actors.yml` does this with a NativeAOT binary on
+`ci/test-durable-general-actors.sh 100 native` does both for general actors. It
+compiles eight versions of `verification/fixtures/durable-general-actors-v1/ledger.atto`.
+Java runs the same file unchanged, and both check the same schema, state and message
+bytes.
+
+The workflow `durable-keyed-actors.yml` runs all of this with NativeAOT binaries on
 Linux. SIGKILL does not show what a power loss would do.
