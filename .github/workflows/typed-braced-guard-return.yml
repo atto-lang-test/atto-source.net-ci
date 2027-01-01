@@ -29,3 +29,4 @@ jobs:
           dotnet --info
           dotnet build compiler/Atto.Cil.Compiler/Atto.Cil.Compiler.csproj -c Release -o "$RUNNER_TEMP/net-build"
           node tests/typed-braced-guard-return.mjs "$RUNNER_TEMP/net-build/Atto.Cil.Compiler.dll"
+          node tests/parameter-order-cil.mjs "$RUNNER_TEMP/net-build/Atto.Cil.Compiler.dll"
