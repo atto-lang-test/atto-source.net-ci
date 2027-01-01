@@ -87,8 +87,9 @@ public static partial class OresStructuredParser
         {
             requireExplicitSupervisor = Ores.Net.Runtime.SourceWorkersPolicy.RequireExplicitSupervisor();
             _ = Ores.Net.Runtime.SourceWorkersPolicy.ChildLimit();
-            sourceUnits = units;
             sourceScopes = SplitModules(units);
+            if (NeedsSharedMembers(units, sourceScopes)) sourceScopes = SplitModules(units = [.. units, .. SharedMemberUnits]);
+            sourceUnits = units;
             sourceByIdentity = sourceScopes.ToDictionary(scope => scope.Unit.Identity, StringComparer.Ordinal);
             entryScope = sourceScopes.Single(scope => scope.Unit.Entry);
             currentScope = entryScope;
@@ -278,6 +279,8 @@ public static partial class OresStructuredParser
             internal bool ResponseFuture { get; } = responseFuture;
             internal bool Live { get; set; } = true;
             internal bool SelectedValueLive { get; set; } = true;
+            /// <summary>A lambda that changes this variable owns it now.</summary>
+            internal bool TakenByLambda { get; set; }
             internal HashSet<string> MovedProjections { get; } = new(StringComparer.Ordinal);
 
             internal void Borrow(Loan loan) { Held = [loan]; MayOwn = false; Live = true; MovedProjections.Clear(); }
@@ -1922,6 +1925,8 @@ public static partial class OresStructuredParser
                         borrowObserver?.ChildCapture();
                         capturedLocals.Add(binding.Code);
                     }
+                    if (binding.TakenByLambda)
+                        throw Error("CAPTURE", $"a lambda changes `{name}`, so the variable belongs to that lambda now");
                     bool initializes = allowReinitialize && binding.Mutable && (binding.DeclaredOwner || binding.Type == Text);
                     if (!initializes) RequireLendersInScope(binding);
                     if (!binding.Live && !initializes)
@@ -1933,8 +1938,12 @@ public static partial class OresStructuredParser
                             throw Error("DROPPED", "scalar " + name + " has already been dropped");
                         throw Error("MOVED", "owner " + name + " has already moved");
                     }
-                    if (taskCaptureScope >= 0 && i < taskCaptureScope && (!binding.Type.Copy || binding.Mutable))
-                        return CaptureMovedTaskOwner(binding, i);
+                    if (taskCaptureScope >= 0 && i < taskCaptureScope)
+                    {
+                        if (lambdas.Count != 0) return CaptureInLambda(binding, i);
+                        if (!binding.Type.Copy || binding.Mutable) return CaptureMovedTaskOwner(binding, i);
+                        RequireOneTask(binding.Type);
+                    }
                     if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
                         !(InLocalActor && (guardMoveDepth != 0 || guardReadBorrowDepth != 0)) &&
                         !((InStageActor || InMailActor) && binding.Type.Name == "ActorMail" && guardMoveDepth == 0))
@@ -1945,15 +1954,15 @@ public static partial class OresStructuredParser
         }
 
         private readonly record struct BindingLiveness(bool Live, bool SelectedValueLive, string[] MovedProjections,
-            IReadOnlyList<Loan> Held, bool MayOwn)
+            IReadOnlyList<Loan> Held, bool MayOwn, bool TakenByLambda)
         {
             internal static BindingLiveness Capture(Binding binding) =>
-                new(binding.Live, binding.SelectedValueLive, binding.MovedProjections.ToArray(), binding.Held, binding.MayOwn);
+                new(binding.Live, binding.SelectedValueLive, binding.MovedProjections.ToArray(), binding.Held, binding.MayOwn, binding.TakenByLambda);
 
             internal BindingLiveness Join(BindingLiveness other) => new(
                 Live && other.Live, SelectedValueLive && other.SelectedValueLive,
                 (MovedProjections ?? []).Union(other.MovedProjections ?? [], StringComparer.Ordinal).ToArray(),
-                [.. (Held ?? []).Union(other.Held ?? [])], MayOwn || other.MayOwn);
+                [.. (Held ?? []).Union(other.Held ?? [])], MayOwn || other.MayOwn, TakenByLambda || other.TakenByLambda);
         }
 
         private sealed class LoopFlow(Dictionary<Binding, BindingLiveness> entry)
@@ -1970,6 +1979,7 @@ public static partial class OresStructuredParser
             foreach (var (binding, live) in state)
             {
                 binding.Live = live.Live; binding.SelectedValueLive = live.SelectedValueLive;
+                binding.TakenByLambda = live.TakenByLambda;
                 binding.MovedProjections.Clear();
                 binding.MovedProjections.UnionWith(live.MovedProjections ?? []);
                 binding.RestoreLoans(live.Held ?? [], live.MayOwn);
@@ -2063,7 +2073,7 @@ public static partial class OresStructuredParser
                 conditionalDepth = 0; hoistedEffects = evaluatedEffects; statementIndentation = indentation; statementStart = index;
                 if (method!.ActorKey is not null && actorTerminalAwait && Current.Text is not ("return" or "self"))
                     throw Error("ACTOR", "instructions after a response suspension require a separate logical frame");
-                if (method.ActorKey is not null && Current.Text == "self" &&
+                if (method.ActorKey is not null && lambdas.Count == 0 && Current.Text == "self" &&
                     index + 2 < tokens.Count && tokens[index + 1].Text == "." && tokens[index + 2].Text == "end")
                 {
                     Expect("self"); Expect("."); Expect("end"); Expect("("); Expect(")"); Expect(";");
@@ -2099,6 +2109,7 @@ public static partial class OresStructuredParser
                     }
                     if (method!.Constructor) RequireCompleteConstructor();
                     RequireLocalActorInitialization();
+                    if (method.Result == UnknownType && Current.Text == ";") method = method with { Result = Void };
                     if (method.Result.Void)
                     {
                         RequireWholeSelf();
@@ -2107,7 +2118,8 @@ public static partial class OresStructuredParser
                     }
                     else
                     {
-                        Value result = Expression(expected: method.Result);
+                        Value result = Expression(expected: method.Result == UnknownType ? null : method.Result);
+                        if (method.Result == UnknownType) method = method with { Result = result.Type };
                         RequireWholeSelf();
                         // `return p` gives away what the local owns, as `return take! p` does.
                         if (result.Mode == Access.Place && result.Path.Length == 0 && result.Type == method.Result && !CopyableSum(result.Type))
@@ -2161,6 +2173,7 @@ public static partial class OresStructuredParser
                     if (!channel.Type.Channel) throw Error("TYPE", "writech requires a typed channel");
                     Expect(",");
                     NominalType payload = channel.Type.Argument!;
+                    RequireOneTask(payload);
                     Value value = CheckArgument(Expression(expected: payload), payload,
                         payload.Copy ? ParameterMode.Value : ParameterMode.ImplicitTake);
                     Expect(";");
@@ -2930,7 +2943,7 @@ public static partial class OresStructuredParser
             if (checkedOperand.RequiresImmediateAwait && !awaitOperand)
             {
                 borrowObserver?.Unavailable("retained borrowed call rejected by the immediate-await source contract");
-                throw Error("BORROW", "suspending call borrowing a parameter or receiver must be awaited immediately");
+                throw Error("BORROW", "suspending call borrowing a parameter or receiver, or given a function, must be awaited immediately");
             }
             return checkedOperand;
         }
@@ -3554,17 +3567,16 @@ public static partial class OresStructuredParser
 
         private Value TaggedMember(Value receiver, string member)
         {
-            if (member == "unwrap_or" && receiver.Type.Option)
+            if (member == "unwrap_or" && receiver.Type.Option && receiver.Type.Argument!.Scalar)
             {
-                NominalType payload = receiver.Type.Argument!;
-                if (!payload.Scalar)
-                    throw Error("TAGGED", "unwrap_or requires a Copy payload in this profile");
+                NominalType payload = receiver.Type.Argument;
                 string fallback = Arguments([new Parameter("fallback", payload, ParameterMode.Value)]);
                 // The payload is copied, so this reads the option and leaves it in place.
                 if (receiver.Binding is { Live: false }) throw Error("MOVED", "the fallback moved the option it is for");
                 EnsureReadable(receiver);
                 return new Value(payload, Access.Value, $"{receiver.Code}.UnwrapOr({fallback})");
             }
+            if (SharedMembers.Contains(member)) return SharedMember(receiver, member);
             Expect("("); Expect(")");
             string query = member switch
             {
@@ -3668,7 +3680,9 @@ public static partial class OresStructuredParser
                 // Argument evaluation ends the temporary loans in Arguments().
                 // A suspending callee can still refer to these inputs. Direct await
                 // keeps the caller parked until the callee returns.
-                RequiresImmediateAwait: target.Suspend && scopedLoan);
+                // A function may change what it captured, so only one task may hold it.
+                RequiresImmediateAwait: target.Suspend && (scopedLoan || receiverValue is not null && ContainsFunction(receiverValue.Type) ||
+                    target.Parameters.Any(parameter => ContainsFunction(parameter.Type))));
         }
 
         private string FutureExpression(NominalType payload, string task) =>
@@ -3763,6 +3777,7 @@ public static partial class OresStructuredParser
                         if (supplied[slot]) throw Error("CALL", "duplicate argument " + parameter.Name);
                         supplied[slot] = true;
                         Value value = Expression(expected: parameter.Type, argumentMode: parameter.Mode);
+                        if (spawning) RequireOneTask(parameter.Type);
                         if (spawning && parameter.Type.Targets && value.Binding is not null)
                             throw Error("OWNERSHIP", "a new actor keeps this list; pass it with copy! or take!: " + value.Binding.Name);
                         if (parameter is { Transfer: not null, Mode: ParameterMode.Take } && value.Mode != Access.Owned)
