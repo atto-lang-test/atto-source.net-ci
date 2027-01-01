@@ -22,7 +22,7 @@ internal static class OwnedNominalGenericTests
         fnc inc(int x): int { return x + 1; }
         fnc big(int x): bool { return x > 10; }
         fnc apply((fnc(int) => int) change, int x): int { return change(x); }
-        fnc compose<A, B, C>((fnc(B) => C) outer, (fnc(A) => B) inner): (fnc(A) => C) { return |A value| -> outer(inner(value)); }
+        fnc compose<A, B, C>(rebind (fnc(B) => C) outer, rebind (fnc(A) => B) inner): (fnc(A) => C) { return |A value| -> outer(inner(value)); }
         """;
 
     private static string Entry(string body) => "\npub fnc main(): int { " + body + " }";

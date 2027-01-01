@@ -51,7 +51,7 @@ public static partial class OresStructuredParser
         // with the value lent. A body that fails both ways keeps the loan as written,
         // and the ordinary pass reports the error. The answer never depends on another
         // callable: passing `take!` on needs an owned value however the callee uses it.
-        // If only the loan is at fault in one of the two, the other error is the useful one.
+        // If a lambda or a task needs the value owned, the error that is left is the useful one.
         private void FindKeptParameters()
         {
             var seen = new HashSet<Method>(ReferenceEqualityComparer.Instance);
@@ -72,10 +72,10 @@ public static partial class OresStructuredParser
                         continue;
                     }
                     if (Checks(declaration, [])) continue;
-                    bool needsOwner = refusal.Contains("NET_NOMINAL_OWNERSHIP", StringComparison.Ordinal);
+                    bool needsOwner = refusal.Contains("is only lent here", StringComparison.Ordinal);
                     if (!Checks(declaration, open))
                     {
-                        if (needsOwner && !refusal.Contains("NET_NOMINAL_OWNERSHIP", StringComparison.Ordinal))
+                        if (needsOwner && !refusal.Contains("is only lent here", StringComparison.Ordinal))
                             keptParameters.UnionWith(open.Select(at => declaration.Parameters[at].Transfer!));
                         continue;
                     }
