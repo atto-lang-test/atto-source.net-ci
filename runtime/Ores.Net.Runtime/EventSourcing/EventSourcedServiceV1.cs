@@ -37,7 +37,7 @@ public sealed class EventSourcedServiceV1 : IAsyncDisposable
         _closed = new(CloseAsync);
         // More work than this waits in the scheduler.
         Carriers = runtime.CreateHostContinuationScheduler(reservation: 64);
-        try { _storage = runtime.SpawnInOwnPool(ActorKind.Private, "atto-event-sourced", (_, _) => Store_()); }
+        try { _storage = runtime.SpawnInOwnPool(ActorKind.Private, "atto-event-sourced", (_, _) => RunStorage()); }
         catch
         {
             Carriers.Dispose();
@@ -83,7 +83,7 @@ public sealed class EventSourcedServiceV1 : IAsyncDisposable
         return done.Task;
     }
 
-    private void Store_()
+    private void RunStorage()
     {
         do
         {
@@ -144,6 +144,8 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
     private readonly Queue<Request> _requests = new();
     private string? _refuses;
     private Task? _closed;
+    /// <summary>Storage was asked to do something for the first request.</summary>
+    private volatile bool _asked;
     private volatile Now _now = new(0, 0, 0, []);
 
     private protected EventSourcedAsyncActorV1(EventSourcedServiceV1 service, EventSourcedProgramV1 program, string key)
@@ -255,7 +257,11 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
             EventSourcedReplyV1 reply;
             try
             {
-                for (var more = request.Start(_actor); more != 0; more = EventSourcedNativeV1.Next(_actor)) await _service.Work(_actor);
+                for (var more = request.Start(_actor); more != 0; more = EventSourcedNativeV1.Next(_actor))
+                {
+                    _asked = true;
+                    await _service.Work(_actor);
+                }
                 reply = Finished();
             }
             catch (Exception)
@@ -268,6 +274,7 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
             lock (_lock)
             {
                 if (!_requests.TryDequeue(out _)) return; // Stopped has answered it.
+                _asked = false;
                 // Under the same lock, or the next call would start a second loop.
                 if (!_requests.TryPeek(out var next) && _refuses is not null)
                 {
@@ -300,9 +307,9 @@ public class EventSourcedAsyncActorV1 : IAsyncDisposable
             left = [.. _requests];
             _requests.Clear();
         }
-        // Nobody knows whether the first one is stored.
+        // Nobody knows whether the first one is stored, if storage was asked. The others are not.
         for (var i = 0; i < left.Length; i++)
-            left[i].Answer(i == 0 ? new(EventSourcedStatusV1.OutcomeUnknown, 0, false, null, "STOPPED") : Unavailable("STOPPED"));
+            left[i].Answer(i == 0 && _asked ? new(EventSourcedStatusV1.OutcomeUnknown, 0, false, null, "STOPPED") : Unavailable("STOPPED"));
     }
 }
 

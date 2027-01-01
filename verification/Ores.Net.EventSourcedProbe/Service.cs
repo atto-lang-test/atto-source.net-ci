@@ -316,7 +316,8 @@ internal static class Checks
         await other;
         That(wrote is Status.Committed or Status.OutcomeUnknown, "the command that was written");
         That(waited is Status.Committed or Status.OutcomeUnknown or Status.Unavailable, "the command behind it");
-        That((await ada.SubmitAsync("f", Deposit(1))).Status == Status.Unavailable, "nothing is accepted any more");
+        var late = await ada.SubmitAsync("f", Deposit(1));
+        That(late.Status == Status.Unavailable && late.Detail == "STOPPED", $"nothing is accepted any more, but {late}");
         await host.Service.DisposeAsync();
         host.Store.Dispose();
 
