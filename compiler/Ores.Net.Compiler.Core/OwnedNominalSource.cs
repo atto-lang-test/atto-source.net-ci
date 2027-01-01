@@ -873,6 +873,9 @@ public static partial class OresStructuredParser
             CheckGenericOverloads(owner);
         }
 
+        // `a: int` rather than `int a`, after any `mut` or `rebind`.
+        private static bool NameFirst(List<Token> source, int at) => at + 1 < source.Count && source[at + 1].Text == ":";
+
         private Method ReadMethod(string? owner, bool isPublic, bool routine = false,
             bool constructor = false, bool staticMethod = false, bool suspend = false,
             string? actorKey = null, bool signatureOnly = false, bool actorHook = false, string? named = null)
@@ -908,8 +911,9 @@ public static partial class OresStructuredParser
             {
                 do
                 {
-                    // `rebind` is a type name when only a formal name follows it.
-                    bool rebind = Current.Text == "rebind" && index + 2 < tokens.Count &&
+                    // `rebind` is a type name when only a formal name follows it,
+                    // and a formal name when a `:` does.
+                    bool rebind = Current.Text == "rebind" && !NameFirst(tokens, index) && index + 2 < tokens.Count &&
                         tokens[index + 2].Text is not ("," or ")");
                     if (rebind)
                     {
@@ -920,14 +924,23 @@ public static partial class OresStructuredParser
                     bool take = Take("take!");
                     bool borrow = !take && Take("borrow!");
                     bool mutable = Take("mut");
+                    // `mut Cell c` and `mut c: Cell` are the same formal.
+                    int nameAt = index;
+                    bool nameFirst = NameFirst(tokens, index);
+                    string parameterName = nameFirst ? Name() : "";
+                    if (nameFirst) Expect(":");
                     NominalType type = ReadType();
-                    if (Take("mut")) mutable = true;
+                    if (!nameFirst)
+                    {
+                        if (Take("mut")) mutable = true;
+                        nameAt = index;
+                    }
                     if (mutable && (type.Scalar || type.Shared))
                         throw Error("BORROW", "mutable loan requires an exclusively owned mutable referent");
                     if (type.Copy && (take || borrow) && typeArguments is null)
                         throw Error("BORROW", "scalar formals take value copies");
-                    string? transfer = !type.Copy && !take && !borrow && (mutable || rebind) ? TransferKey(index) : null;
-                    string parameterName = Name();
+                    string? transfer = !type.Copy && !take && !borrow && (mutable || rebind) ? TransferKey(nameAt) : null;
+                    if (!nameFirst) parameterName = Name();
                     if (parameters.Any(parameter => parameter.Name == parameterName))
                         throw Error("DUPLICATE", "parameter " + parameterName);
                     // Without a body nothing shows whether `rebind` keeps the value.
@@ -1020,6 +1033,9 @@ public static partial class OresStructuredParser
                 throw Error("DUPLICATE", "member " + member.Name);
             if (!owner.Methods.TryGetValue(member.Name, out List<Method>? overloads))
                 owner.Methods.Add(member.Name, overloads = []);
+            if (overloads.Any(existing => existing.Parameters.Select(parameter => parameter.Type)
+                .SequenceEqual(member.Parameters.Select(parameter => parameter.Type))))
+                throw Error("DUPLICATE", $"method {owner.Name}.{member.Name} with the same parameter types");
             if (overloads.Any(existing => existing.Parameters.Count == member.Parameters.Count))
                 throw Error("OVERLOAD", "same-arity overloads require type-directed resolution");
             overloads.Add(member);
@@ -1217,7 +1233,7 @@ public static partial class OresStructuredParser
                     {
                         bool suspendsMethod = Take("susp") || Take("suspends");
                         Expect("mtd");
-                        ReadAttachedActorMethod(suspendsMethod, isPublic);
+                        ReadAttachedMethod(suspendsMethod, isPublic);
                     }
                     else if (Take("define"))
                     {
@@ -1255,6 +1271,11 @@ public static partial class OresStructuredParser
                     throw Error("SYNTAX", "trailing source after module");
             }
             ReadImplementations();
+            foreach (var (scope, at, suspend, isPublic) in earlyMethods)
+            {
+                SwitchScope(scope, at);
+                ReadAttachedMethod(suspend, isPublic, last: true);
+            }
             foreach (SourceScope scope in sourceScopes)
             {
                 SwitchScope(scope);
@@ -3909,8 +3930,6 @@ public static partial class OresStructuredParser
             if (borrowObserver is { } observer && (target.Owner is not null || target.ActorKey is not null ||
                 target.Routine || target.Result.Owned || target.Parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow)))
                 observer.Unavailable("call graph outside the reported synchronous or owned-suspending scalar result profile");
-            if (target.Routine && !method!.Routine)
-                throw Error("EFFECT", "fnc cannot call a blocking routine");
             if (target.Suspend && target.Owner is not null) RequireSendableArguments(target);
             List<string>? stageArguments = InStageActor && target.Suspend ? [] : null;
             bool parking = parksForOutput.Contains(target);
