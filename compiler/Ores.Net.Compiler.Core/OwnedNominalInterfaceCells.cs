@@ -18,11 +18,8 @@ public static partial class OresStructuredParser
             return "Cells_" + TypeIdentifier(owner.Name);
         }
 
-        // In an order that two programs with the same classes agree on.
         private Class[] Implementers(Class contract) => [.. classes.Values
-            .Where(owner => !owner.Interface && ContractsOf(owner).Contains(contract))
-            .OrderBy(owner => QualifiedName(owner.Name, owner.Unit), StringComparer.Ordinal)
-            .ThenBy(owner => owner.Name, StringComparer.Ordinal)];
+            .Where(owner => !owner.Interface && ContractsOf(owner).Contains(contract))];
 
         // The classes that a generic class becomes are found while bodies are
         // compiled, which is too late to decide how a value is kept. So this
