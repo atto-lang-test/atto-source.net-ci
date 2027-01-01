@@ -33,19 +33,45 @@ public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial
     Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> Restart,
     IReadOnlyList<SourceActorMigration> UpgradesFrom, IReadOnlyList<SourceActorMigration> DowngradesTo)
 {
-    /// <summary>Whether a message, possibly made by another program, is of a type this actor receives.</summary>
-    internal bool Accepts(object message)
+    /// <summary>Whether this actor receives an <c>int</c> or a <c>bool</c>.</summary>
+    internal bool ReadsScalar(bool flag)
     {
         if (Messages is null) return true;
-        SourceMessageCodec? codec = message is long or bool ? null : SourceQueuedMessage.CodecOf(message);
-        if (codec is not null) return CodecFor(codec) is not null;
-        string? scalar = message is long ? "int" : message is bool ? "bool" : null;
-        foreach (SourceActorMessage known in Messages) if (known.Definition == scalar) return true;
+        foreach (SourceActorMessage known in Messages) if (known.Definition == (flag ? "bool" : "int")) return true;
         return false;
     }
 
-    /// <summary>This program's own codec for a message type that another one defines alike.</summary>
-    internal SourceMessageCodec? CodecFor(SourceMessageCodec codec)
+    /// <summary>Whether this actor can read a message, possibly made by another
+    /// program. Writes the message as <paramref name="text"/> if that is needed to tell.</summary>
+    internal bool Reads(object message, SourceMessageCodec? codec, ref string? text)
+    {
+        if (Messages is null) return true;
+        if (message is long or bool) return ReadsScalar(message is bool);
+        if (codec is null) return false;
+        return SameType(codec) is not null || codec.Variants is not null && Reads(codec, text ??= codec.Encode(message));
+    }
+
+    internal bool Reads(SourceMessageCodec codec, ReadOnlySpan<char> text) => CodecFor(codec, text, out _) is not null;
+
+    /// <summary>This program's own codec for a message, or null if it cannot read it.</summary>
+    /// <param name="variant">Where this program has the message's variant, if the
+    /// two programs define the enum differently; otherwise -1.</param>
+    internal SourceMessageCodec? CodecFor(SourceMessageCodec codec, ReadOnlySpan<char> text, out int variant)
+    {
+        variant = -1;
+        if (SameType(codec) is { } same) return same;
+        if (codec.Variants is not { } sent) return null;
+        string written = sent.Texts[codec.Variant(text)];
+        foreach (SourceActorMessage known in Messages!)
+        {
+            if (known.Codec?.Variants is not { } own || own.Name != sent.Name) continue;
+            for (int at = 0; at < own.Texts.Count; ++at)
+                if (own.Texts[at] == written) { variant = at; return known.Codec; }
+        }
+        return null;
+    }
+
+    private SourceMessageCodec? SameType(SourceMessageCodec codec)
     {
         if (Messages is null) return codec;
         foreach (SourceActorMessage known in Messages) if (ReferenceEquals(known.Codec, codec)) return codec;
@@ -67,8 +93,6 @@ public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial
             Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "the actor kind changed");
         if (Messages is null || next.Messages is null)
             Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "it receives a message type that cannot be compared");
-        else if (!Messages.Select(message => message.Definition).SequenceEqual(next.Messages.Select(message => message.Definition)))
-            Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "message protocol changed");
         // A restart uses the first arguments again.
         if (!Initial.SequenceEqual(next.Initial)) Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "the init parameters changed");
         if (reasons.Count != 0 || Block(next) is not null) return reasons;
@@ -120,7 +144,8 @@ public enum SourceActorUpgradeOutcome
     Refused,
     /// <summary>The actor changed since the operator last looked.</summary>
     StaleGeneration,
-    /// <summary>A suspended receive did not finish in time. Nothing changed.</summary>
+    /// <summary>A suspended receive, or mail that only the old code can read, did
+    /// not finish in time. The old code stays and keeps its mail.</summary>
     DrainTimeout,
     /// <summary>The block failed on this actor's values. Code and state are the old ones.</summary>
     MigrationFailed,
@@ -130,7 +155,8 @@ public enum SourceActorUpgradeOutcome
 public sealed record SourceActorUpgradeResult(SourceActorUpgradeOutcome Outcome, long Generation, IReadOnlyList<string> Reasons);
 
 /// <summary>A live general actor, as its operator sees it.</summary>
-public sealed record SourceActorStatus(long Id, string Name, long Generation, bool Upgrading, SourceActorVersion? Version);
+/// <param name="Queued">Accepted messages that no receive has begun.</param>
+public sealed record SourceActorStatus(long Id, string Name, long Generation, bool Upgrading, SourceActorVersion? Version, int Queued = 0);
 
 /// <summary>The host's authority to change the code of a running program's
 /// general actors. Guest code cannot obtain one.</summary>
@@ -161,9 +187,10 @@ public sealed class SourceActorOperator
 
     /// <summary>Switches one actor to other code between two messages. It keeps
     /// its address, mailbox and state; <c>init</c> and <c>on_start</c> do not run.
-    /// Suspended receives finish first, on the code they began with.</summary>
+    /// Suspended receives finish first, on the code they began with. So does every
+    /// message up to the last one that the other code cannot read.</summary>
     /// <param name="generation">What <see cref="Actors"/> last showed for it.</param>
-    /// <param name="drain">How long suspended receives may take.</param>
+    /// <param name="drain">How long suspended receives and old mail may take.</param>
     public Task<SourceActorUpgradeResult> UpgradeAsync(long actor, SourceActorVersion version, long generation, TimeSpan drain)
     {
         ArgumentNullException.ThrowIfNull(version);

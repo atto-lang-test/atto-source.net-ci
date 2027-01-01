@@ -32,7 +32,20 @@ start relay1 relay 's/VERSION/v1/'
 start relay2 relay 's/VERSION/v2/'
 start counter counter
 start counter-more counter "s/$label/let int extra = 40; &/" 's/println("one " + label + " " + to_string(count))/println("one " + label + " " + to_string(count) + " " + to_string(self.handle_state(critical-write |s| -> { set s.extra <- s.extra + 1; return s.extra; })))/'
-start counter-message counter 's/ActorMail<int>/ActorMail<String>/' 's/val by = mail.value;/val by = 1;/' 's/counter.send(1)/counter.send("x")/'
+waits='s/  receive(ActorMail/  susp receive(ActorMail/; s/define actor/define serial actor/; s/val by = mail.value;/& await process.sleep_async(100);/'
+start numbers counter "$waits"
+start numbers-text counter "$waits" 's/ActorMail<int>/ActorMail<String>/' 's/val by = mail.value;/val by = 1;/' 's/counter.send(1)/counter.send("x")/'
+# The desk and the till with other messages. In `variants` Old is gone, Fresh is
+# new and the others moved.
+next='s/desk1/desk2/; s/till1/till2/'
+start desk desk
+start desk-variants desk "$next" 's/^define enum Step .*/define enum Step { Fresh { a: String, b: int, c: String }, Quiet, Add { by: int, note: String }, Sale { ms: int, text: String }, Wait { ms: int } }/' '/ on Old {/d' 's/ on Quiet ->/ on Fresh { a, b, c } -> { stdio.println(a + c + to_string(b)); }\n     &/' 's/Step.Old { text: text }/Step.Quiet/'
+start desk-payload desk "$next" 's/Add { by: int, note: String }/Add { by: int, note: bool }/' 's/to_string(by) + note/to_string(by) + (note ? "yes" : "no")/' 's/note: "!"/note: true/'
+start desk-name desk "$next" 's/Step/Phase/g'
+start till-field desk "$next" 's/int scale;/int digits;/' 's/cost\.scale/cost.digits/'
+start till-type desk "$next" 's/int scale;/bool scale;/' 's/to_string(mail.value.cost.scale)/(mail.value.cost.scale ? "yes" : "no")/' 's/new Money(5, 2)/new Money(5, true)/'
+start till-order desk "$next" 's/pub val int scale;/pub val int SWAP;/; s/pub val int amount;/pub val int scale;/; s/SWAP/amount/'
+start till-class desk "$next" 's/Entry/Record/g'
 pair="s/^define actor Counter/define class Step as pub val (int, int) by; end\n&/"
 start pair2 counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[0];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2)))/'
 start pair2-next counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[1];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2)))/' 's/"one "/"two "/'
