@@ -1,7 +1,6 @@
-// Pure .NET-owned Cell borrow-policy helpers, NOT Cell<T> storage or tokens.
-// Cannot provide atomic admission, actor ownership or lifetime enforcement.
-// Unsupported interior mutability MUST be rejected by compiler/runtime.
-use namespace atto.core.cell;
+// Cell borrow policy: *not* shared mutable storage or RefCell<T>.
+// A predicate result must NEVER be represented as a live borrow capability.
+define module cell as
   pub fnc can_borrow_read(int readers, bool writer_active): bool {
     return readers >= 0 && readers < 65535 && !writer_active;
   }
@@ -17,10 +16,13 @@ use namespace atto.core.cell;
     if readers <= 0 || readers > 65535 || writer_active; do return -1; fi
     return readers - 1;
   }
-  // No references are returned: these predicates are NON-CAPABILITIES.
-  // The compiler must still check aliasing, owner generation, escape and take.
+
+  // Read/write/move/suspend are non-capability admission predicates.
+  // Compiler ownership, root identity, generation and lifetime still gate
+  // actual loans, actor transfer and any reference to mutable storage.
   pub fnc valid_loan_state(int readers, bool writer_active): bool {
-    return readers >= 0 && readers <= 65535 && (!writer_active || readers == 0);
+    return readers >= 0 && readers <= 65535 &&
+      (!writer_active || readers == 0);
   }
   pub fnc can_owner_read(int readers, bool writer_active): bool {
     return readers >= 0 && readers <= 65535 && !writer_active;
@@ -34,3 +36,4 @@ use namespace atto.core.cell;
   pub fnc can_suspend_unpinned(int readers, bool writer_active): bool {
     return readers == 0 && !writer_active;
   }
+end
