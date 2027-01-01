@@ -378,7 +378,35 @@ public static partial class OresStructuredParser
             Line(3, $"return {behavior};");
             Line(2, "},");
             Line(2, $"{FactoryIdentifier(actor.Key)}({string.Join(", ", initial.Select(_ => "default!"))}),");
-            Line(2, $"{Blocks(reverse: false)}, {Blocks(reverse: true)});");
+            Line(2, $"{Blocks(reverse: false)}, {Blocks(reverse: true)}{(CanStartElsewhere(actor) ? "," : ");")}");
+            if (!CanStartElsewhere(actor)) return;
+            if (initial.Length == 0) Line(2, $"static _ => {FactoryIdentifier(actor.Key)}());");
+            else
+            {
+                Line(2, "static text =>");
+                Line(2, "{");
+                Line(3, "ReadOnlySpan<char> cells = text;");
+                Line(3, $"return {FactoryIdentifier(actor.Key)}({string.Join(", ", initial.Select(formal => ReadCell(formal.Type)))});");
+                Line(2, "});");
+            }
+        }
+
+        // A rollout may start a new actor from another program. Its arguments go
+        // there as a message would.
+        private bool CanStartElsewhere(LocalActor actor) => (actor.Init?.Parameters ?? []).All(formal => Storable(formal.Type));
+
+        /// <summary>The last arguments of a spawn. One writes the init arguments
+        /// down if they are needed, the other tells which customer, or whatever an
+        /// argument names, the actor belongs to.</summary>
+        private string InitialCode(LocalActor actor, IReadOnlyList<string> arguments)
+        {
+            if (!CanStartElsewhere(actor)) return "";
+            Parameter[] formals = (actor.Init?.Parameters ?? []).ToArray();
+            string written = string.Concat(formals.Zip(arguments, (formal, code) => WriteCell(formal.Type, code) + " "));
+            string initial = written.Length == 0 ? ", static () => \"\"" : $", () => {{ var cells = new StringBuilder(); {written}return cells.ToString(); }}";
+            string keys = string.Concat(Enumerable.Range(0, formals.Length).Where(at => formals[at].Type == Int || formals[at].Type == Text)
+                .Select(at => $"{at + 1} => SourceActorVersion.Key({arguments[at]}), "));
+            return keys.Length == 0 ? initial : initial + $", key: at => at switch {{ {keys}_ => null }}";
         }
 
         private void EmitMailVersions()

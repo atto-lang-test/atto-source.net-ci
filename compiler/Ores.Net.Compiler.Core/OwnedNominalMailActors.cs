@@ -419,7 +419,16 @@ public static partial class OresStructuredParser
         private bool AtPlainAssignment()
         {
             int cursor = index;
-            while (cursor + 2 < tokens.Count && tokens[cursor + 1].Text == ".") cursor += 2;
+            while (cursor + 2 < tokens.Count && tokens[cursor + 1].Text is "." or "[")
+            {
+                if (tokens[cursor + 1].Text == ".") { cursor += 2; continue; }
+                int open = 0;
+                do
+                {
+                    cursor++;
+                    open += tokens[cursor].Text == "[" ? 1 : tokens[cursor].Text == "]" ? -1 : 0;
+                } while (open != 0 && cursor + 2 < tokens.Count);
+            }
             return cursor + 2 < tokens.Count && (tokens[cursor + 1].Text is "=" or "<-" or "++" or "--" ||
                 tokens[cursor + 1].Text is "+" or "-" && tokens[cursor + 2].Text == "=");
         }
@@ -515,6 +524,7 @@ public static partial class OresStructuredParser
 
         private static string FactoryIdentifier(string key) => "Factory_" + key;
         private static string ReserveIdentifier(string key) => "Reserve_" + key;
+        private static string StartIdentifier(string key) => "Start_" + key;
         private bool InMailActorInit => InMailActor && method!.ActorHook && localActors[method.ActorKey!].Init == method;
 
         // The state fields a hook assigns through `s.field = value`.
@@ -566,9 +576,13 @@ public static partial class OresStructuredParser
             string kind = $"ActorKind.{(actor.Isolated ? "Private" : "Shared")}";
             string identity = $"{kind}, \"{actor.Receive.Name["actor_".Length..^"_receive".Length]}\", {(actor.Serial ? "true" : "false")}";
             Line(1, $"internal static SourceMailActorRef {SpawnIdentifier(actor.Key)}({signature}bool supervised = false, int mailboxCapacity = 0) =>");
-            Line(2, $"SourceHttpEnvironment.SpawnMailActor({identity}, {FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), supervised, mailboxCapacity, {VersionIdentifier(actor.Key)});");
+            Line(2, $"SourceHttpEnvironment.SpawnMailActor({identity}, {FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), supervised, mailboxCapacity, {VersionIdentifier(actor.Key)}{InitialCode(actor, [.. formals.Select(formal => BindingIdentifier(formal.Name))])});");
             if (usesTargets)
-                Line(1, $"internal static SourceMailActorSlot {ReserveIdentifier(actor.Key)}() => SourceHttpEnvironment.ReserveMailActor({identity});");
+            {
+                Line(1, $"internal static void {StartIdentifier(actor.Key)}(SourceMailActorSlot slot{string.Concat(formals.Select(formal => $", {TypeCode(formal.Type)} {BindingIdentifier(formal.Name)}"))}) =>");
+                Line(2, $"slot.Spawn({FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), {VersionIdentifier(actor.Key)}{InitialCode(actor, [.. formals.Select(formal => BindingIdentifier(formal.Name))])});");
+                Line(1, $"internal static SourceMailActorSlot {ReserveIdentifier(actor.Key)}() => SourceHttpEnvironment.ReserveMailActor({identity}, {VersionIdentifier(actor.Key)});");
+            }
             Line(1, $"internal static Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> {FactoryIdentifier(actor.Key)}({signature.TrimEnd(',', ' ')}) =>");
             Line(2, $"{(asyncStart ? "async " : "")}context =>");
             Line(2, "{");

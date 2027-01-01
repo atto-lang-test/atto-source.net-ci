@@ -75,7 +75,7 @@ pub susp fnc main(): int {
     elif text eq "quiet" do desk.send(Step.Quiet);
     elif text eq "sale" do desk.send(Step.Sale { ms: 0, text: "sale" });
     elif text eq "busy sale" do desk.send(Step.Sale { ms: 0, text: "busy" });
-    elif text eq "slow sale" do desk.send(Step.Sale { ms: 400, text: "slow" });
+    elif text eq "slow sale" do desk.send(Step.Sale { ms: 1000, text: "slow" });
     else
       do match desk.send(Step.Old { text: text }) over
         on Ok(ack) -> { }
