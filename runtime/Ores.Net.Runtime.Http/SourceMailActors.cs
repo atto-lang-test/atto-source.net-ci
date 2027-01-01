@@ -175,6 +175,9 @@ public sealed class SourceMailActorRef
     // The code this actor runs, and how often it was switched. An upgrade that
     // waits holds new receives back until the suspended ones have finished.
     private SourceActorVersion? _version;
+    // What a rollout chose while the switch to another version was running.
+    private (SourceActorVersion Version, TimeSpan Drain)? _next;
+    private int _faults; // failed receives since the last switch
     private long _generation;
     private PendingUpgrade? _upgrade;
     private bool _upgradePosted;
@@ -277,10 +280,10 @@ public sealed class SourceMailActorRef
     internal static SourceMailActorRef Spawn(long id, ActorRuntime runtime, HostContinuationScheduler scheduler, ActorKind kind,
         string name, bool serial, SourceMailQuiescence quiescence, Action<string> report, Func<Func<Task>, Task> enter,
         Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory,
-        ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0, bool nested = false, SourceActorVersion? version = null)
+        ActorRuntime.ActorWorkersSupervisor? workers = null, int mailboxCapacity = 0, bool nested = false, SourceActorVersion? version = null, string type = "")
     {
         var actor = new SourceMailActorRef(runtime, name, serial ? 1 : MaximumLiveReceives,
-            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory, version) { Id = id, Workers = workers };
+            mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory, version) { Id = id, Workers = workers, Type = type };
         // The DATA bound is enforced here. The runtime mailbox stays wider so
         // full DATA can never refuse a resumption or a stop.
         actor._actor = nested ? runtime.SpawnFromTurn(workers, kind, actor.Dispatch)
@@ -292,16 +295,22 @@ public sealed class SourceMailActorRef
         return actor;
     }
 
-    internal void StartReserved(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, SourceActorVersion? version)
+    /// <summary>The type that `atto deploy` knows this actor by, also before it starts.</summary>
+    internal string Type { get; private init; } = "";
+
+    internal void StartReserved(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, SourceActorVersion? version, SourceActorStart? chosen)
     {
         lock (_gate)
         {
             if (_factory is not null || _dropped) throw new InvalidOperationException("Actor slot was already spawned or dropped");
-            _factory = factory;
-            _version = version;
+            // It may have mail that only the program that reserved it can read.
+            bool now = chosen is not null && CountOldMailLocked(chosen.Version) == 0;
+            (_factory, _version) = now ? (chosen!.Factory, chosen.Version) : (factory, version);
             if (_ended) return;
             _runtime.PostHostMessage(_actor, [(byte)Token.Start]);
+            if (now) return;
         }
+        if (chosen is not null) MoveTo(chosen.Version, chosen.Drain);
     }
 
     /// <summary>Ends an actor that was reserved and never spawned. Mail that
@@ -533,25 +542,80 @@ public sealed class SourceMailActorRef
             if (_upgrade is not null || generation != _generation) return Now(SourceActorUpgradeOutcome.StaleGeneration);
             if (_version is null) return Now(SourceActorUpgradeOutcome.Refused, "E_UPGRADE_SEAM_INCOMPATIBLE: actor " + _name + ": its version is unknown");
             if (_version.RefusalsTo(version) is { Count: > 0 } reasons) return Now(SourceActorUpgradeOutcome.Refused, reasons);
-            _upgrade = pending = new(version);
-            try { _runtime.PostHostMessage(_actor, [(byte)Token.Upgrade]); }
-            catch (InvalidOperationException)
-            {
-                _upgrade = null;
+            if (BeginUpgradeLocked(version) is not { } begun)
                 return Now(SourceActorUpgradeOutcome.Refused, "E_UPGRADE_BUSY: the mailbox of actor " + _name + " cannot admit the request");
-            }
+            pending = begun;
         }
-        if (await Task.WhenAny(pending.Done.Task, Task.Delay(drain)).ConfigureAwait(false) != pending.Done.Task)
-            lock (_gate)
-                if (_upgrade == pending && !pending.Running)
-                {
-                    _upgrade = null;
-                    pending.Done.TrySetResult(Now(SourceActorUpgradeOutcome.DrainTimeout));
-                    // Messages that waited for the switch continue on the old code.
-                    try { _runtime.PostHostMessage(_actor, [(byte)Token.Upgrade]); }
-                    catch (InvalidOperationException) { }
-                }
+        await ExpireAsync(pending, drain).ConfigureAwait(false);
         return await pending.Done.Task.ConfigureAwait(false);
+    }
+
+    private PendingUpgrade? BeginUpgradeLocked(SourceActorVersion version)
+    {
+        var pending = _upgrade = new(version);
+        try { _runtime.PostHostMessage(_actor, [(byte)Token.Upgrade]); }
+        catch (InvalidOperationException) { return _upgrade = null; }
+        return pending;
+    }
+
+    /// <summary>Gives up on a switch that is still waiting when its time is over.</summary>
+    private async Task ExpireAsync(PendingUpgrade pending, TimeSpan drain)
+    {
+        using var over = new CancellationTokenSource();
+        if (await Task.WhenAny(pending.Done.Task, Task.Delay(drain, over.Token)).ConfigureAwait(false) == pending.Done.Task)
+        {
+            over.Cancel();
+            return;
+        }
+        lock (_gate)
+        {
+            if (_upgrade != pending || pending.Running) return;
+            AbandonUpgradeLocked(pending, SourceActorUpgradeOutcome.DrainTimeout);
+        }
+        pending.Version.Tally?.Fail();
+        _report("actor " + _name + " kept its code: it did not finish its receives and old mail in time");
+    }
+
+    private void AbandonUpgradeLocked(PendingUpgrade pending, SourceActorUpgradeOutcome outcome)
+    {
+        _upgrade = null;
+        pending.Done.TrySetResult(new(outcome, _generation, []));
+        // Messages that waited for the switch continue on the old code.
+        try { _runtime.PostHostMessage(_actor, [(byte)Token.Upgrade]); }
+        catch (InvalidOperationException) { }
+    }
+
+    /// <summary>Asks for the code that a rollout chose, and returns at once.
+    /// Messages sent from now on run on it, unless the switch fails. An earlier
+    /// choice that is still waiting no longer counts.</summary>
+    internal void MoveTo(SourceActorVersion version, TimeSpan drain)
+    {
+        PendingUpgrade? begun;
+        lock (_gate)
+        {
+            _next = null;
+            // A reserved actor has no code yet, and gets it when it is spawned.
+            if (_ended || _dropped || _stopping || _version is null) return;
+            if (_upgrade is { } pending)
+            {
+                if (ReferenceEquals(pending.Version, version)) return;
+                if (pending.Running) { _next = (version, drain); return; }
+                AbandonUpgradeLocked(pending, SourceActorUpgradeOutcome.Superseded);
+            }
+            if (ReferenceEquals(_version, version) || _version.RefusalsTo(version).Count != 0) return;
+            begun = BeginUpgradeLocked(version);
+        }
+        if (begun is not null) _ = ExpireAsync(begun, drain);
+    }
+
+    /// <param name="Version">Null while the actor is only reserved.</param>
+    /// <param name="Next">The code it is waiting to switch to.</param>
+    internal readonly record struct Member(SourceActorVersion? Version, SourceActorVersion? Next, int Faults);
+
+    /// <summary>Null for an actor that is ending or has ended.</summary>
+    internal Member? Observe()
+    {
+        lock (_gate) return _ended || _dropped || _stopping ? null : new Member(_version, _upgrade?.Version, _faults);
     }
 
     private void Upgrade(ActorContext context)
@@ -601,21 +665,29 @@ public sealed class SourceMailActorRef
             }
         }
         long generation;
+        (SourceActorVersion Version, TimeSpan Drain)? next;
         lock (_gate)
         {
             _upgrade = null;
+            next = _next;
             if (outcome == SourceActorUpgradeOutcome.Committed)
             {
                 _version = to;
                 _factory = to.Restart;
+                _faults = 0;
                 ++_generation;
             }
             generation = _generation;
         }
-        if (reasons.Length != 0) _report("actor " + _name + " kept its code after a failed upgrade: " + reasons[0]);
+        if (reasons.Length != 0)
+        {
+            to.Tally?.Fail();
+            _report("actor " + _name + " kept its code after a failed upgrade: " + reasons[0]);
+        }
         var result = new SourceActorUpgradeResult(outcome, generation, reasons);
         context.StageHostReply(() => pending.Done.TrySetResult(result),
             () => pending.Done.TrySetResult(result with { Outcome = SourceActorUpgradeOutcome.ActorEnded }));
+        if (next is { } chosen) MoveTo(chosen.Version, chosen.Drain);
     }
 
     private void Resume(ActorContext context, SourceActorVersion version, object?[] values)
@@ -715,6 +787,7 @@ public sealed class SourceMailActorRef
             else
             {
                 _live.Remove(frame);
+                _version?.Tally?.Complete();
                 Settle(1);
             }
         }
@@ -732,6 +805,7 @@ public sealed class SourceMailActorRef
     {
         // A failed start settles READY and DONE; it is never restarted.
         DiscardOutbox();
+        _version?.Tally?.Fail();
         _failure = failure;
         frame.Retired = true;
         _ready.TrySetException(new SourceActorFailureException("actor " + _name + " failed to start: " + failure.Message, failure));
@@ -778,6 +852,8 @@ public sealed class SourceMailActorRef
     private void Fail(ActorContext context, Exception failure)
     {
         DiscardOutbox();
+        _version?.Tally?.Fail();
+        Interlocked.Increment(ref _faults);
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         while (_failures.TryPeek(out long oldest) && now - oldest > RestartWindow) _failures.Dequeue();
         _failures.Enqueue(now);

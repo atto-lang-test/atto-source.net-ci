@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
+using Ores.Net.Runtime.Deploy;
 
 namespace Ores.Net.Runtime.Http;
 
@@ -32,6 +33,8 @@ public sealed class SourceHttpEnvironment
     private readonly List<SourceLocalActorRef> _localActors = [];
     private readonly List<SourceStageActorRef> _stageActors = [];
     private readonly List<SourceMailActorRef> _mailActors = [];
+    private SourceActorDeploy? _deploy;
+    internal List<SourceMailActorRef> MailActorList => _mailActors;
     private readonly SourceMailQuiescence _mailQuiescence = new();
     private long _nextMailActor;
     private readonly List<ISourceChildTask> _childTasks = [];
@@ -253,7 +256,12 @@ public sealed class SourceHttpEnvironment
             // Guest code must not find the operator in its own context.
             SourceActorOperator.Installing.Value = null;
             actorOperator.Attach(environment);
+            environment._deploy = actorOperator.Deploy;
         }
+        // Retires before the schedulers and the output that it uses.
+        using var deployScheduler = environment._deploy is null ? null : runtime.CreateHostContinuationScheduler(16);
+        await using AttoDeployEndpointV1? deployEndpoint = environment._deploy?.Open(environment, reactor, deployScheduler!,
+            message => _ = environment._stderr?.WriteLineAsync(message, default));
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int terminated = 0;
         // The OS signal publisher only publishes an event. The root
@@ -549,12 +557,29 @@ public sealed class SourceHttpEnvironment
     /// Mail sent meanwhile waits until the actor is ready.</summary>
     public static SourceMailActorRef SpawnMailActor(ActorKind kind, string name, bool serial,
         Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory, bool supervised = false, int mailboxCapacity = 0,
-        SourceActorVersion? version = null) =>
-        AdmitMailActor(kind, name, serial, factory, supervised, mailboxCapacity, version);
+        SourceActorVersion? version = null, Func<string>? initial = null) =>
+        AdmitMailActor(kind, name, serial, factory, supervised, mailboxCapacity, version, initial);
 
     /// <summary>Gives out an actor's reference before the actor is spawned.</summary>
-    public static SourceMailActorSlot ReserveMailActor(ActorKind kind, string name, bool serial) =>
-        new(AdmitMailActor(kind, name, serial, null, false, 0));
+    public static SourceMailActorSlot ReserveMailActor(ActorKind kind, string name, bool serial, SourceActorVersion? version = null) =>
+        new(AdmitMailActor(kind, name, serial, null, false, 0, version));
+
+    internal static void StartReserved(SourceMailActorRef actor, Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory,
+        SourceActorVersion? version, Func<string>? initial)
+    {
+        SourceHttpEnvironment environment = CurrentProcess();
+        // A rollout that comes later finds the actor with this code.
+        lock (environment._mailActors)
+        {
+            actor.StartReserved(factory, version, environment.ChooseCode(actor.Id, version, initial));
+        }
+    }
+
+    // A new actor starts on the code that its type is being rolled out with,
+    // unless its creator was compiled with another idea of how it starts.
+    private SourceActorStart? ChooseCode(long id, SourceActorVersion? version, Func<string>? initial) =>
+        version is null || initial is null || _deploy?.Choose(version.Name, id) is not var (chosen, drain) ||
+        ReferenceEquals(chosen, version) || !version.StartsAs(chosen) ? null : new(chosen.Create!(initial()), chosen, drain);
 
     private void DropReservedActors()
     {
@@ -565,7 +590,7 @@ public sealed class SourceHttpEnvironment
 
     private static SourceMailActorRef AdmitMailActor(ActorKind kind, string name, bool serial,
         Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>? factory, bool supervised, int mailboxCapacity,
-        SourceActorVersion? version = null)
+        SourceActorVersion? version = null, Func<string>? initial = null)
     {
         SourceHttpEnvironment environment = CurrentProcess();
         SourceMailActorRef? parent = SourceMailActorRef.Current;
@@ -576,10 +601,14 @@ public sealed class SourceHttpEnvironment
             environment._mailActors.RemoveAll(child => environment.RetiredChild(child.GetDone()));
             try
             {
-                var actor = SourceMailActorRef.Spawn(++environment._nextMailActor, environment._runtime, environment._scheduler,
+                long id = ++environment._nextMailActor;
+                string type = version?.Name ?? name;
+                if (factory is null) version = null;
+                else if (environment.ChooseCode(id, version, initial) is { } chosen) (factory, version) = (chosen.Factory, chosen.Version);
+                var actor = SourceMailActorRef.Spawn(id, environment._runtime, environment._scheduler,
                     kind, name, serial, environment._mailQuiescence,
                     message => _ = environment._stderr?.WriteLineAsync(message, default),
-                    environment.InProcessContext, factory, workers, mailboxCapacity, nested: parent is not null, version);
+                    environment.InProcessContext, factory, workers, mailboxCapacity, nested: parent is not null, version, type);
                 environment._mailActors.Add(actor);
                 return actor;
             }

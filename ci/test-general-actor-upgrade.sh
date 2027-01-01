@@ -63,6 +63,21 @@ start level1 counter "s/^define actor Counter/$level\n&/" "s/$label/let Level le
 start level-inplace counter "s/^define actor Counter/define enum Level { Low, Mid, High { size: int } }\n&/" "s/$label/let Level level = Level.Low;/" 's/val label = .*/val level = self.handle_state(critical-read |s| -> s.level);/' 's/+ label +/+ (match level over on Level.Low -> "low", on Level.Mid -> "mid", on Level.High { size } -> "high" + to_string(size) end) +/'
 # The old enum stays as it was, and the block converts to a new one.
 start level2 counter "s/^define actor Counter/$level\ndefine enum Height { Flat, Peak { size: int, rest: int } }\n&/" "s/$label/let Height height = Height.Flat;/" 's/  init(int first)/  upgrade from (int count, Level level) as |old, s| -> { s.height = match old.level over on Level.Low -> Height.Flat, on Level.High { size } -> Height.Peak { size: size, rest: 0 } end; }\n&/' 's/val label = .*/val height = self.handle_state(critical-read |s| -> s.height);/' 's/"one " + label +/"two " + (match height over on Height.Flat -> "flat", on Height.Peak { size, rest } -> "peak" + to_string(size) + "\/" + to_string(rest) end) +/'
+# For atto-deploy: eight workers, and another type with no actor yet.
+start crew crew
+start crew-v2 crew 's/"v1 /"v2 /'
+start crew-v3 crew 's/"v1 /"v3 /'
+jobs=('s/"v1 worker/"v2 worker/' 's/s\.jobs/s.done/g')
+up='upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'
+down='downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'
+start crew-state crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up $down/"
+start crew-one-way crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up/"
+start crew-fails crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; ${up/old.jobs;/Integer.div_trunc(old.jobs, old.jobs - old.jobs);} $down/"
+start crew-panics crew 's/stdio\.println("v1 worker.*/if jobs > 0 do panic! new Error("asked to fail"); fi/'
+start crew-other crew 's/let int jobs = 0;/let String jobs = "";/' 's/{ set s\.jobs <- s\.jobs + 1; return s\.jobs; }/{ set s.jobs <- "x"; return 1; }/'
+start crew-no-late crew 's/actor Late/actor Later/; s/spawn Late/spawn Later/'
+start shop shop
+start shop-v2 shop 's/"v1 /"v2 /'
 for pid in "${pids[@]}"; do wait "$pid"; done
 # What the compiler says before an upgrade. The probe compares it with the live answer.
 check() { # OLDER NEWER EXPECTED_STATUS
