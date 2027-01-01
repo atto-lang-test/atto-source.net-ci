@@ -3,6 +3,14 @@ using Mono.Cecil.Cil;
 using Ores.Net.Compiler;
 using Ores.Net.Runtime;
 
+// Focused host qualification; does not replace the full suite or guest gates.
+if (args is ["--finite-ontology-host-v1"])
+{
+    FiniteOntologyTests.Run();
+    Console.WriteLine("NET_FINITE_ONTOLOGY_FOCUSED_HOST_PASS");
+    return;
+}
+
 if (args.Length == 2 && args[0] == "--electrical-dimensions-cil")
 {
     ElectricalDimensionsCilTests.Run(args[1]);
@@ -1001,6 +1009,7 @@ SuiteLedger.Run("AsyncInteropFailClosedTests.Run", () => AsyncInteropFailClosedT
 SuiteLedger.Run("EtsPgFailClosedTests.Run", () => EtsPgFailClosedTests.Run());
 await HostTaskObservationTests.Run();
 await AsyncSourceSliceTests.Run();
+FiniteOntologyTests.Run();
 SuiteLedger.Run("TaskI64SourceTests.Run", () => TaskI64SourceTests.Run());
 await RootTaskI64Tests.Run();
 
@@ -1160,6 +1169,8 @@ SuiteLedger.Run("ActorNativeArenaSelfTest.Run", () => ActorNativeArenaSelfTest.R
 SuiteLedger.Run("ActorNativeAggregateStoreTests.Run", () => ActorNativeAggregateStoreTests.Run()); // unmanaged per-actor aggregate values, not compiler guest parity
 SuiteLedger.Run("NativeAggregateLayoutVerifierTests.Run", () => NativeAggregateLayoutVerifierTests.Run()); // immutable checked HIR layout and native ABI tag matching
 SuiteLedger.Run("NativeInvertedF64LayoutPlanV1Tests.Run", () => NativeInvertedF64LayoutPlanV1Tests.Run()); // host-only checked F64 inverted geometry, NOT guest CIL
+SuiteLedger.Run("ScopedPermissionPolicyTests.Run", () => ScopedPermissionPolicyTests.Run());
+SuiteLedger.Run("AuthorizedTcpConnectorTests.Run", () => AuthorizedTcpConnectorTests.Run());
 
 // Import parity is deliberately not claimed for the .NET scalar compiler.
 // Each form must fail at lexical admission with a specific import diagnostic,

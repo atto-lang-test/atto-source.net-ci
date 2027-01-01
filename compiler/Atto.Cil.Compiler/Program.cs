@@ -128,6 +128,7 @@ internal sealed record ValueIf(Expression Condition, Expression Yes, Expression 
 internal sealed record ArmLet(string Name, Expression Init, Expression Body) : Expression;
 internal sealed record BooleanNot(Expression Value) : Expression;
 internal sealed record Sequence(List<Expression> Items) : Expression;
+internal sealed record InlineTask(List<InlineTask> Prelude, Expression? Result) : Expression;
 internal sealed record Arg(string Name) : Expression;
 internal sealed record Binary(string Op, Expression Left, Expression Right) : Expression
 {
@@ -154,6 +155,7 @@ internal enum StdioTarget { Stdout, Stderr, Metadata }
 internal sealed record PrintRecord(string Text, StdioTarget Target = StdioTarget.Stdout) : Statement;
 internal sealed record PrintTemplateRecord(List<string> Segments, List<Expression> Holes, bool Newline) : Statement;
 internal sealed record MutablePointerCall(string Helper, string Storage, Expression? Scalar = null) : Statement;
+internal sealed record InlineTaskStmt(InlineTask Task) : Statement;
 internal sealed record ReturnStmt(Expression Value) : Statement;
 internal sealed record ConditionalReturnStmt(Expression Condition, Expression Value) : Statement;
 // Only the explicitly typed scalar profile constructs these return-only blocks.
@@ -325,7 +327,7 @@ internal sealed partial class Parser
                 or "copy" or "drop" or "pin" or "rt" or "io" or "stdio"
                 or "process" or "spawn" or "select" or "import" or "module"
                 or "define" or "namespace" or "use" or "pipe" or "rpipe"
-                or "sync" or "task" or "yield" or "ref" or "deref" or "unref")
+                or "sync" or "task" or "do" or "yield" or "ref" or "deref" or "unref")
             throw new CompilerError("E_NAME", $"expected snake_case identifier, got {name}");
         if (_matcherConstants.ContainsKey(name) || _matcherArrays.ContainsKey(name))
             throw new CompilerError("E_PATTERN_NAME", "compile-time Pattern name cannot escape or be shadowed");
@@ -459,6 +461,40 @@ internal sealed partial class Parser
         }
         _tokens.Add("<eof>");
         _offsets.Add(source.Length);
+        // Recognize task syntax using real tokens, not comments or identifier
+        // substrings. Only the explicitly pure inline subset below is lowered.
+        // Independently scheduled children still require TaskScope, cancellation
+        // and safe physical retirement; do not fake them with CLR blocking tasks.
+        for (int index = 0; index + 1 < _tokens.Count; index++)
+        {
+            if ((_tokens[index] == "task" && _tokens[index + 1] is "{" or "<" &&
+                 (index == 0 || _tokens[index - 1] != "sync")) ||
+                (_tokens[index] == "do" && _tokens[index + 1] == "task"))
+                throw new CompilerError("E_TASK_UNSUPPORTED",
+                    "spawning tasks requires verified TaskScope, Future and cancellation");
+        }
+        // A resource constructor is never admitted by the scalar CIL profile.
+        // Precompute matching generic delimiters in one bounded pass; this
+        // avoids quadratic scans of repeated malformed Mutex< prefixes.
+        var openAngles = new Stack<int>();
+        var closeAngles = new Dictionary<int, int>();
+        for (int index = 0; index < _tokens.Count; index++)
+        {
+            if (_tokens[index] == "<") openAngles.Push(index);
+            else if (_tokens[index] == ">" && openAngles.Count > 0)
+                closeAngles.Add(openAngles.Pop(), index);
+        }
+        for (int index = 0; index + 1 < _tokens.Count; index++)
+        {
+            if (_tokens[index] != "Mutex" || _tokens[index + 1] != "<" ||
+                !closeAngles.TryGetValue(index + 1, out int closing) ||
+                closing + 1 >= _tokens.Count || _tokens[closing + 1] != "(") continue;
+            if (index == 0 || _tokens[index - 1] != "new")
+                throw new CompilerError("E_NEW_REQUIRED",
+                    "Mutex<T> is an opaque resource class: new Mutex<T>(value) is required");
+            throw new CompilerError("E_LOCK_UNSUPPORTED",
+                "CIL backend has no compiled MutexLease or asynchronous scheduler");
+        }
     }
     // Peek can be the final <eof>, so check the bound before looking past it.
     private bool NameFirst => _position + 1 < _tokens.Count && _tokens[_position + 1] == ":";
@@ -1107,6 +1143,14 @@ internal sealed partial class Parser
                         throw new CompilerError("E_RETURN", "statements after final return are forbidden");
                     break;
                 }
+                if (Eat("do"))
+                {
+                    if (Peek != "sync") throw new CompilerError("E_TASK_UNSUPPORTED", "do task requires TaskScope");
+                    statements.Add(new InlineTaskStmt(ParseInlineTask(0, requireVoid: true)));
+                    Eat(";");
+                    continue;
+                }
+                if (Peek == "sync") throw new CompilerError("E_SYNTAX", "standalone sync task statement requires do");
                 if (Peek is "val" or "const" or "int")
                 {
                     if (outputStarted) throw new CompilerError("E_PARSE", "locals must precede output");
@@ -2010,11 +2054,70 @@ internal sealed partial class Parser
         return new RecurLoop(states, exits, updates);
     }
 
+    // Inline task is a lexical scope, not a child task or OS-thread join.
+    // This bootstrap intentionally supports only scalar int/void, pure
+    // expressions and nested inline blocks. Unknown statements/effects fail
+    // before CIL emission. A body return exits this scope, not its caller.
+    private InlineTask ParseInlineTask(int depth, bool requireVoid = false)
+    {
+        if (depth > 32) throw new CompilerError("E_LIMIT", "inline task nesting limit");
+        Require("sync"); Require("task");
+        string? payload = null;
+        if (Eat("<"))
+        {
+            if (Peek is not ("int" or "void"))
+                throw new CompilerError("E_TASK_UNSUPPORTED", "inline task payload type not lowered");
+            payload = Peek;
+            _position++;
+            Require(">");
+        }
+        // 'do sync task' is strictly a void statement, even without <void>.
+        // A result-producing inline task must be used as 'sync task<int>'
+        // rather than silently discarding its payload through 'do'.
+        if (requireVoid && payload is not null and not "void")
+            throw new CompilerError("E_TASK_RETURN_TYPE",
+                "do sync task only accepts a void payload");
+        Require("{");
+        List<InlineTask> prelude = [];
+        while (Peek == "do")
+        {
+            Eat("do");
+            if (Peek != "sync")
+                throw new CompilerError("E_TASK_UNSUPPORTED", "do task requires TaskScope");
+            prelude.Add(ParseInlineTask(depth + 1, requireVoid: true));
+            Eat(";");
+        }
+        if (Peek == "sync")
+            throw new CompilerError("E_SYNTAX",
+                "standalone sync task statement requires do");
+        Expression? result = null;
+        if (Eat("return"))
+        {
+            if (!Eat(";"))
+            {
+                result = ParseExpr(0, depth + 1);
+                Require(";");
+            }
+        }
+        if (Peek is "await" or "task" or "susp" or "using" or "defer")
+            throw new CompilerError("E_TASK_UNSUPPORTED",
+                "suspension, spawned tasks and scoped cleanup need verified lowering");
+        Require("}");
+        if ((payload == "int" && result is null) ||
+            (payload == "void" && result is not null) ||
+            (requireVoid && result is not null))
+            throw new CompilerError("E_TASK_RETURN_TYPE",
+                "inline task body return disagrees with required void payload");
+        return new InlineTask(prelude, result);
+    }
+
     private Expression ParseExpr(int min, int depth, string pipeDirection = "")
     {
         if (depth > 32) throw new CompilerError("E_LIMIT", "expression nesting limit");
         Expression left;
-        if (Peek == "loop" && _position + 1 < _tokens.Count && _tokens[_position + 1] == "(")
+        if (Peek == "sync") left = ParseInlineTask(depth + 1);
+        else if (Peek is "await" or "task") throw new CompilerError("E_TASK_UNSUPPORTED", "spawn and await require verified TaskScope");
+        else if (Peek == "loop" && _position + 1 < _tokens.Count && _tokens[_position + 1] == "(")
             left = ParseRecurLoop(depth);
         else if (Peek == "loop" && _position + 1 < _tokens.Count && _tokens[_position + 1] == "{")
         {
@@ -2352,6 +2455,8 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             throw new CompilerError("E_ENTRY", "requires main(): int with no args");
         bool namedStage=NamedStage.Verify(_functions);
         int[] state = new int[_functions.Count];
+        bool[] outputEffects = new bool[_functions.Count];
+        int inlineDepth = 0;
         for (int i = 0; i < state.Length; i++) WalkFunction(i);
 
         void WalkFunction(int id)
@@ -2409,6 +2514,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         WalkFunction(mutableId);
                         break;
                     case PrintRecord record:
+                        outputEffects[id] = true;
                         if (!allowStdio)
                             throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
                         try
@@ -2420,6 +2526,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         { throw new CompilerError("E_STDIO_LITERAL", "invalid Unicode scalar text"); }
                         break;
                     case PrintTemplateRecord template:
+                        outputEffects[id] = true;
                         if (!allowStdio)
                             throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
                         if (template.Holes.Count is < 1 or > 8 || template.Segments.Count != template.Holes.Count + 1 ||
@@ -2433,7 +2540,11 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                                 throw new CompilerError("E_TYPE", "dynamic template requires bound i64");
                         }
                         break;
+                    case InlineTaskStmt t:
+                        WalkInline(t.Task, _functions[id], scope, 0, false);
+                        break;
                     case PrintLine p:
+                        outputEffects[id] = true;
                         if (!allowStdio)
                             throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
                         if (WalkExpr(p.Value, _functions[id],
@@ -2525,6 +2636,20 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             };
         }
 
+        void WalkInline(InlineTask task, Function owner, HashSet<string> bound, int depth, bool valueRequired)
+        {
+            if (valueRequired && task.Result is null)
+                throw new CompilerError("E_TASK_RETURN_TYPE", "void inline task used as an int");
+            inlineDepth++;
+            try
+            {
+                foreach (var child in task.Prelude) WalkInline(child, owner, bound, depth, false);
+                if (task.Result is not null && WalkExpr(task.Result, owner, bound, depth) != CheckedType.Int)
+                    throw new CompilerError("E_TASK_RETURN_TYPE", "inline task result must be int");
+            }
+            finally { inlineDepth--; }
+        }
+
         CheckedType WalkExpr(Expression e, Function owner, HashSet<string> bound, int depth, string? positive = null)
         {
             if (depth > 16) throw new CompilerError("E_LIMIT", "match nesting limit");
@@ -2555,6 +2680,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     if (WalkExpr(n.Value, owner, bound, depth + 1) != CheckedType.Bool)
                         throw new CompilerError("E_TYPE", "boolean negation requires bool");
                     return CheckedType.Bool;
+                case InlineTask t: WalkInline(t, owner, bound, depth, true); return CheckedType.Int;
                 case Arg a:
                     int parameterIndex = owner.Args.IndexOf(a.Name);
                     if (bound.Contains(a.Name)) return CheckedType.Int;
@@ -2614,6 +2740,9 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     }
                     if (!(namedStage && owner.Name == NamedStage.Identity && c.Name == NamedStage.Identity))
                         WalkFunction(target);
+                    outputEffects[_symbols[owner.Name]] |= outputEffects[target];
+                    if (inlineDepth > 0 && outputEffects[target])
+                        throw new CompilerError("E_TASK_EFFECT", "pure inline task cannot call an output-producing function");
                     return _functions[target].ReturnType;
                 case Sequence seq:
                     foreach (var item in seq.Items)
@@ -3037,6 +3166,9 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         }
                         il.Call(consoleWriteRecord);
                         break;
+                    case InlineTaskStmt t:
+                        GenerateInline(t.Task, f, il, bindings, 0, false);
+                        break;
                     case PrintLine p:
                         Generate(p.Value, f, il, bindings, 0);
                         il.Call(consoleWriteLine);
@@ -3165,6 +3297,19 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
         }
     }
 
+    private void GenerateInline(InlineTask task, Function owner, InstructionEncoder il,
+        Dictionary<string, int> bindings, int matchDepth, bool valueRequired)
+    {
+        foreach (var child in task.Prelude) GenerateInline(child, owner, il, bindings, matchDepth, false);
+        if (task.Result is null)
+        {
+            if (valueRequired) throw new CompilerError("E_TASK_RETURN_TYPE", "void inline value");
+            return;
+        }
+        Generate(task.Result, owner, il, bindings, matchDepth);
+        if (!valueRequired) il.OpCode(ILOpCode.Pop);
+    }
+
     private void Generate(Expression e, Function f, InstructionEncoder il,
         Dictionary<string, int> bindings, int matchDepth, int callDepth = 0, string? positive = null)
     {
@@ -3199,6 +3344,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             case BooleanNot n:
                 Generate(n.Value, f, il, bindings, matchDepth, callDepth);
                 il.LoadConstantI4(0); il.OpCode(ILOpCode.Ceq); return;
+            case InlineTask task: GenerateInline(task, f, il, bindings, matchDepth, true); return;
             case Arg a:
                 if (bindings.TryGetValue(a.Name, out var slot)) il.LoadLocal(slot);
                 else il.LoadArgument(f.Args.IndexOf(a.Name));
