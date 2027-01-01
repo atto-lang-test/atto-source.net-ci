@@ -460,10 +460,12 @@ internal sealed partial class Parser
         _tokens.Add("<eof>");
         _offsets.Add(source.Length);
     }
+    // Peek can be the final <eof>, so check the bound before looking past it.
+    private bool NameFirst => _position + 1 < _tokens.Count && _tokens[_position + 1] == ":";
     // One int parameter: `int a` and `a: int` mean the same, and a list may mix them.
     private string IntParameter()
     {
-        bool nameFirst = _tokens[_position + 1] == ":";
+        bool nameFirst = NameFirst;
         if (!nameFirst) Require("int");
         string name = Name();
         if (nameFirst) { Require(":"); Require("int"); }
@@ -829,7 +831,7 @@ internal sealed partial class Parser
             {
                 if (args.Count == 8) throw new CompilerError("E_LIMIT", "8 parameters");
                 // `a: int` and `int a` mean the same, and one list may mix them.
-                bool nameFirst = _tokens[_position + 1] == ":";
+                bool nameFirst = NameFirst;
                 if (!nameFirst) types.Add(Type());
                 string arg = Identifier();
                 if (nameFirst) { Require(":"); types.Add(Type()); }

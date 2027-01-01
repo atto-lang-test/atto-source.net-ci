@@ -41,7 +41,13 @@ const rejected=[
  [typed,pick('int a, a: int'),'E_DUP_PARAM'],
  [[],pick('a: , b: int'),'E_PARSE'],
  [[],pick('int: int, b: int'),'E_NAME'],
- [typed,pick('int a: int, b: int'),'E_']
+ [typed,pick('int a: int, b: int'),'E_'],
+ [[],'fnc pick(','E_PARSE'],
+ [[],'fnc pick(a','E_PARSE'],
+ [[],'fnc pick(a:','E_PARSE'],
+ [typed,'fnc pick(','E_TYPE'],
+ [typed,'fnc pick(int a, ','E_TYPE'],
+ [[],'pub fnc main(): int { return 41 |> fnc add_one(','E_PARSE']
 ];
 try{
  for(const [id,mode,make,orders] of same){
