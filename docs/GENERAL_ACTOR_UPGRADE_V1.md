@@ -22,6 +22,23 @@ chapter 27.
   every field of a class. An actor with such a field cannot have migration
   blocks yet.
 
+### How long a message waits
+
+An upgrade is one turn of the actor, so messages wait for its migration block and for nothing else once the old receives have
+ended. `ci/measure-general-actor-upgrade.sh` sends messages to a live actor one at a time while it is upgraded again and
+again. This is how much longer the first message of the new code took than an ordinary one, at the median of 300 upgrades on an
+Apple M4 Max that was busy with other work:
+
+| Upgrade | Added |
+|---|---|
+| New code, same state | 0.07 ms |
+| Migration, 4 bytes of text | 0.08 ms |
+| Migration that copies 1 MiB of text | 0.5 to 0.7 ms |
+| Migration that copies 8 MiB of text | 5 to 5.5 ms |
+
+An ordinary message took 0.2 to 0.4 ms, most of it in the pipes between the two programs. Slow outliers of about 12 ms are as
+frequent without an upgrade.
+
 ## What is refused
 
 `UpgradeAsync` answers `Refused` with every reason, and the actor stays as it

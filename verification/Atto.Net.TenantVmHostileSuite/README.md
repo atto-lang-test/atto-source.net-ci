@@ -81,3 +81,15 @@ the core refuses a guest whose messages or state have another form.
 ```sh
 dotnet run -c Release -- upgrade core/libtenantvm.so GUESTS
 ```
+
+## `atto deploy` for tenants
+
+`TenantDeploy` lets an operator do the same from outside, with the `atto-deploy` command: some tenants first, all of them
+later, and back if the new code fails. Offer each program once, open its tenants through the `TenantDeploy`, and keep a
+thread in `TenantDeploy.Poll`. `docs/ATTO_DEPLOY_CONTROL_V1.md` in `atto-source.llvm` describes the commands.
+
+`DeploySuite.cs` checks it with the same guests as `UpgradeSuite.cs`, and is the operator itself:
+
+```sh
+dotnet run -c Release -- deploy core/libtenantvm.so GUESTS
+```

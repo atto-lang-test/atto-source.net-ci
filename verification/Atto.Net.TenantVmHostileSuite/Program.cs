@@ -8,6 +8,7 @@ if (args is ["atto", _, _, _]) return AttoSuite.Run(Path.GetFullPath(args[1]), a
 if (args is ["files", _, _]) return FilesSuite.Run(Path.GetFullPath(args[1]), args[2]);
 if (args is ["http", _, _]) return HttpSuite.Run(Path.GetFullPath(args[1]), args[2]);
 if (args is ["upgrade", _, _]) return UpgradeSuite.Run(Path.GetFullPath(args[1]), args[2]);
+if (args is ["deploy", _, _]) return DeploySuite.Run(Path.GetFullPath(args[1]), Path.GetFullPath(args[2]));
 if (args.Length != 4)
 {
     Console.Error.WriteLine("usage: TENANT_VM_LIBRARY GUEST_LIBRARY SHA256 CASES_TSV\n       atto TENANT_VM_LIBRARY GUESTS_FOLDER ATTO_CASES_TSV");
