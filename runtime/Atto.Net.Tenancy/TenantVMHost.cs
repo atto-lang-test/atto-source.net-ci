@@ -55,6 +55,17 @@ public sealed class TenantVMHost : IDisposable
         throw new InvalidDataException($"{path} is not a guest library with that SHA-256");
     }
 
+    /// <summary>Reads the types of a guest whose actors take typed messages. They stay valid without the host and the guest.</summary>
+    /// <param name="actorsJson">The text of actors.json, which is next to the guest's library.</param>
+    /// <param name="sha256">The digest that the library was loaded with. The file of another build is refused.</param>
+    /// <exception cref="ValueRefusedException">The message says what does not fit.</exception>
+    public ActorTypes ReadActorTypes(string actorsJson, string sha256)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckText(sha256, nameof(sha256));
+        return new ActorTypes(actorsJson, sha256);
+    }
+
     /// <summary>The core's own defaults. Change them with <c>with</c>.</summary>
     public TenantLimits DefaultLimits
     {
