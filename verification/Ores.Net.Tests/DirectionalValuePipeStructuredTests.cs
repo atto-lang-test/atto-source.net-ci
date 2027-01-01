@@ -107,7 +107,7 @@ internal static class DirectionalValuePipeStructuredTests
             "true |> ? 30 : 20",
             "true |> if then 30 else 20 fi",
             "false |> ifnot then 30 else 20 fi",
-            "true |> if then 30 else 1/0 fi"
+            "true |> if then 30 else Integer.div_trunc(1, 0) fi"
         })
             CheckCil(funcs + "fnc main():int{return " + expr + ";}", 30, expr);
         CheckCil(funcs + "fnc main():int{return 42 |> await |> if > 10 then 30 else 20 fi |> increment |> > 30 |> ? 100 : 200;}",
