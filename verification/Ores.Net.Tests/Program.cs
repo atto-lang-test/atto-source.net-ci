@@ -251,6 +251,7 @@ SuiteLedger.Run("ActorSlabHeapSelfTest.Run", () => ActorSlabHeapSelfTest.Run());
 SuiteLedger.Run("DeclaredActorReceiveSyntaxTests.Run", () => DeclaredActorReceiveSyntaxTests.Run());
 SuiteLedger.Run("AttoCallableLanguageVersionTests.Run", () => AttoCallableLanguageVersionTests.Run());
 SuiteLedger.Run("MtdReceiverAdmissionTests.Run", () => MtdReceiverAdmissionTests.Run());
+SuiteLedger.Run("StructuredReceiverMethodTests.Run", () => StructuredReceiverMethodTests.Run());
 SuiteLedger.Run("ActorForwardNamespaceAdmissionTests.Run", () => ActorForwardNamespaceAdmissionTests.Run());
 
 static void Require(bool value, string why)

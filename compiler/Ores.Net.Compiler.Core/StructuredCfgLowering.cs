@@ -863,6 +863,17 @@ public static partial class OresStructuredCfgLowering
                     case StructuredDeferredStdout stdout:
                         Emit(current, CfgOpcode.DeferredStdoutLiteral, IrValueType.Bool, text: stdout.Text);
                         break;
+                    case StructuredCallVoid called:
+                    {
+                        if (!emitCalls || called.Call.Type != IrValueType.Void)
+                            throw new FormatException("Void call requires the independent MethodDef ABI");
+                        Block evalBlock = current;
+                        var (_, _, slots) = PrepareCall(called.Call, ref evalBlock, variables);
+                        Emit(evalBlock, CfgOpcode.CallVoid, IrValueType.Bool,
+                            target: called.Call.Name, arguments: slots);
+                        current = evalBlock;
+                        break;
+                    }
                     case StructuredInlineCooperate:
                         Emit(current, CfgOpcode.InlineCooperate, IrValueType.Bool);
                         break;

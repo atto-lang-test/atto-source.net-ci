@@ -67,7 +67,7 @@ public sealed class CfgActorScalarFramePlan
                 Add(argument.Id, argument.Type);
             foreach (CfgInstruction instruction in block.Instructions)
             {
-                if (instruction.Opcode is CfgOpcode.Argument or CfgOpcode.Call)
+                if (instruction.Opcode is CfgOpcode.Argument or CfgOpcode.Call or CfgOpcode.CallVoid)
                     throw new FormatException(
                         "Actor scalar frame ABI cannot lower calls or argument effects");
                 Add(instruction.ResultId, instruction.Type);
