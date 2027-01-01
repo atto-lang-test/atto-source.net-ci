@@ -426,6 +426,20 @@ internal static class Scenarios
             app.Send("x"); await app.Line("one v1 8 42");
             await app.Finish();
         }),
+        // The new program has array classes of its own, so the elements are copied.
+        ("arrays in the state", "lists", async (app, image) =>
+        {
+            app.Send("x", "x"); await app.Line("one 1 -10"); await app.Line("one 1 2 -11 +20");
+            long lists = (await app.Actor("Lists")).Id;
+            Same(await app.Publish(lists, await app.Load(image("lists-next")), 0), "Committed 1", "upgrade");
+            app.Send("x"); await app.Line("two 1 2 3 -12 +20 -30");
+            app.Send("fail", "x"); await app.Line("two 1 2 3 4 -13 +20 -30 +40");
+            Contains(await app.Publish(lists, await app.Load(image("lists-row")), 1), "Refused 1 E_UPGRADE_MIGRATE_MISSING: actor Lists: field 'rows' changed its type");
+            Contains(await app.Publish(lists, await app.Load(image("lists-more")), 1), "Refused 1 E_UPGRADE_FIELD_UNSOURCED: actor Lists: new field 'extra'");
+            Same(await app.Publish(lists, "1", 1), "Committed 2", "back");
+            app.Send("x"); await app.Line("one 1 2 3 4 5 -14 +20 -30 +40 -50");
+            await app.Finish();
+        }),
         // The sender still makes pairs, so code for triples must never get one.
         ("the length of a tuple in a message counts", "pair2", async (app, image) =>
         {

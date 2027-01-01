@@ -30,6 +30,10 @@ public static partial class OresStructuredParser
 
         private bool MailStateType(NominalType type) => type.Scalar || type.Enum || type.Targets || IsMailActorReference(type);
 
+        // An array of values that a program of another version can read.
+        private bool StateArrayType(NominalType type) => type.Inverted || type.Array && type.Argument is { } element &&
+            (element == Int || element == Bool || element.Enum && EnumOf(element).Plain);
+
         private void ReadMailMigration(string key)
         {
             int start = index;
@@ -70,10 +74,13 @@ public static partial class OresStructuredParser
         {
             if (!mailMigrations.TryGetValue(actor.Key, out var blocks)) return;
             IReadOnlyList<Field> own = actor.State?.Fields ?? [];
+            Field? array = own.FirstOrDefault(field => StateArrayType(field.Type));
             for (int at = 0; at < blocks.Count; at++)
             {
                 MailMigration block = blocks[at];
                 SwitchScope(sourceByIdentity[block.Unit], block.Start);
+                if (array is not null)
+                    throw Error("STATE", $"{block.Title}: an actor with an array in its state cannot have one yet, and '{array.Name}' is an array");
                 if (SameFields(block.Header, own))
                     throw Error("MIGRATION", block.Title + ": these are the actor's own fields, so there is nothing to migrate");
                 if (blocks.Take(at).Any(known => known.Reverse == block.Reverse && SameFields(known.Header, block.Header)))
