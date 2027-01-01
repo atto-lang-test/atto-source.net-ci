@@ -46,6 +46,19 @@ configures four carriers in each shared and private actor domain (1–256).
 Unset it to use the processor-derived defaults. Root continuations and socket
 readiness use shared carriers in this legacy mode.
 
+An `isolated` general actor does not use those carriers. It has a pool of its
+own with one carrier, which runs its turns and serves its timers, and nothing
+else. The thread is named `own:` and the name of the actor, starts with the actor
+and ends with it. `ATTO_ISOLATED_ACTORS` limits how many may live at once: 64
+by default, 0 to 1024. A spawn past the limit fails with `E_SPAWN_QUOTA`, which
+`trap!` can take. Isolated HTTP actors, and actors whose state is saved by key,
+still share the isolated pool.
+
+When the program gets SIGTERM, waits in `main`, in tasks and in general actors are
+cancelled. Mail that an actor had not begun is dropped, and its `tear_down` runs.
+
+`ci/test-shared-programs.sh` runs programs that the other compilers run too.
+
 The experimental split launcher accepts the complete triple
 `ATTO_CONTROL_CARRIERS=2 ATTO_SHARED_CARRIERS=3 ATTO_ISOLATED_CARRIERS=4`.
 All three counts must be positive integers with a combined maximum of 64.

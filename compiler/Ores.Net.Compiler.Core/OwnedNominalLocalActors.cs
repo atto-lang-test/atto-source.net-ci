@@ -627,6 +627,9 @@ public static partial class OresStructuredParser
             }
             Value operand = Prefix();
             RequireRetainableValue(operand);
+            // `trap! (await f())` and `trap! g(await f())` suspend too.
+            suspending |= method!.Suspend && (operand.Code.Contains("await ", StringComparison.Ordinal) ||
+                operand.Code.Contains(SavedAwaitMark));
             if (operand.Type.Void)
             {
                 string settled = suspending

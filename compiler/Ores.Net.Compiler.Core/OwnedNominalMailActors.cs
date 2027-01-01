@@ -29,6 +29,9 @@ public static partial class OresStructuredParser
         private readonly List<(string Code, string Type, string Kind)[]> savedAwaits = [];
         private readonly HashSet<string> capturedLocals = new(StringComparer.Ordinal);
 
+        // Stands for an `await` until the locals to save around it are known.
+        private const char SavedAwaitMark = '\u0001';
+
         private string SavedAwait(string save, string arguments)
         {
             savedAwaits.Add(scopes.Skip(Math.Max(0, taskCaptureScope)).SelectMany(scope => scope.Values)

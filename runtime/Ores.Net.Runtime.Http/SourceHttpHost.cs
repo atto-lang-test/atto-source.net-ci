@@ -95,7 +95,7 @@ public sealed class SourceHttpEnvironment
         lock (_durableActors) actors = [.. _durableActors];
         foreach (SourceMailActorRef actor in actors) actor.Abandon();
         // How each one ended was reported to the host that saved it.
-        foreach (SourceMailActorRef actor in actors) await Task.WhenAny(actor.GetDone());
+        foreach (SourceMailActorRef actor in actors) await Task.WhenAny(actor.Done);
     }
 
     public static Task RunAsync(Func<Task> main) => RunCoreAsync(main, processIo: false);
@@ -190,6 +190,7 @@ public sealed class SourceHttpEnvironment
                     ControlWorkers = control,
                     SharedWorkers = shared ?? legacy ?? defaults.SharedWorkers,
                     PrivateWorkers = isolated ?? legacy ?? defaults.PrivateWorkers,
+                    OwnPools = ReadCount("ATTO_ISOLATED_ACTORS", 0, ActorDispatcherOptions.MaxOwnPools) ?? defaults.OwnPools,
                     CaptureTopology = receiptPath is not null,
                     SharedReactor = reactor,
                     QueueCapacityPerDomain = durable ? 65_536 : 8192
@@ -314,6 +315,7 @@ public sealed class SourceHttpEnvironment
         {
             context.Cancel = true;
             Volatile.Write(ref terminated, 1);
+            environment._interrupted = true;
             signal.TrySetResult();
         });
         Task mainTask = scheduler.Run(async () =>
@@ -355,7 +357,11 @@ public sealed class SourceHttpEnvironment
                 ? await Task.WhenAny(mainTask, signal.Task, stdout.Completion)
                 : await Task.WhenAny(mainTask, signal.Task, stdout.Completion, stderr.Completion);
             if (outcome != mainTask)
+            {
+                environment._interrupted = true;
                 await environment.StopListenersAsync();
+                environment.EndActorsIfInterrupted();
+            }
         });
         try
         {
@@ -390,16 +396,39 @@ public sealed class SourceHttpEnvironment
         return Volatile.Read(ref terminated) != 0;
     }
 
-    private static int? ReadConfiguredCarriers(string variable)
+    private static int? ReadConfiguredCarriers(string variable) =>
+        ReadCount(variable, 1, ActorDispatcherOptions.MaxWorkersPerDomain);
+
+    private static int? ReadCount(string variable, int minimum, int maximum)
     {
         string? configured = Environment.GetEnvironmentVariable(variable);
         if (configured is null)
             return null;
         if (!int.TryParse(configured, NumberStyles.None, CultureInfo.InvariantCulture, out int count) ||
-            count < 1 || count > ActorDispatcherOptions.MaxWorkersPerDomain)
-            throw new InvalidOperationException($"{variable} must be an integer between 1 and {ActorDispatcherOptions.MaxWorkersPerDomain}");
+            count < minimum || count > maximum)
+            throw new InvalidOperationException($"{variable} must be an integer between {minimum} and {maximum}");
         return count;
     }
+
+    // Set when the program ends because of a signal or a broken output.
+    private volatile bool _interrupted;
+
+    // Actors are interrupted once main has ended, whichever comes last.
+    private bool _endingActors;
+    private void EndActorsIfInterrupted(bool ending = false)
+    {
+        SourceMailActorRef[] actors;
+        lock (_mailActors)
+        {
+            _endingActors |= ending;
+            if (!_endingActors || !_interrupted) return;
+            actors = _mailActors.ToArray();
+        }
+        foreach (SourceMailActorRef actor in actors) actor.Interrupt();
+    }
+
+    internal static Task UntilStopped(Task task) => task.IsCompleted || CurrentEnvironment.Value is null ? task
+        : task.WaitAsync(CurrentSourceCancellation());
 
     private async Task StopListenersAsync()
     {
@@ -607,13 +636,13 @@ public sealed class SourceHttpEnvironment
         {
             if (Volatile.Read(ref environment._stopping) == 0)
             {
-                environment._localActors.RemoveAll(child => environment.RetiredChild(child.GetDone()));
+                environment._localActors.RemoveAll(child => environment.RetiredChild(child.Done));
                 environment._localActors.Add(actor);
                 return actor;
             }
         }
         actor.Stop();
-        await actor.GetDone();
+        await actor.Done;
         throw new OperationCanceledException("Source root stopped during actor admission");
     }
 
@@ -662,7 +691,7 @@ public sealed class SourceHttpEnvironment
         lock (environment._mailActors)
         {
             if (Volatile.Read(ref environment._stopping) != 0) throw new OperationCanceledException("Source root stopped");
-            environment._mailActors.RemoveAll(child => environment.RetiredChild(child.GetDone()));
+            environment._mailActors.RemoveAll(child => environment.RetiredChild(child.Done));
             try
             {
                 long id = ++environment._nextMailActor;
@@ -826,6 +855,7 @@ public sealed class SourceHttpEnvironment
         foreach (SourceStageActorRef stage in stages) stage.Stop();
         foreach (SourceLocalActorRef actor in actors) actor.Stop();
         await RetireDurableActorsAsync();
+        EndActorsIfInterrupted(ending: true);
         try
         {
             // Reverse registration order: a child ends before the actor that
@@ -833,10 +863,10 @@ public sealed class SourceHttpEnvironment
             foreach (SourceMailActorRef actor in mailActors.Reverse())
             {
                 actor.Stop();
-                await Task.WhenAny(actor.GetDone());
+                await Task.WhenAny(actor.Done);
             }
-            await Task.WhenAll(actors.Select(actor => actor.GetDone()).Concat(stages.Select(stage => stage.GetDone()))
-                .Concat(mailActors.Select(actor => actor.GetDone())));
+            await Task.WhenAll(actors.Select(actor => actor.Done).Concat(stages.Select(stage => stage.GetDone()))
+                .Concat(mailActors.Select(actor => actor.Done)));
         }
         finally
         {
@@ -880,7 +910,7 @@ public sealed class SourceHttpEnvironment
         cancellation.ThrowIfCancellationRequested();
         var completion = new TaskCompletionSource<SocketReadiness>(TaskCreationOptions.RunContinuationsAsynchronously);
         var reactor = TaskScheduler.Current is SourceStageActorRef.OperationScheduler helper
-            ? helper.TimerReactor : environment._reactor;
+            ? helper.TimerReactor : SourceMailActorRef.Current?.OwnTimerReactor ?? environment._reactor;
         var timer = reactor.TryTimer(TimeSpan.FromMilliseconds(milliseconds),
             state => completion.TrySetResult(state)) ??
             throw GuestResults.Throw(new GuestError("ResourceLimitError", "Source timer admission exhausted"));

@@ -1158,6 +1158,8 @@ public static partial class OresStructuredParser
                             else if (IsLocalActorDeclaration()) ReadLocalActor(isPublic);
                             else ReadHttpActor();
                         }
+                        else if (Current.Text == "untrusted" && tokens[index + 1].Text == "actor")
+                            throw Error("ACTOR", "an untrusted actor runs only inside a tenant VM");
                         else if (Current.Text == "state" && tokens[index + 1].Text == "on") { index++; ReadAttachedActorState(); }
                         else if (Take("interface")) ReadInterface(isPublic);
                         else if (Take("inverted")) ReadInverted(isPublic);

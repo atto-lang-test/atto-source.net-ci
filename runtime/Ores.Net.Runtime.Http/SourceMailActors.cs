@@ -172,6 +172,9 @@ public sealed class SourceMailActorRef
     // the physical mailbox, where an upgrade cannot look at them.
     private int _queuedInts, _queuedBools;
     private bool _stopping, _stopPosted, _ended, _dropped;
+    // The program was told to stop.
+    private volatile bool _interrupted;
+    private CancellationTokenSource? _tearing;
     // The code this actor runs, and how often it was switched. An upgrade that
     // waits holds new receives back until the suspended ones have finished.
     private SourceActorVersion? _version;
@@ -218,6 +221,7 @@ public sealed class SourceMailActorRef
 
     // The actor whose turn this carrier is running right now, if any.
     internal static SourceMailActorRef? Running => Frame.Active?.Owner;
+    internal SocketReadinessReactor? OwnTimerReactor => _runtime.OwnTimerReactor(_actor);
     internal ActorContext FrameTurn => Frame.Active is { } frame && frame.Owner == this ? frame.Turn
         : throw new InvalidOperationException("Saved frame belongs to another actor turn");
 
@@ -293,8 +297,10 @@ public sealed class SourceMailActorRef
             mailboxCapacity == 0 ? DataCapacity : Math.Min(DataCapacity, mailboxCapacity), quiescence, report, enter, factory, version) { Id = id, Workers = workers, Type = type, _key = key };
         // The DATA bound is enforced here. The runtime mailbox stays wider so
         // full DATA can never refuse a resumption or a stop.
-        actor._actor = nested ? runtime.SpawnFromTurn(workers, kind, actor.Dispatch)
-            : workers is not null ? runtime.SpawnUnderWorkers(workers, kind, actor.Dispatch)
+        string? own = kind == ActorKind.Private ? name : null;
+        actor._actor = nested ? runtime.SpawnFromTurn(workers, kind, actor.Dispatch, own)
+            : workers is not null ? runtime.SpawnUnderWorkers(workers, kind, actor.Dispatch, ownPool: own)
+            : own is not null ? runtime.SpawnInOwnPool(kind, own, actor.Dispatch)
             : runtime.Spawn(kind, actor.Dispatch);
         Task retirement = runtime.ObserveTermination(actor._actor);
         _ = scheduler.Run(() => actor.ObserveRetirementAsync(retirement));
@@ -423,8 +429,11 @@ public sealed class SourceMailActorRef
 
     private const int MaximumOutputs = 4096;
 
-    public Task GetReady() => _ready.Task;
-    public Task GetDone() => _done.Task;
+    /// <summary>What source code awaits. It stops waiting when its task or the program is stopped.</summary>
+    public Task GetReady() => SourceHttpEnvironment.UntilStopped(_ready.Task);
+    public Task GetDone() => SourceHttpEnvironment.UntilStopped(_done.Task);
+    internal Task Ready => _ready.Task;
+    internal Task Done => _done.Task;
 
     public SourceOperation<SourceSendAck, SourceSendError> Send<T>(T message) where T : notnull => Admit(message);
 
@@ -570,6 +579,44 @@ public sealed class SourceMailActorRef
         }
     }
 
+    /// <summary>Ends the actor because the program was told to stop: waits are
+    /// cancelled, mail it has not begun is dropped, and then tear_down runs.</summary>
+    internal void Interrupt()
+    {
+        lock (_gate)
+        {
+            if (_interrupted || _ended) return;
+            _interrupted = _stopping = true;
+            if (_outstanding == 0) PostStopLocked();
+            else
+            {
+                try { _runtime.PostHostMessage(_actor, [(byte)Token.Pump]); }
+                catch (InvalidOperationException) { } // its next turn sees it
+            }
+        }
+        _ending.Cancel();
+    }
+
+    private void Drop(object payload)
+    {
+        lock (_gate) LeaveQueueLocked(payload switch { long => Token.Int, bool => Token.Bool, _ => Token.Object }, payload);
+        (payload as SourceQueuedMessage)?.Free();
+        Settle(1);
+    }
+
+    // What the cancelled code did while it cleaned up counts.
+    private void EndInterrupted(ActorContext context, Frame frame)
+    {
+        frame.Retired = true;
+        frame.InTurn(context, static mail => mail.DropSaved());
+        if (_holder == frame) _holder = null;
+        CommitTurn();
+        if (frame.Completed is not null) { End(context); return; }
+        _live.Remove(frame);
+        Settle(1);
+        SchedulePump();
+    }
+
     private void PostStopLocked()
     {
         if (_stopPosted) return;
@@ -615,7 +662,8 @@ public sealed class SourceMailActorRef
             };
         }
         if (payload is null) throw new InvalidOperationException("Actor mail lost its payload");
-        if (!CanBegin || _deferred.Count != 0 || _heldResumes.Count != 0) _deferred.Enqueue((sequence, payload));
+        if (_interrupted) Drop(payload);
+        else if (!CanBegin || _deferred.Count != 0 || _heldResumes.Count != 0) _deferred.Enqueue((sequence, payload));
         else Begin(context, sequence, payload);
     }
 
@@ -807,6 +855,7 @@ public sealed class SourceMailActorRef
 
     private void Start(ActorContext context)
     {
+        if (_interrupted) { End(context); return; }
         var start = new SourceLocalActorContext(context) { Stored = _stored, Restarted = _restarted };
         _stored = null;
         BeginExclusive(context, start, async () => _behavior = await _factory!(start), Started);
@@ -854,7 +903,8 @@ public sealed class SourceMailActorRef
     private void Begin(ActorContext context, Frame frame, Func<Task> body)
     {
         CancellationToken prior = SourceHttpEnvironment.TaskCancellation.Value;
-        SourceHttpEnvironment.TaskCancellation.Value = _ending.Token;
+        // Only tear_down still begins after an interrupt, and it may wait.
+        SourceHttpEnvironment.TaskCancellation.Value = (_interrupted ? _tearing ??= new() : _ending).Token;
         try { frame.Entry = new Task(() => frame.Body = _enter(body), CancellationToken.None, TaskCreationOptions.DenyChildAttach); }
         finally { SourceHttpEnvironment.TaskCancellation.Value = prior; }
         Run(context, frame, frame.Entry);
@@ -869,6 +919,7 @@ public sealed class SourceMailActorRef
         if (outcome.IsFaulted || outcome.IsCanceled)
         {
             Exception failure = outcome.Exception?.InnerException ?? new OperationCanceledException("actor turn was cancelled");
+            if (_interrupted && failure is OperationCanceledException) { EndInterrupted(context, frame); return; }
             if (frame.Completed is null) Fail(context, failure);
             else FailHook(context, frame, failure);
             return;
@@ -923,7 +974,7 @@ public sealed class SourceMailActorRef
             catch (InvalidOperationException) { _upgradePosted = false; }
         }
         if (_ended || _pumpPosted || _holder is not null ||
-            _heldResumes.Count == 0 && (_deferred.Count == 0 || !CanBegin)) return;
+            _heldResumes.Count == 0 && (_deferred.Count == 0 || !CanBegin && !_interrupted)) return;
         _pumpPosted = true;
         try { _runtime.PostHostMessage(_actor, [(byte)Token.Pump]); }
         catch (InvalidOperationException) { _pumpPosted = false; }
@@ -934,6 +985,7 @@ public sealed class SourceMailActorRef
         _pumpPosted = false;
         if (_ended || _holder is not null) return;
         if (_heldResumes.TryDequeue(out var held)) Run(context, held.Scheduler, held.Task);
+        else if (_interrupted) while (_deferred.TryDequeue(out var unread)) Drop(unread.Payload);
         else if (CanBegin && _deferred.TryDequeue(out var next)) Begin(context, next.Sequence, next.Payload);
         SchedulePump();
     }
@@ -976,7 +1028,7 @@ public sealed class SourceMailActorRef
         _live.Clear();
         _heldResumes.Clear();
         _holder = null;
-        if (_failures.Count > MaximumRestarts)
+        if (_failures.Count > MaximumRestarts || _interrupted)
         {
             _failure = failure;
             _report("actor " + _name + " ended after a failure: " + failure.Message);
