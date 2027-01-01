@@ -38,7 +38,7 @@ internal static class ActorScalarSourceTests
         }
 
         var refused = Directory.GetFiles(Path.Combine(Root, "refused"), "*.atto");
-        Require(refused.Length == 18, $"{refused.Length} refused files");
+        Require(refused.Length == 19, $"{refused.Length} refused files");
         foreach (var file in refused)
         {
             var source = File.ReadAllText(file);

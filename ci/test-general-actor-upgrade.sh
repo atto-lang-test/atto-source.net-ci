@@ -68,6 +68,15 @@ start level1 counter "s/^define actor Counter/$level\n&/" "s/$label/let Level le
 start level-inplace counter "s/^define actor Counter/define enum Level { Low, Mid, High { size: int } }\n&/" "s/$label/let Level level = Level.Low;/" 's/val label = .*/val level = self.handle_state(critical-read |s| -> s.level);/' 's/+ label +/+ (match level over on Level.Low -> "low", on Level.Mid -> "mid", on Level.High { size } -> "high" + to_string(size) end) +/'
 # The old enum stays as it was, and the block converts to a new one.
 start level2 counter "s/^define actor Counter/$level\ndefine enum Height { Flat, Peak { size: int, rest: int } }\n&/" "s/$label/let Height height = Height.Flat;/" 's/  init(int first)/  upgrade from (int count, Level level) as |old, s| -> { s.height = match old.level over on Level.Low -> Height.Flat, on Level.High { size } -> Height.Peak { size: size, rest: 0 } end; }\n&/' 's/val label = .*/val height = self.handle_state(critical-read |s| -> s.height);/' 's/"one " + label +/"two " + (match height over on Height.Flat -> "flat", on Height.Peak { size, rest } -> "peak" + to_string(size) + "\/" + to_string(rest) end) +/'
+# An enum that holds an ActorRef: the same one, another one, and one that names another actor.
+start mesh1 mesh
+start mesh2 mesh 's/hub1/hub2/g; s/log1/log2/'
+peer='on Link.Nobody -> Route.Nowhere, on Link.Peer { to, name } -> Route.Direct { urgent: false, to: to, name: name }'
+back='on Route.Nowhere -> Link.Nobody, on Route.Direct { urgent, to, name } -> Link.Peer { to: to, name: name }'
+start mesh-route mesh 's/hub1/hub3/g' 's/^define enum Order/define enum Route { Nowhere, Direct { urgent: bool, to: ActorRef<Log>, name: String } }\n&/' \
+  "s/  let Link link = Link.Nobody;/  let Route route = Route.Nowhere;\n  upgrade from (Link link) as |old, s| -> { s.route = match old.link over $peer end; }\n  downgrade to (Link link) as |cur, s| -> { s.link = match cur.route over $back end; }/" \
+  's/set s\.link <- Link\.Peer { to/set s.route <- Route.Direct { urgent: true, to/; s/s\.link)/s.route)/; s/on Nobody/on Nowhere/; s/on Peer { to, name }/on Direct { urgent, to, name }/; s/name + " " + text/name + (urgent ? "! " : " ") + text/'
+start mesh-journal mesh 's/Log/Journal/g'
 # For atto-deploy: eight workers, and another type with no actor yet.
 start crew crew
 start crew-v2 crew 's/"v1 /"v2 /'
