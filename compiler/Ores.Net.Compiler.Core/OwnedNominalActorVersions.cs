@@ -303,6 +303,15 @@ public static partial class OresStructuredParser
         private string Definition(NominalType type, int nested = 0)
         {
             if (nested > MaxDepth) throw Error("LIMIT", "type definition nesting");
+            string text = DefinitionText(type, nested);
+            // The innermost types are written first, so this stops layers that
+            // name each other twice before they double many times.
+            return text.Length <= MaximumDefinition ? text : throw Error("LIMIT", "type definition length");
+        }
+
+        private const int MaximumDefinition = 65_536;
+        private string DefinitionText(NominalType type, int nested)
+        {
             string Inner(NominalType inner) => Definition(inner, nested + 1);
             if (type.Enum)
             {
