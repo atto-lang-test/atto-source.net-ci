@@ -8,8 +8,9 @@ public static partial class OresStructuredParser
 
         private Value ReadImmediateChannelWrite()
         {
-            if (inStateGuard || HasActiveLocalLoans || HasCallLoans)
-                throw Error("EFFECT", "immediate channel admission requires an execution context without active loans");
+            // It does not wait, so a loan in the code around it stays valid.
+            if (inStateGuard)
+                throw Error("EFFECT", "immediate channel admission cannot run under a state guard");
             Value channel = Prefix();
             if (!channel.Type.Channel) throw Error("TYPE", "try writech requires a typed channel");
             EnsureReadable(channel);
@@ -24,8 +25,8 @@ public static partial class OresStructuredParser
 
         private Value ReadImmediateChannelRead()
         {
-            if (inStateGuard || HasActiveLocalLoans || HasCallLoans)
-                throw Error("EFFECT", "immediate channel read requires an execution context without active loans");
+            if (inStateGuard)
+                throw Error("EFFECT", "immediate channel read cannot run under a state guard");
             Value channel = Prefix();
             if (!channel.Type.Channel) throw Error("TYPE", "try readch requires a typed channel");
             EnsureReadable(channel);
@@ -40,8 +41,8 @@ public static partial class OresStructuredParser
             bool write = Take("writech");
             if (!write) Expect("readch");
             borrowObserver?.Unavailable("pending channel operation requires its typed receipt");
-            if (method!.ActorKey is not null || inStateGuard || HasActiveLocalLoans || HasCallLoans)
-                throw Error("EFFECT", "a pending channel operation requires a function or task without active loans");
+            if (method!.ActorKey is not null || inStateGuard)
+                throw Error("EFFECT", "a pending channel operation requires a function or a task");
             Value channel = Prefix();
             if (!channel.Type.Channel) throw Error("TYPE", "nb readch and nb writech require a typed channel");
             EnsureReadable(channel);
