@@ -22,6 +22,7 @@ internal static class GeneralActorMigrationBlockTests
           receive(ActorMail<String> mail): void using state.read, state.write { return; }
         end
         fnc helper(int value) -> int { return value; }
+        fnc same<T>(T value): T { return value; }
         pub susp fnc main(): int { return 0; }
         """;
 
@@ -113,7 +114,9 @@ internal static class GeneralActorMigrationBlockTests
             (Full, "s.total = self.total;", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = old;", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = old.count |> helper();", "E_UPGRADE_MIGRATE_IMPURE"),
-            (Full, "s.total = (helper)(old.count);", "NET_NOMINAL"),
+            (Full, "s.total = (helper)(old.count);", "E_UPGRADE_MIGRATE_IMPURE"),
+            (Full, "s.total = same<int>(old.count);", "E_UPGRADE_MIGRATE_IMPURE"),
+            (Full, "s.total = (|int x| -> x)(old.count);", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "process.stdout.write(\"x\");", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = old.count; return;", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = old.label; drop! old.count;", "NET_NOMINAL_TYPE"),
