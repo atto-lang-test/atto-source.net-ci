@@ -365,7 +365,12 @@ public static partial class OresStructuredParser
             EmitCellsText(type);
         }
 
-        private static bool Matchable(NominalType type) => type.Enum || type == Int || type == Bool;
+        private static bool Matchable(NominalType type) => type.Enum || type == Int || type == Bool || CopyableSum(type);
+
+        // An Option or Result that holds only copyable values can be matched
+        // without taking it, so a borrowed one can be matched too.
+        private static bool CopyableSum(NominalType type) => (type.Option || type.Result) &&
+            type.Argument!.Copy && (type.Error is null || type.Error.Copy);
 
         private Value EnumCaseMember(Value receiver, string member)
         {
@@ -399,8 +404,25 @@ public static partial class OresStructuredParser
             }
             if (Take("_"))
             {
-                if (type.Enum ? coverage.Seen.Count == EnumOf(type).Variants.Count : type == Bool && coverage.Seen.Count == 2)
+                if (type.Enum ? coverage.Seen.Count == EnumOf(type).Variants.Count : type != Int && coverage.Seen.Count == 2)
                     throw Error("MATCH", "the arm `on _` can never run");
+            }
+            else if (type.Option || type.Result)
+            {
+                (string Case, string Test, string Read, NominalType? Payload)[] cases = type.Option
+                    ? [("Some", "IsSome", "Peek", type.Argument), ("None", "IsNone", "", null)]
+                    : [("Ok", "IsOk", "Peek", type.Argument), ("Err", "IsErr", "PeekErr", type.Error)];
+                int at = Array.FindIndex(cases, known => known.Case == Current.Text);
+                if (at < 0) throw Error("TYPE", "pattern does not match " + DescribeType(type));
+                index++;
+                covered = cases[at].Case;
+                tests.Add($"{subject}.{cases[at].Test}()");
+                if (Take("("))
+                {
+                    if (cases[at].Payload is not { } payload) throw Error("MATCH", "None has no value to bind");
+                    if (!Take("_")) tests.Add(Capture(payload, Name(), $"{subject}.{cases[at].Read}()"));
+                    Expect(")");
+                }
             }
             else if (!type.Enum)
             {
@@ -468,7 +490,7 @@ public static partial class OresStructuredParser
         private void RequireExhaustive(NominalType type, MatchCoverage coverage)
         {
             if (!coverage.Default && !(type.Enum && coverage.Seen.Count == EnumOf(type).Variants.Count ||
-                type == Bool && coverage.Seen.Count == 2))
+                !type.Enum && type != Int && coverage.Seen.Count == 2))
                 throw Error("EXHAUSTIVE", "match must cover every value or end with `on _`");
         }
 
@@ -476,6 +498,7 @@ public static partial class OresStructuredParser
 
         private bool ReadEnumMatch(Value subject, int indentation)
         {
+            EnsureReadable(subject);
             Expect("over");
             borrowObserver?.Unavailable("match ownership requires its typed arm graph");
             string local = "__match_" + nextBinding++;
@@ -521,7 +544,8 @@ public static partial class OresStructuredParser
             NominalType? result = expectedExpression;
             if (Take("<")) { result = ReadType(); Expect(">"); }
             Value subject = Expression();
-            if (!Matchable(subject.Type)) throw Error("MATCH", "a match expression reads an int, a bool or an enum");
+            EnsureReadable(subject);
+            if (!Matchable(subject.Type)) throw Error("MATCH", "a match expression reads an int, a bool, an enum, or an Option or Result of copyable values");
             Expect("over");
             string local = "__match_" + nextBinding++;
             var before = LiveBindings();

@@ -1420,7 +1420,7 @@ public static partial class OresStructuredParser
             else if (ch == '\u2022') index++;
             else if (attachedStructTarget && ch == '<' && index + 1 < source.Length && source[index + 1] == '-') index += 2;
             else if (ownedNominal && index + 1 < source.Length && source.Substring(index, 2) is "++" or "--") index += 2;
-            else if (ch == '~')
+            else if (ch == '~' && !(ownedNominal && source[(index + 1)..].TrimStart() is not (['{' or '[', ..] or [])))
                 throw new FormatException(
                     $"TILDE_AGGREGATE_BACKEND_UNSUPPORTED: typed Map/Record literals require a checked AST, key domains, ownership, transactional constructor and NativeAOT layout at offset {offset}");
             else if (ch == '%')
