@@ -43,6 +43,7 @@ if [[ $part == host || $part == native ]]; then
     build=(publish "${options[@]}" -r "$rid")
   fi
   # Once for the parts that all programs share.
+  dotnet build "$root/runtime/Ores.Net.Runtime" "${options[@]}" -o "$work/runtime" >&2
   dotnet "${build[@]}" "$probe" -o "$work/shared" >&2
   cat >"$work/host.sh" <<SH
 #!/usr/bin/env bash
@@ -52,8 +53,8 @@ out="\$2.d"
 mkdir "\$out"
 dotnet "$ORESNET" emit-event-sourced-actor-v1 "\$1" --out "\$out/Actor.g.cs"
 name="\$(sed -n 's/^public static unsafe class //p' "\$out/Actor.g.cs")"
-dotnet ${build[@]} --no-restore --no-dependencies "$probe" -p:ActorSource="\$out/Actor.g.cs" -p:ActorName="\$name" \
-  -p:ActorObjects="\$out/obj/" -o "\$out/bin" >&2
+dotnet ${build[@]} --no-restore "$probe" -p:ActorDirectory="\$out" -p:ActorName="\$name" \
+  -p:RuntimeLibrary="$work/runtime/Ores.Net.Runtime.dll" -o "\$out/bin" >&2
 cp "$work/library"/* "\$out/bin/"
 ln -s "\$out/bin/Ores.Net.EventSourcedProbe" "\$2"
 SH
