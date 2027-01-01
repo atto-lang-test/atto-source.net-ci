@@ -60,6 +60,39 @@ actors that the other versions can read only through its `downgrade to` block,
 which happens after a rollout was taken back. Call `ConvertIdle` and try again.
 The sink cannot call either method.
 
+## With atto deploy
+
+`AttoDurableDeployTargetV1` lets an operator do all of this with
+[`atto-deploy`](https://github.com/atto-lang/atto-deploy.rs) while the actors run:
+
+```csharp
+var target = new AttoDurableDeployTargetV1(table, nodes, (path, sha256) => ActorImageV1.LoadAsync(path, sha256),
+    open: code => [NewNode(code)], close: node => EndNode(node));
+endpoint.TryAdd("orders", "Order", target);   // before endpoint.Start()
+```
+
+```sh
+atto-deploy stage  --cohort orders --image order-v2.so --sha256 "$DIGEST"
+atto-deploy canary --cohort orders --steps 1,10,50,100 --samples 500 --step-timeout 120
+```
+
+- The members of the cohort are the shards, and a key never changes its shard. So
+  all of a key's messages run on one version at a time, and `--key-argument` does
+  not apply.
+- `stage` runs the check described above, also for the messages that wait. A
+  version that would stop an actor, or from which the actors could not come back,
+  is refused with the reason.
+- A shard moves once its running message is saved. Taking the version back does not
+  wait: what was running there runs again on the old version.
+- After an abort or a rollback, state that the new version saved is converted back,
+  a few actors at a time. Then its image is unloaded. If that cannot finish,
+  `Problem` says why, and it is tried again every 30 seconds.
+
+**A restarted process runs the version it was built with.** A promoted version is
+not stored. Before the next restart, build it into the program, or pass it as
+`newer` if it has a `downgrade to` block. Otherwise the actors that it saved stop,
+with their data unchanged.
+
 ## One file, both backends
 
 A key can move between a Java and a .NET owner through a shared file, if both run

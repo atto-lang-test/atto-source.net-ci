@@ -12,7 +12,7 @@ using Resume = Ores.Net.Runtime.Deploy.AttoDurableResumeV1;
 /// v1.atto, compiled. It replies total * 1000 + count * 10 + 7, so a message
 /// that was lost, repeated or reordered shows in the replies.
 /// </summary>
-internal static class AttoDurableKeyedActorsChecks
+internal static partial class AttoDurableKeyedActorsChecks
 {
     public const string ChildFlag = "--durable-keyed-actors-child";
     private static readonly ActorCodeGenerationV1 Counter = Counter_M1.Generation;
@@ -39,7 +39,7 @@ internal static class AttoDurableKeyedActorsChecks
     /// <summary>Fails or watches chosen calls of the real store.</summary>
     private sealed class Faults(IAttoDurableActorStoreV1 real) : IAttoDurableActorStoreV1
     {
-        public bool BeforeCommit, AfterCommit, Acknowledging;
+        public bool BeforeCommit, AfterCommit, Acknowledging, Reading;
         public int Commits;
 
         private static void Fail(ref bool armed, string how)
@@ -67,7 +67,11 @@ internal static class AttoDurableKeyedActorsChecks
             Fail(ref BeforeCommit, "disk full");
             real.Convert(a, epoch, next, from);
         }
-        public IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string t, string d, string a) => real.SavedStates(t, d, a);
+        public IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string t, string d, string a)
+        {
+            Fail(ref Reading, "cannot read");
+            return real.SavedStates(t, d, a);
+        }
         public IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string t, string d, string a) => real.WaitingMessages(t, d, a);
         public void Acknowledge(AttoDurableAddressV1 a, long epoch, string outputId)
         {
@@ -83,6 +87,8 @@ internal static class AttoDurableKeyedActorsChecks
         private readonly AttoSqliteActorStoreV1 _sqlite;
         private readonly List<(OresVmHost Host, OresVmHost.IsolateHandle Isolate)> _nodes = new();
         public readonly Faults Store;
+        /// <summary>At first.</summary>
+        public readonly AttoShardNodeV1[] Nodes;
         public readonly AttoDurableKeyedActorsV1 Table;
         public readonly List<(string Key, string Output)> Out = new();
         public Action<string, string>? OnOutput;
@@ -93,8 +99,8 @@ internal static class AttoDurableKeyedActorsChecks
             _shards = shards;
             _sqlite = new(file);
             Store = new(_sqlite);
-            Table = new(Store, "tenant", "test", "Counter", shards, new[] { "a", "b" }.Select(name =>
-                Node(name, (name == "b" ? codeOfB : null) ?? code ?? Counter)).ToArray(), (key, id, value) => {
+            Nodes = new[] { "a", "b" }.Select(name => Node(name, (name == "b" ? codeOfB : null) ?? code ?? Counter)).ToArray();
+            Table = new(Store, "tenant", "test", "Counter", shards, Nodes, (key, id, value) => {
                 lock (Out) Out.Add((key, $"{id}={value}"));
                 OnOutput?.Invoke(key, id);
             }, deadline, newer);
@@ -489,7 +495,7 @@ internal static class AttoDurableKeyedActorsChecks
         h.RunAll();
         h.Table.Move(shard, "a", 2);
         Equal(Removed, h.Table.RemoveNode("c"), "d has the same version");
-        Equal(new(Durable.Busy, "1 saved actors still need its downgrade block"), h.Table.RemoveNode("d"), "the last with the block");
+        Equal(new(Durable.Busy, "1 saved actors still need its downgrade block", 1), h.Table.RemoveNode("d"), "the last with the block");
         Equal(1, h.Table.ConvertIdle(null, 10).Converted, "converted back");
         Equal(Removed, h.Table.RemoveNode("d"), "not needed any more");
         h.Table.Tell("k", "m3", 1);
@@ -549,6 +555,264 @@ internal static class AttoDurableKeyedActorsChecks
         h.RunAll();
         Equal(told, h.Out.Count, "every message ran once");
         Require(removed >= 20, $"removed while shards moved: {removed}");
+    }
+
+    /// <summary>A table with the target that atto-deploy talks to. An image's path is the key of <see cref="Images"/>.</summary>
+    private sealed class Deployed : IDisposable
+    {
+        public readonly Host H;
+        public readonly AttoDurableDeployTargetV1 Target;
+        public readonly List<string> Closed = new();
+        public readonly Dictionary<string, ActorCodeGenerationV1> Images = new() {
+            ["same"] = Counter, ["v2"] = Counter_M2.Generation, ["one-way"] = Counter_M3.Generation };
+        private int _opened;
+
+        public Deployed(Host h)
+        {
+            H = h;
+            Target = new(h.Table, h.Nodes.ToArray(), (path, _) => Task.FromResult(Images[path]),
+                code => Enumerable.Range(0, 2).Select(_ => h.Node("new" + _opened++, code)).ToArray(), node => Closed.Add(node.Name));
+        }
+
+        public AttoDeployOutcomeV1 Do(AttoDeployChangeV1 change) => Target.Run(change, Target.State().Epoch);
+        public object Load(string name) => Target.LoadAsync(name, "").GetAwaiter().GetResult();
+        public AttoDeployOutcomeV1 Stage(string name) => Do(new AttoDeployChangeV1.Stage(Load(name)));
+        public AttoDeployOutcomeV1 Traffic(int bps) => Do(new AttoDeployChangeV1.SetTraffic(bps));
+        public int New() => Enumerable.Range(0, H.Table.ShardCount).Count(s => H.Table.Placement(s).Owner.StartsWith("new", StringComparison.Ordinal));
+        /// <summary>Tick until nothing is left to do.</summary>
+        public void Settle(long from = 0)
+        {
+            for (var i = 0; Target.Tick(from + i); i++) {
+                Require(i < 2000, "settles: " + Target.Problem);
+                Thread.Sleep(1);
+            }
+        }
+        public void Dispose() => H.Dispose();
+    }
+
+    private static void AnOperatorChangesTheVersionByHand()
+    {
+        using var d = new Deployed(new Host(NewFile(), shards: 8));
+        var (h, target) = (d.H, d.Target);
+        var keys = AKeyPerShard(h);
+        foreach (var key in keys) h.Table.Tell(key, "m1", 4);
+        h.RunAll();
+        Equal(new(1, 0, null, null, 8, 0, 0, 0, null), target.State(), "at first");
+        Equal(AttoDeployRouteV1.NoCandidate, d.Traffic(100).Status, "nothing is staged");
+        Equal(AttoDeployRouteV1.NoCandidate, d.Do(new AttoDeployChangeV1.Promote()).Status, "nothing to promote");
+        Equal(AttoDeployRouteV1.NoCandidate, d.Do(new AttoDeployChangeV1.Abort()).Status, "nothing to abort");
+
+        var oneWay = d.Stage("one-way");
+        Equal(AttoDeployRouteV1.Incompatible, oneWay.Status, "no way back");
+        Require(oneWay.Reason!.Contains("which run different versions"), oneWay.Reason);
+        Require(d.Closed.SequenceEqual(["new0", "new1"]), "its nodes are closed");
+
+        var v2 = d.Load("v2");
+        Equal(new(AttoDeployRouteV1.Ok), d.Do(new AttoDeployChangeV1.Stage(v2)), "stage");
+        Equal(AttoDeployRouteV1.Busy, d.Stage("v2").Status, "one at a time");
+        Equal(new(1, 0, null, v2, 8, 0, 0, 0, null), target.State(), "staged, and the epoch stays");
+        Equal(AttoDeployRouteV1.StaleEpoch, target.Run(new AttoDeployChangeV1.SetTraffic(100), 7).Status, "another epoch");
+        Equal(new(AttoDeployRouteV1.Ok, 1), d.Traffic(1), "at least one shard");
+        Equal(new(AttoDeployRouteV1.Ok, 3), d.Traffic(5000), "half");
+        Equal(new(3, 5000, null, v2, 4, 4, 0, 0, null), target.State(), "half of the shards");
+        Equal(4, d.New(), "have moved");
+        foreach (var key in keys) h.Table.Tell(key, "m2", 2);
+        h.RunAll();
+        for (var shard = 0; shard < 8; shard++) Equal(shard < 4 ? "m2/0=6024" : "m2/0=6027", h.Of(keys[shard])[^1], "version of shard " + shard);
+        Equal(AttoDeployRouteV1.Busy, d.Do(new AttoDeployChangeV1.Promote()).Status, "not all of them");
+        Equal(AttoDeployRouteV1.Busy, d.Do(new AttoDeployChangeV1.Abort()).Status, "abort with traffic");
+
+        // Back, and the image can be unloaded once what it saved is converted.
+        Equal(new(AttoDeployRouteV1.Ok, 0, 4), d.Traffic(0), "rollback");
+        Equal(0, d.New(), "at once");
+        Equal(new(AttoDeployRouteV1.Ok), d.Do(new AttoDeployChangeV1.Abort()), "abort");
+        Require(!target.Retire(v2), "its code is still needed");
+        d.Settle();
+        Require(target.Retire(v2), "and now it is not");
+        Require(d.Closed.SequenceEqual(["new0", "new1", "new2", "new3"]), "closed: " + string.Join(' ', d.Closed));
+        Equal(1, h.Table.Check(Counter).States.Count, "everything is the old version's again");
+        foreach (var key in keys) h.Table.Tell(key, "m3", 1);
+        h.RunAll();
+        Equal("m3/0=7035", h.Of(keys[0])[^1], "went there and back");
+        Equal("m3/0=7037", h.Of(keys[7])[^1], "never left");
+
+        v2 = d.Load("v2");
+        d.Do(new AttoDeployChangeV1.Stage(v2));
+        d.Traffic(10_000);
+        Equal(new(AttoDeployRouteV1.Ok), d.Do(new AttoDeployChangeV1.Promote()), "promote");
+        d.Settle();
+        Equal(new(target.State().Epoch, 0, v2, null, 8, 0, 0, 0, null), target.State(), "promoted");
+        Require(d.Closed[^2..].SequenceEqual(["a", "b"]) && h.Table.Nodes.Count == 2, "the old nodes are gone");
+        h.Table.Tell(keys[7], "m4", 1);
+        h.RunAll();
+        Equal(KeyOk, h.Table.KeyStatus(keys[7]).Reason, "goes on");
+    }
+
+    private const string KeyOk = "";
+
+    /// <summary>A version that would stop on something in storage is refused before it gets a shard.</summary>
+    private static void AVersionThatWouldStopSavedActorsIsNotStaged()
+    {
+        using var d = new Deployed(new Host(NewFile(), shards: 4));
+        d.H.Table.Tell("k", "m1", 4);
+        d.Images["text"] = Counter with { StateDescriptor = Counter.StateDescriptor.Replace("total", "sum"),
+            LayoutIdentity = ActorCodeRouteV1.LayoutIdentityOf(Counter.StateDescriptor.Replace("total", "sum"), Counter.Fields)! };
+        var refused = d.Stage("text");
+        Equal(AttoDeployRouteV1.Incompatible, refused.Status, "another schema");
+        Require(refused.Reason!.StartsWith("1 saved actors would stop: ", StringComparison.Ordinal), refused.Reason);
+        Equal(0, d.Closed.Count, "no node was made");
+        d.Images["type"] = Counter with { StateDescriptor = Counter.StateDescriptor.Replace("|Counter|", "|Other|") };
+        Equal(AttoDeployRouteV1.Incompatible, d.Stage("type").Status, "another actor");
+        Equal(new(AttoDeployRouteV1.Ok), d.Stage("same"), "and then a good one");
+    }
+
+    private static void ABusyShardMovesLaterAndGoesBackAtOnce()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var hang = new StrongBoxBool { Value = true };
+        using var d = new Deployed(new Host(NewFile(), Hanging(entered, release, hang), shards: 1));
+        var h = d.H;
+        h.Table.Tell("k", "m1", 1);
+        var stuck = Task.Run(() => h.Table.DispatchNext(0));
+        Require(entered.Wait(30_000), "running");
+        var clock = Stopwatch.StartNew();
+        d.Stage("same");
+        Equal(AttoDeployRouteV1.Ok, d.Traffic(10_000).Status, "started");
+        Require(clock.ElapsedMilliseconds < 5_000, "a carrier is not blocked: " + clock.Elapsed);
+        Equal((0, 1), (d.New(), d.Target.State().CandidateUnhealthy), "not there yet");
+        Equal(AttoDeployRouteV1.Busy, d.Do(new AttoDeployChangeV1.Promote()).Status, "not yet");
+        h.Table.Tell("k", "next", 1);
+        Volatile.Write(ref hang.Value, false);
+        Require(d.Target.Tick(1), "has more to do");
+        clock.Restart();
+        release.Set();
+        stuck.GetAwaiter().GetResult();
+        var held = h.Table.DispatchNext(0).Status;
+        // Otherwise a shard that always has a message might never move. It lasts a second.
+        Require(held == Durable.Busy || clock.ElapsedMilliseconds > 900, "no message starts before the move");
+        for (var i = 2; d.New() == 0; i++) { Require(i < 2000, "moves"); d.Target.Tick(i); Thread.Sleep(1); }
+        Equal(AttoDeployRouteV1.Ok, d.Do(new AttoDeployChangeV1.Promote()).Status, "promote");
+        d.Settle();
+        Require(d.Closed.SequenceEqual(["a", "b"]), "old nodes closed");
+
+        h.RunAll();
+
+        // Now the new version hangs, and an operator takes it back.
+        entered.Reset(); release.Reset(); Volatile.Write(ref hang.Value, true);
+        d.Images["hangs"] = Hanging(entered, release, hang);
+        d.Stage("hangs");
+        d.Traffic(10_000);
+        h.Table.Tell("k", "m2", 2);
+        stuck = Task.Run(() => h.Table.DispatchNext(0));
+        Require(entered.Wait(30_000), "running");
+        Equal(new(AttoDeployRouteV1.Ok, 0, 1), d.Traffic(0), "back without waiting");
+        h.RunAll();
+        Require(h.Of("k").SequenceEqual(Replies(("m1", 1), ("next", 1), ("m2", 2))), string.Join(' ', h.Of("k")));
+        Equal(AttoDeployRouteV1.Ok, d.Do(new AttoDeployChangeV1.Abort()).Status, "abort");
+        Require(d.Target.Tick(1) && d.Closed.Count == 3, "the node that hangs stays: " + d.Closed.Count);
+        release.Set();
+        stuck.GetAwaiter().GetResult();
+        d.Settle();
+        Equal(4, d.Closed.Count, "until it has ended");
+    }
+
+    private static void TheProcessRunsACanary()
+    {
+        using var d = new Deployed(new Host(NewFile(), shards: 8));
+        var (h, target) = (d.H, d.Target);
+        var keys = AKeyPerShard(h);
+        AttoDeployChangeV1 Start(bool held, long failures = 0) => new AttoDeployChangeV1.StartCanary(new([1000, 5000, 10_000], 1, 1_000_000, failures, held));
+        void Round(string id) { foreach (var key in keys) h.Table.Tell(key, id, 4); h.RunAll(); }
+        long Now() => Environment.TickCount64;
+
+        Equal(AttoDeployRouteV1.NoCandidate, d.Do(Start(false)).Status, "nothing is staged");
+        d.Stage("v2");
+        Equal(AttoDeployRouteV1.InvalidArgument, d.Do(new AttoDeployChangeV1.StartCanary(new([5000], 1, 1, 0, false))).Status, "no last step");
+        Equal(new(AttoDeployRouteV1.Ok, 1), d.Do(Start(held: true)), "start");
+        Equal(AttoDeployRouteV1.Busy, d.Traffic(0).Status, "it has the say now");
+        Require(target.Tick(Now()), "runs");
+        var canary = target.State().Canary!;
+        Equal(new(AttoDeployCanaryPhaseV1.Running, 1, 3, 0, 0, true, false), canary, "no message yet");
+        Equal(AttoDeployRouteV1.Busy, d.Do(new AttoDeployChangeV1.ContinueCanary()).Status, "not passed");
+        foreach (var (step, shards) in new[] { (1, 1), (2, 4), (3, 8) }) {
+            Equal((step, shards, shards), (target.State().Canary!.Step, target.State().CandidateMembers, d.New()), "step");
+            Round("m" + step);
+            target.Tick(Now());
+            target.Tick(Now());
+            Require(target.State().Canary is { Waiting: true } waits && waits.Step == step, "waits for its controller: " + target.State().Canary);
+            Equal(AttoDeployRouteV1.StaleEpoch, target.Run(new AttoDeployChangeV1.ContinueCanary(), 1).Status, "another step's epoch");
+            Equal(AttoDeployRouteV1.Ok, d.Do(new AttoDeployChangeV1.ContinueCanary()).Status, "released");
+            target.Tick(Now());
+        }
+        Equal(AttoDeployCanaryPhaseV1.Promoted, target.State().Canary!.Phase, "promoted");
+        d.Settle();
+        Require(d.Closed.SequenceEqual(["a", "b"]), "the old version left");
+
+        // A version that crashes on every message.
+        d.Images["bad"] = Counter_M2.Generation with { Dispatch = _ => throw new InvalidOperationException("bad version") };
+        Equal(new(AttoDeployRouteV1.Ok), d.Stage("bad"), "stage the next");
+        Equal(AttoDeployRouteV1.Ok, d.Do(Start(held: false)).Status, "start");
+        target.Tick(Now());
+        Round("m4");
+        target.Tick(Now());
+        Equal(AttoDeployCanaryPhaseV1.RolledBack, target.State().Canary!.Phase, "taken back");
+        Equal((0, 0), (target.State().CandidateBps, target.State().StableUnhealthy), "no shard and no stopped key");
+        h.RunAll();
+        foreach (var key in keys) Equal(4, h.Of(key).Length, "every message ran: " + key);
+        d.Settle();
+        Equal(4, d.Closed.Count, "the bad version left");
+
+        d.Stage("same");
+        d.Do(Start(held: false));
+        Equal(AttoDeployRouteV1.Ok, d.Do(new AttoDeployChangeV1.CancelCanary()).Status, "cancelled by an operator");
+        Equal(AttoDeployRouteV1.NoCandidate, d.Do(new AttoDeployChangeV1.CancelCanary()).Status, "over");
+        d.Settle();
+    }
+
+    /// <summary>A full disk, or a saved state that cannot go back, keeps the old code and not the process from working.</summary>
+    private static void CodeThatCannotLeaveIsTriedAgain()
+    {
+        using var d = new Deployed(new Host(NewFile(), shards: 1));
+        var h = d.H;
+        h.Table.Tell("k", "m1", 4);
+        h.RunAll();
+        d.Stage("v2");
+        d.Traffic(10_000);
+        h.Table.Tell("k", "m2", 4);
+        h.RunAll();
+        d.Traffic(0);
+        d.Do(new AttoDeployChangeV1.Abort());
+        h.Store.BeforeCommit = true; // the conversion fails, which stops the key
+        for (var i = 0; i < 20; i++) Require(d.Target.Tick(i), "not finished");
+        Equal("1 saved actors still need its downgrade block", d.Target.Problem, "why");
+        Equal(1, d.Target.State().StableUnhealthy, "an operator sees it");
+        h.Table.Resume("k", Resume.Retry);
+        h.Table.Tell("k", "m3", 1);
+        Require(d.Target.Tick(1_000) && d.Target.Problem is not null, "waits");
+        h.RunAll();
+        d.Settle(40_000);
+        Equal((2, null), (d.Closed.Count, d.Target.Problem), "left");
+
+        // An operator takes a version back on which a key has stopped.
+        d.Images["bad"] = Counter with { Dispatch = _ => throw new InvalidOperationException("bad version") };
+        d.Stage("bad");
+        d.Traffic(10_000);
+        h.Table.Tell("k", "m4", 1);
+        Equal(Durable.Stopped, h.RunAll().Status, "stopped on the new version");
+        Equal(1, d.Target.State().CandidateUnhealthy, "an operator sees it");
+        d.Traffic(0);
+        h.RunAll();
+        Equal(4, h.Of("k").Length, "runs on the old one");
+        d.Do(new AttoDeployChangeV1.Abort());
+        d.Settle();
+        d.Stage("v2");
+        d.Do(new AttoDeployChangeV1.Abort());
+        h.Store.Reading = true;
+        Require(d.Target.Tick(1) && d.Target.Tick(30_000), "a storage failure does not end the ticks");
+        Equal("cannot read", d.Target.Problem, "why");
+        d.Settle(40_000);
+        Equal(6, d.Closed.Count, "left later");
     }
 
     private static AttoDurableCanaryPolicyV1 Policy(long minSaved, Func<bool>? healthy = null) => new([1000, 5000, 10_000], minSaved, 10, 0, healthy);
@@ -907,6 +1171,11 @@ internal static class AttoDurableKeyedActorsChecks
             AVersionStaysWhileSavedActorsNeedItsDowngradeBlock();
             ANodeStaysWhileAMessageRunsOnIt();
             RemovingANodeWhileShardsMoveToItIsSafe();
+            AnOperatorChangesTheVersionByHand();
+            AVersionThatWouldStopSavedActorsIsNotStaged();
+            ABusyShardMovesLaterAndGoesBackAtOnce();
+            TheProcessRunsACanary();
+            CodeThatCannotLeaveIsTriedAgain();
             KeysWithoutMessagesAreConverted();
             AGoodVersionIsRolledOutInSteps();
             AFailingVersionIsTakenBackAndItsMessagesRunOnTheOldOne();
