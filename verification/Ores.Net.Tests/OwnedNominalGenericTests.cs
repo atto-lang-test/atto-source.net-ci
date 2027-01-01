@@ -258,12 +258,12 @@ internal static class OwnedNominalGenericTests
             define type Place as Point;
             type Row = Array<Number>;
             fnc inc(int x): int { return x + 1; }
-            fnc keep(Change f): fnc(int) => int { return f; }
+            fnc keep(rebind Change f): fnc(int) => int { return take! f; }
             fnc hold<T>(T value): T { return value; }
             fnc first(Row row): Number { return row[0]; }
             define class Point as pub val Number x = 3; end
             """;
-        Emit(names + Entry("val Change f = keep(inc); val fnc(int) => int g = f; val Point p = new Place(); val Row r = [4]; return g(hold<Number>(1)) + p.x + first(r);"));
+        Emit(names + Entry("val Change f = keep(inc); val fnc(int) => int g <- f; val Point p = new Place(); val Row r = [4]; return g(hold<Number>(1)) + p.x + first(r);"));
         Reject(names + Entry("val Change f = |int x| -> x > 1; return 0;"), "TYPE");
         Reject("type A = B; type B = A;" + Entry("return 0;"), "TYPE");
         Reject("type A = Array<A>;" + Entry("return 0;"), "TYPE");
