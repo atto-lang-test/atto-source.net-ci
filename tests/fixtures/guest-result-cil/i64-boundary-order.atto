@@ -1,7 +1,7 @@
 // Failure identity must follow source evaluation order, even when the final mathematical result would fit.
 fnc cancel(int a, int b): int { return (a + b) - b; }
-fnc zero_first(int a, int b): int { return (a / b) + (9223372036854775807 + a); }
-fnc overflow_first(int a, int b): int { return (9223372036854775807 + a) + (a / b); }
+fnc zero_first(int a, int b): int { return Integer.div_trunc(a, b) + (9223372036854775807 + a); }
+fnc overflow_first(int a, int b): int { return (9223372036854775807 + a) + Integer.div_trunc(a, b); }
 
 pub fnc main(): int {
   val cancelled = trap! cancel(9223372036854775807, 1);

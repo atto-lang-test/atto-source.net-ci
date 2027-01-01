@@ -133,7 +133,7 @@ internal static class OptionI64CompilerTests
     private static void CheckTrapUsesTypedResultAndNarrowHandlers()
     {
         const string source = """
-            fnc checked_division(int divisor): int { return 7 / divisor; }
+            fnc checked_division(int divisor): int { return Integer.div_trunc(7, divisor); }
             fnc main(): int {
               val Result<int, Error> result = trap! checked_division(0);
               return result.is_err() ? 42 : 0;

@@ -20,7 +20,7 @@ public abstract class SourceActorState
     private ActorContext? _turn;
     private bool _dirty, _released;
     private readonly SourceActorTargets?[] _targets;
-    private readonly object[]? _stored;
+    private readonly object?[]? _stored;
 
     /// <summary>The stored values of a failed incarnation are already in place.</summary>
     public bool Restarted { get; }
@@ -148,13 +148,13 @@ public abstract class SourceActorState
 
     /// <summary>Copies committed values out before the failed incarnation's
     /// arena is released. The copy lives only during the restart turn.</summary>
-    internal object[] ExportCommitted(ActorContext turn)
+    internal object?[] ExportCommitted(ActorContext turn)
     {
         Rollback(turn);
         Enter(turn);
         try
         {
-            var values = new object[_count];
+            var values = new object?[_count];
             for (int field = 0; field < _count; ++field)
                 values[field] = IsText(field) ? ReadText(field) : ReadInt(field);
             return values;
@@ -162,7 +162,8 @@ public abstract class SourceActorState
         finally { Exit(); }
     }
 
-    internal void ImportCommitted(ActorContext turn, object[] values)
+    /// <summary>A null value leaves the field as the constructor set it.</summary>
+    internal void ImportCommitted(ActorContext turn, object?[] values)
     {
         if (values.Length != _count) throw new InvalidOperationException("Actor state schema changed during restart");
         Enter(turn);
@@ -170,7 +171,7 @@ public abstract class SourceActorState
         {
             for (int field = 0; field < _count; ++field)
                 if (values[field] is string text) WriteText(field, text);
-                else WriteInt(field, (long)values[field]);
+                else if (values[field] is long value) WriteInt(field, value);
             Commit();
         }
         finally { Exit(); }

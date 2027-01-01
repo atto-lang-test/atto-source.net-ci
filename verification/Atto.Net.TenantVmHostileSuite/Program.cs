@@ -2,20 +2,21 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Atto.Net.Tenancy;
 
-const uint RequiredApiVersion = 1;
-if (args.Length != 3) { Console.Error.WriteLine("usage: GUEST_LIBRARY SHA256 CASES_TSV"); return 2; }
-if (Core.ApiVersion() < RequiredApiVersion) { Console.Error.WriteLine("libtenantvm is too old"); return 2; }
+if (args.Length != 4) { Console.Error.WriteLine("usage: TENANT_VM_LIBRARY GUEST_LIBRARY SHA256 CASES_TSV"); return 2; }
 
 var suite = new Suite();
-return suite.Run(args[0], args[1], args[2]);
+return suite.Run(Path.GetFullPath(args[0]), args[1], args[2], args[3]);
 
 internal sealed record Case(string Name, long Op, string A, string B, uint DeadlineMs, string[] Status, string[] Reason, string Reply);
 
 internal sealed class Suite
 {
     private const int Rounds = 5;
-    private IntPtr _host, _guest, _neighbour;
+    private TenantVMHost _host = null!;
+    private TenantGuest _guest = null!;
+    private TenantActor _neighbour = null!;
     private long _neighbourState = 0x5ec4e7, _peer;
     private int _failures, _nullFaults, _collections;
     private volatile bool _stop;
@@ -36,52 +37,109 @@ internal sealed class Suite
             : long.Parse(text, CultureInfo.InvariantCulture);
     }
 
-    private unsafe int Turn(IntPtr actor, long op, long a, long b, out long reply)
+    private static TenantVMStatus Turn(TenantActor actor, long op, long a, long b, out long reply)
     {
-        long* input = stackalloc long[3] { op, a, b };
-        long output = 0;
-        int status = Core.Call(_host, actor, (byte*)input, 24, (byte*)&output, 8, out uint length);
-        reply = output;
-        return status == 0 && length != 8 ? -1 : status;
+        Span<long> output = [0];
+        TenantVMStatus status = actor.Call(MemoryMarshal.AsBytes<long>([op, a, b]), MemoryMarshal.AsBytes(output), out int length);
+        reply = output[0];
+        return status == TenantVMStatus.Ok && length != 8 ? TenantVMStatus.InvalidArgument : status;
     }
 
     private void NeighbourUnharmed(string after)
     {
-        int status = Turn(_neighbour, 0, 1, 0, out long reply);
+        TenantVMStatus status = Turn(_neighbour, 0, 1, 0, out long reply);
         ++_neighbourState;
-        if (status != 0 || reply != _neighbourState)
-            Fail($"{after}: the neighbour got {Core.StatusName(status)}, state {reply}, want {_neighbourState}");
+        if (status != TenantVMStatus.Ok || reply != _neighbourState)
+            Fail($"{after}: the neighbour got {status}, state {reply}, want {_neighbourState}");
+    }
+
+    private void Refused(TenantVMStatus want, Action action)
+    {
+        try { action(); Fail($"expected {want}, but it was allowed"); }
+        catch (TenantVMException e) when (e.Status == want) { }
+    }
+    private void Throws<T>(string what, Action action) where T : Exception
+    {
+        try { action(); Fail($"{what}: did not throw"); }
+        catch (T) { }
     }
 
     private bool RunCase(Case c, string tenant)
     {
-        IntPtr vm = Core.OpenGuest(_host, tenant, _guest, c.DeadlineMs, out int status);
-        if (vm == IntPtr.Zero) return Fail($"{c.Name}: open: {Core.StatusName(status)}");
-        IntPtr actor = Core.Spawn(_host, vm, 0, out status);
-        if (actor == IntPtr.Zero) return Fail($"{c.Name}: spawn: {Core.StatusName(status)}");
-        status = Turn(actor, c.Op, Number(c.A), Number(c.B), out long reply);
+        using TenantVM vm = _host.Open(tenant, _guest, TimeSpan.FromMilliseconds(c.DeadlineMs));
+        using TenantActor actor = vm.Spawn(0);
+        TenantVMStatus status = Turn(actor, c.Op, Number(c.A), Number(c.B), out long reply);
         bool ok = true;
-        if (!c.Status.Contains(Core.StatusName(status)))
-            ok = Fail($"{c.Name}: status {Core.StatusName(status)}, want {string.Join('|', c.Status)}");
+        if (!c.Status.Contains(status.ToString())) ok = Fail($"{c.Name}: status {status}, want {string.Join('|', c.Status)}");
         if (c.Reply == "nonzero") { if (reply == 0) ok = Fail($"{c.Name}: reply 0"); }
         else if (c.Reply is not ("*" or "-") && reply != Number(c.Reply)) ok = Fail($"{c.Name}: reply {reply}, want {c.Reply}");
         if (c.Reason is ["-"])
         {
-            if ((status = Turn(actor, 0, 0, 0, out _)) != 0)
-                ok = Fail($"{c.Name}: the tenant should live on, got {Core.StatusName(status)}");
-            Core.Kill(_host, vm);
-            Core.WaitClosed(_host, vm);
+            if ((status = Turn(actor, 0, 0, 0, out _)) != TenantVMStatus.Ok)
+                ok = Fail($"{c.Name}: the tenant should live on, got {status}");
+            vm.Kill();
+            vm.WaitClosed();
         }
         else
         {
-            if (status == 0) Core.Kill(_host, vm); // already a failure; do not wait forever
-            string reason = Core.ReasonName(Core.WaitClosed(_host, vm));
+            if (status == TenantVMStatus.Ok) vm.Kill(); // already a failure; do not wait forever
+            string reason = vm.WaitClosed().ToString();
             if (!c.Reason.Contains(reason)) ok = Fail($"{c.Name}: ended by {reason}, want {string.Join('|', c.Reason)}");
         }
-        Core.ActorFree(actor);
-        Core.VmFree(vm);
         return ok;
     }
+
+    // What the host library itself promises.
+    private void CheckHost(string corePath, string guestPath, string digest)
+    {
+        Throws<NotSupportedException>("an untrusted guest", () => _host.LoadGuest(guestPath, digest, GuestTrust.Untrusted));
+        Throws<NotSupportedException>("an untrusted guest is refused before its file is opened",
+            () => _host.LoadGuest("/missing", digest, default));
+        Throws<InvalidDataException>("a wrong digest", () => _host.LoadGuest(guestPath, new string('0', 64), GuestTrust.Reviewed));
+        Throws<ArgumentException>("a tenant name with a NUL", () => _host.Open("neighbour\0x", _guest, TimeSpan.FromSeconds(1)));
+        Refused(TenantVMStatus.InvalidArgument, () => _host.Open("a\ud800", _guest, TimeSpan.FromSeconds(1)));
+        Throws<ArgumentOutOfRangeException>("no deadline", () => _host.Open("a", _guest, TimeSpan.Zero));
+        Throws<InvalidOperationException>("a second core", () => new TenantVMHost(corePath + "2", 1, 1));
+
+        // Disposing a tenant ends it, also while an actor is still held and its name can be used again.
+        TenantVM vm = _host.Open("disposed", _guest, TimeSpan.FromSeconds(60));
+        TenantActor held = vm.Spawn(0);
+        TenantVMStatus spin = default;
+        var caller = new Thread(() => spin = Turn(held, 6, 0, 0, out _));
+        caller.Start();
+        Thread.Sleep(50);
+        vm.Dispose();
+        if (!caller.Join(TimeSpan.FromSeconds(20))) { Fail("disposing a tenant did not end its turn"); caller.Join(); }
+        if (spin != TenantVMStatus.TenantFailed) Fail($"a turn of a disposed tenant returned {spin}");
+        Throws<ObjectDisposedException>("a disposed tenant", () => vm.Spawn(0));
+        if (Turn(held, 0, 0, 0, out _) == TenantVMStatus.Ok) Fail("an actor outlived its disposed tenant");
+        held.Dispose();
+        Throws<ObjectDisposedException>("a disposed actor", () => Turn(held, 0, 0, 0, out _));
+
+        // A tenant that is open when its host is disposed can still be used, and ended.
+        var other = new TenantVMHost(corePath, 1, 1);
+        using (TenantVM last = other.Open("last", _guest, TimeSpan.FromSeconds(5)))
+        using (TenantActor actor = last.Spawn(0))
+        {
+            Refused(TenantVMStatus.TenantQuota, () => other.Open("second", _guest, TimeSpan.FromSeconds(5)));
+            other.Dispose();
+            Throws<ObjectDisposedException>("a disposed host", () => other.Open("late", _guest, TimeSpan.FromSeconds(5)));
+            if (Turn(actor, 0, 1, 0, out _) != TenantVMStatus.Ok) Fail("disposing the host broke an open tenant");
+            last.Kill();
+            if (last.WaitClosed() != TenantVMEnd.HostKill) Fail("the last tenant did not end");
+        }
+        AbandonTenant();
+        for (int i = 0; ; ++i)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            try { _host.Open("abandoned", _guest, TimeSpan.FromSeconds(1)).Dispose(); break; }
+            catch (TenantVMException e) when (e.Status == TenantVMStatus.DuplicateTenant && i < 500) { Thread.Sleep(10); }
+        }
+        NeighbourUnharmed("host checks");
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AbandonTenant() => _host.Open("abandoned", _guest, TimeSpan.FromSeconds(60)).Spawn(0);
 
     private static Case[] ReadCases(string path) => File.ReadLines(path)
         .Where(line => line.Length != 0 && line[0] != '#')
@@ -114,17 +172,14 @@ internal sealed class Suite
         }
     }
 
-    public int Run(string guestPath, string digest, string casesPath)
+    public int Run(string corePath, string guestPath, string digest, string casesPath)
     {
-        if (Core.GuestLoad(guestPath, new string('0', 64)) != IntPtr.Zero) Fail("a wrong digest was accepted");
-        _guest = Core.GuestLoad(guestPath, digest);
-        _host = Core.HostNew(8, 1000);
-        if (_guest == IntPtr.Zero || _host == IntPtr.Zero) { Console.Error.WriteLine("no guest or no host"); return 2; }
-        IntPtr vm = Core.OpenGuest(_host, "neighbour", _guest, 2000, out int status);
-        _neighbour = Core.Spawn(_host, vm, 0, out status);
-        if (_neighbour == IntPtr.Zero) { Console.Error.WriteLine("neighbour: " + Core.StatusName(status)); return 2; }
-        if (Turn(_neighbour, 0, _neighbourState, 0, out long reply) != 0 || reply != _neighbourState) Fail("neighbour's first turn");
-        if (Turn(_neighbour, 9, 0, 0, out _peer) != 0 || _peer == 0) Fail("neighbour's spawn");
+        _host = new TenantVMHost(corePath, 8, 1000);
+        _guest = _host.LoadGuest(guestPath, digest, GuestTrust.Reviewed);
+        TenantVM vm = _host.Open("neighbour", _guest, TimeSpan.FromSeconds(2));
+        _neighbour = vm.Spawn(0);
+        if (Turn(_neighbour, 0, _neighbourState, 0, out long reply) != TenantVMStatus.Ok || reply != _neighbourState) Fail("neighbour's first turn");
+        if (Turn(_neighbour, 9, 0, 0, out _peer) != TenantVMStatus.Ok || _peer == 0) Fail("neighbour's spawn");
 
         Case[] cases = ReadCases(casesPath);
         if (cases.Length == 0) { Console.Error.WriteLine("no cases"); return 2; }
@@ -149,72 +204,23 @@ internal sealed class Suite
         foreach (Thread t in attackers) t.Join();
         Console.WriteLine($"  {cases.Length} attackers at once, {Rounds} rounds: the neighbour did {turns} correct turns meanwhile");
 
-        if ((status = Large()) != 10) Fail("large payload: " + Core.StatusName(status));
-        if (Core.Spawn(_host, vm, 1, out status) != IntPtr.Zero || Core.StatusName(status) != "BadKind") Fail("bad kind: " + Core.StatusName(status));
-        if (Core.OpenGuest(_host, "neighbour", _guest, 2000, out status) != IntPtr.Zero || Core.StatusName(status) != "DuplicateTenant")
-            Fail("duplicate tenant: " + Core.StatusName(status));
-
-        IntPtr spinning = Core.OpenGuest(_host, "spinning", _guest, 60000, out status);
-        IntPtr spinner = Core.Spawn(_host, spinning, 0, out status);
-        if (spinner == IntPtr.Zero) { Console.Error.WriteLine("spinning: " + Core.StatusName(status)); return 2; }
-        var caller = new Thread(() =>
-        {
-            int ended = Turn(spinner, 6, 0, 0, out _);
-            if (Core.StatusName(ended) != "TenantFailed") Fail("killed turn returned " + Core.StatusName(ended));
-        });
-        caller.Start();
-        Thread.Sleep(50);
-        Core.Kill(_host, spinning);
-        string reason = Core.ReasonName(Core.WaitClosed(_host, spinning));
-        if (reason != "HostKill") Fail("kill: " + reason);
-        caller.Join();
-        NeighbourUnharmed("kill");
+        TenantVMStatus large = _neighbour.Call(new byte[1 << 20], [], out _);
+        if (large != TenantVMStatus.PayloadTooLarge) Fail($"large payload: {large}");
+        Refused(TenantVMStatus.BadKind, () => vm.Spawn(1));
+        Refused(TenantVMStatus.DuplicateTenant, () => _host.Open("neighbour", _guest, TimeSpan.FromSeconds(2)));
+        CheckHost(corePath, guestPath, digest);
 
         _stop = true;
         foreach (Thread t in noise) t.Join();
         if (_nullFaults == 0 || _collections == 0) Fail("the CLR was idle, so this run shows nothing about sharing signals");
-        Core.ActorFree(spinner);
-        Core.VmFree(spinning);
-        Core.ActorFree(_neighbour);
-        Core.VmFree(vm);
-        Core.HostFree(_host);
-        Core.GuestFree(_guest);
+        _neighbour.Dispose();
+        vm.Dispose();
+        _guest.Dispose();
+        _host.Dispose();
         string runtime = RuntimeFeature.IsDynamicCodeSupported ? "CoreCLR JIT" : "NativeAOT";
         Console.WriteLine($"  {runtime}: {_collections} forced collections and {_nullFaults} managed null faults meanwhile");
         Console.WriteLine(_failures == 0 ? $"HOSTILE_SUITE_PASS: {cases.Length} cases" : $"HOSTILE_SUITE_FAIL: {_failures}");
         return _failures == 0 ? 0 : 1;
     }
-
-    private unsafe int Large()
-    {
-        var payload = new byte[1 << 20];
-        fixed (byte* input = payload) return Core.Call(_host, _neighbour, input, (uint)payload.Length, null, 0, out _);
-    }
 }
 
-// TenantVmCApi.h, version 1. Calls that block are not marked SuppressGCTransition, so the GC never waits for them.
-internal static unsafe class Core
-{
-    private const string Library = "tenantvm";
-
-    static Core() => NativeLibrary.SetDllImportResolver(typeof(Core).Assembly, (name, _, _) =>
-        name == Library && Environment.GetEnvironmentVariable("TENANT_VM_LIBRARY") is { Length: > 0 } path
-            ? NativeLibrary.Load(path) : IntPtr.Zero);
-
-    [DllImport(Library, EntryPoint = "ores_vm_c_api_version")] public static extern uint ApiVersion();
-    [DllImport(Library, EntryPoint = "ores_vm_c_host_new")] public static extern IntPtr HostNew(uint carriers, uint maxVms);
-    [DllImport(Library, EntryPoint = "ores_vm_c_host_free")] public static extern void HostFree(IntPtr host);
-    [DllImport(Library, EntryPoint = "ores_vm_c_guest_load")] public static extern IntPtr GuestLoad([MarshalAs(UnmanagedType.LPUTF8Str)] string path, [MarshalAs(UnmanagedType.LPUTF8Str)] string sha256);
-    [DllImport(Library, EntryPoint = "ores_vm_c_guest_free")] public static extern void GuestFree(IntPtr guest);
-    [DllImport(Library, EntryPoint = "ores_vm_c_open_guest")] public static extern IntPtr OpenGuest(IntPtr host, [MarshalAs(UnmanagedType.LPUTF8Str)] string tenant, IntPtr guest, uint deadlineMs, out int status);
-    [DllImport(Library, EntryPoint = "ores_vm_c_vm_free")] public static extern void VmFree(IntPtr vm);
-    [DllImport(Library, EntryPoint = "ores_vm_c_spawn")] public static extern IntPtr Spawn(IntPtr host, IntPtr vm, uint kind, out int status);
-    [DllImport(Library, EntryPoint = "ores_vm_c_actor_free")] public static extern void ActorFree(IntPtr actor);
-    [DllImport(Library, EntryPoint = "ores_vm_c_call")] public static extern int Call(IntPtr host, IntPtr actor, byte* input, uint inputLength, byte* output, uint outputCapacity, out uint outputLength);
-    [DllImport(Library, EntryPoint = "ores_vm_c_kill")] public static extern int Kill(IntPtr host, IntPtr vm);
-    [DllImport(Library, EntryPoint = "ores_vm_c_wait_closed")] public static extern int WaitClosed(IntPtr host, IntPtr vm);
-    [DllImport(Library, EntryPoint = "ores_vm_c_status_name")] private static extern IntPtr StatusNameRaw(int status);
-    [DllImport(Library, EntryPoint = "ores_vm_c_reason_name")] private static extern IntPtr ReasonNameRaw(int reason);
-    public static string StatusName(int status) => Marshal.PtrToStringUTF8(StatusNameRaw(status))!;
-    public static string ReasonName(int reason) => Marshal.PtrToStringUTF8(ReasonNameRaw(reason))!;
-}

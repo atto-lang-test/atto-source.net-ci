@@ -1,5 +1,5 @@
 fnc quotient(int numerator, int denominator): int {
-  ^ numerator / denominator;
+  ^ Integer.div_trunc(numerator, denominator);
 }
 
 pub fnc main(): int {

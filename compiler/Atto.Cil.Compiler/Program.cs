@@ -2454,7 +2454,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         string? positive = scope.Count == 0
                             ? PositiveDivisorForReturn(function, statementIndex) : null;
                         // Only a float-returning helper's outer quotient selects
-                        // binary64. Nested arithmetic retains checked i64 semantics.
+                        // binary64. A `/` anywhere else is refused.
                         if (function.ReturnType == CheckedType.Float)
                         {
                             if (function.Body.Count != 1)
@@ -2580,7 +2580,11 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     if (lhs != CheckedType.Int || rhs != CheckedType.Int)
                         throw new CompilerError("E_TYPE",
                             "integer operator requires two signed int64 operands");
-                    if (b.Op is "/" or Binary.DivTrunc && !(positive != null && b.Right is Arg divisor &&
+                    // Only a float helper's returned quotient has a binary64 result.
+                    if (b.Op == "/")
+                        throw new CompilerError("E_INT_DIVISION",
+                            "'/' on two ints gives a double, which is supported only as the returned value of a float function; use Integer.div_trunc(a, b) for whole-number division");
+                    if (b.Op == Binary.DivTrunc && !(positive != null && b.Right is Arg divisor &&
                         divisor.Name == positive && !bound.Contains(divisor.Name)))
                         CheckIntegerDivision(b);
                     return b.Op is ">" or ">=" or "<" or "<=" or "eq" or "==" or "neq" or "!=" ? CheckedType.Bool : CheckedType.Int;
@@ -3213,7 +3217,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     il.MarkLabel(logicalJoin);
                     return;
                 }
-                if (b.Op is "/" or Binary.DivTrunc && !(positive != null && b.Right is Arg divisor &&
+                if (b.Op == Binary.DivTrunc && !(positive != null && b.Right is Arg divisor &&
                     divisor.Name == positive && !bindings.ContainsKey(divisor.Name)))
                     CheckIntegerDivision(b);
                 Generate(b.Left, f, il, bindings, matchDepth, callDepth);
@@ -3230,7 +3234,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     "+" => ILOpCode.Add_ovf,
                     "-" => ILOpCode.Sub_ovf,
                     "*" => ILOpCode.Mul_ovf,
-                    "/" or Binary.DivTrunc => ILOpCode.Div,
+                    Binary.DivTrunc => ILOpCode.Div,
                     ">" => ILOpCode.Cgt,
                     "<" => ILOpCode.Clt,
                     "eq" or "==" => ILOpCode.Ceq,

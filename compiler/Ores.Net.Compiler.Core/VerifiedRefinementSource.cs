@@ -837,11 +837,11 @@ public static partial class OresParser
                 _index++;
                 var right = VerifiedAtom(depth);
                 bool divide = op.Text == "/";
+                if (divide && !left.Type.I32 && !right.Type.I32
+                        && left.Type.Unit.IsScalar && right.Type.Unit.IsScalar)
+                    throw IntDivision.Refuse(op.Offset);
                 if (StrictI64 && !left.Type.Range.ProvesArithmetic(op.Text, right.Type.Range))
                     throw new FormatException("E_VERIFY_UNPROVEN: signed arithmetic may overflow or divide by zero");
-                if (!StrictI64 && divide && !left.Type.I32 && !right.Type.I32
-                        && left.Type.Unit.IsScalar && right.Type.Unit.IsScalar)
-                    throw new FormatException("E_UNIT_SCALAR_DIVISION: two plain int operands use ordinary division");
                 var unit = left.Type.Unit.Combine(right.Type.Unit, divide);
                 var range = divide ? left.Type.Range.Divide(right.Type.Range) : left.Type.Range.Multiply(right.Type.Range);
                 left = VerifiedBinary(op.Offset, divide ? StructuredOperator.DivideQuantity : StructuredOperator.Multiply,
@@ -924,8 +924,29 @@ public static partial class OresParser
                 return VerifiedBinary(at, StructuredOperator.Subtract, zero, term,
                     new(term.Type.Unit, zero.Type.Range.Subtract(term.Type.Range)));
             }
+            if (Current.Text == "Integer" && _index + 2 < tokens.Count &&
+                tokens[_index + 1].Text == "." && tokens[_index + 2].Text == "div_trunc")
+                return VerifiedDivTrunc(at, depth);
             if (IsSourceIdentifier(Current.Text)) return VerifiedReference(depth);
             return VerifiedLiteral(negative: false);
+        }
+
+        // Whole-number division of two plain ints, with the same range proof as
+        // the other strict operators. Quantities keep the `/` operator.
+        private QuantityTerm VerifiedDivTrunc(int at, int depth)
+        {
+            _index += 3;
+            Expect("(");
+            var left = VerifiedExpression(depth + 1);
+            Expect(",");
+            var right = VerifiedExpression(depth + 1);
+            Expect(")");
+            if (left.Type.I32 || right.Type.I32 || !left.Type.Unit.IsScalar || !right.Type.Unit.IsScalar)
+                throw new FormatException("E_VERIFY_UNSUPPORTED: Integer.div_trunc requires two plain int operands");
+            if (StrictI64 && !left.Type.Range.ProvesArithmetic("/", right.Type.Range))
+                throw new FormatException("E_VERIFY_UNPROVEN: signed arithmetic may overflow or divide by zero");
+            return VerifiedBinary(at, StructuredOperator.DivideQuantity, left, right,
+                new(left.Type.Unit, left.Type.Range.Divide(right.Type.Range)));
         }
 
         private QuantityTerm VerifiedLiteral(bool negative)
