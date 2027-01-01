@@ -28,6 +28,7 @@ internal static class Checks
         Gauge = LedgerGaugeV1.ProgramActors.Versions.Single(), GaugeMore = LedgerGaugeMore.ProgramActors.Versions.Single(),
         GaugeTone = LedgerGaugeTone.ProgramActors.Versions.Single(), GaugeChanged = LedgerGaugeChanged.ProgramActors.Versions.Single(),
         Shelf = LedgerShelfV1.ProgramActors.Versions.Single(), ShelfMore = LedgerShelfMore.ProgramActors.Versions.Single(),
+        Echo = LedgerEcho.ProgramActors.Versions.Single(),
         Declared = LedgerDeclared.ProgramActors.Versions.Single(), DeclaredSerial = LedgerDeclaredSerial.ProgramActors.Versions.Single(),
         ShelfRow = LedgerShelfRow.ProgramActors.Versions.Single(), ShelfUnit = LedgerShelfUnit.ProgramActors.Versions.Single();
     private static string _folder = "";
@@ -421,7 +422,16 @@ internal static class Checks
             await h.RunAllAsync();
             Same(outputs[(3 * i)..(3 * i + 3)], h.Of("k"), "message " + i);
         }
-        await using (var h = await Host.OpenAsync(NewFile(), V1, Declared)) Equal(0, h.Of("k").Count(), "both versions in one table");
+        // A state block without fields. The messages are stored all the same.
+        file = NewFile();
+        await using (var h = await Host.OpenAsync(file, Echo)) { await h.TellAsync("k", 0, "a"); await h.RunAllAsync(); await h.TellAsync("k", 1, "b"); }
+        using (var store = new AttoSqliteActorStoreV1(file))
+            Equal("4154544F4153303100000000", Convert.ToHexString(store.Activate(new("tenant", "test", "Echo", "k")).Snapshot.State), "empty state");
+        await using (var h = await Host.OpenAsync(file, Echo)) {
+            h.Table.Resume("k", Resume.Retry);
+            await h.RunAllAsync();
+            Same(["m2/0=b"], h.Of("k"), "after a restart");
+        }
 
         var host = new SourceActorOperator();
         SourceMailActorRef Spawn(SourceActorVersion version) => SourceHttpEnvironment.SpawnMailActor(version.Kind, version.Name, version.Serial, version.Create!(""), version: version);

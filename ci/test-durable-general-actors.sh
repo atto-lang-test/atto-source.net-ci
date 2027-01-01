@@ -20,7 +20,7 @@ mkdir "$work/ledgers" "$work/source"
 compile() { # NAME [SED]...: fails if an expression changes nothing
   local name=$1 fixture=ledger.atto file expression
   shift
-  case "$name" in Gauge*) fixture=gauge.atto ;; Shelf*) fixture=shelf.atto ;; esac
+  case "$name" in Gauge*) fixture=gauge.atto ;; Shelf*) fixture=shelf.atto ;; Echo) fixture=echo.atto ;; esac
   file=$work/source/$name/$fixture
   mkdir "$work/source/$name"
   cp "$fixtures/$fixture" "$file"
@@ -47,6 +47,7 @@ up='upgrade from (String log, int count, bool odd) as |old, s| -> { s.history = 
 down='downgrade to (String log, int count, bool odd) as |cur, s| -> { s.log = cur.history; s.count = cur.total; s.odd = cur.odd; drop! cur.tag; }'
 version V1
 version Declared 's/define actor Ledger/define durable actor Ledger/'
+version Echo
 version DeclaredSerial 's/define actor Ledger/define serial durable actor Ledger/'
 version V2 "${renamed[@]}" "s/^  on_start/  $up $down &/"
 version OneWay "${renamed[@]}" "s/^  on_start/  $up &/"

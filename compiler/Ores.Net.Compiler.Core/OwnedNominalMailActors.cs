@@ -379,7 +379,7 @@ public static partial class OresStructuredParser
                     if (actor.State is not null) throw Error("DUPLICATE", "actor has inline and attached state");
                     localActors[actor.Key] = actor = actor with { State = attached };
                 }
-                if (actor.Durable && (actor.State is null || actor.State.Fields.Count == 0))
+                if (actor.Durable && actor.State is null)
                     throw Error("ACTOR", "a durable actor needs a state block: state { let int count = 0; }");
                 if (actor.Durable && actor.State!.Fields.FirstOrDefault(field => field.Type.ActorReference || field.Type.Targets) is { } live)
                     throw Error("STATE", "E_NON_PERSISTABLE_STATE: an ActorRef cannot be stored, because the actor it names may be gone: " + live.Name);
