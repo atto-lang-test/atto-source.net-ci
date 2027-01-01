@@ -13,6 +13,36 @@ public enum GuestTrust
 }
 
 /// <summary>
+/// Whether the other hardware thread of a core stays idle while a guest runs. Linux 5.14 and later can do it, at the price of
+/// throughput.
+/// </summary>
+public enum CoreScheduling
+{
+    /// <summary>It runs whatever the system likes.</summary>
+    Off = 0,
+    /// <summary><see cref="TenantVMHost.BesideGuests"/> says whether it worked.</summary>
+    IfPossible = 1,
+    /// <summary>The host does not start if it would be <see cref="BesideGuests.Unavailable"/>.</summary>
+    Required = 2
+}
+
+/// <summary>
+/// What can run on the other hardware thread of a core while a guest runs on it. Two such threads share caches, so one can
+/// measure what the other does.
+/// </summary>
+public enum BesideGuests
+{
+    /// <summary>The host was not asked to prevent it.</summary>
+    NotAsked = 0,
+    /// <summary>Nothing.</summary>
+    Nothing = 1,
+    /// <summary>This machine shows no core with two hardware threads. A virtual machine may hide that it has them.</summary>
+    NotNeeded = 2,
+    /// <summary>Anything, and the system cannot prevent it.</summary>
+    Unavailable = 3
+}
+
+/// <summary>
 /// Runs tenant VMs inside this process, on the core that every Atto backend shares (libtenantvm, from
 /// atto-source.llvm). Guests run on the core's own threads, never on a thread of the CLR, and only see their own memory.
 /// Every member may be used from any thread.
@@ -30,19 +60,30 @@ public sealed class TenantVMHost : IDisposable
         }
     }
 
+    /// <summary>As it was when the host started.</summary>
+    public BesideGuests BesideGuests { get; }
+
     /// <param name="corePath">Absolute path of libtenantvm. A process can use only one.</param>
     /// <param name="carriers">Threads that run guests.</param>
     /// <param name="maxTenants">Tenants that can be open at once.</param>
-    public TenantVMHost(string corePath, int carriers, int maxTenants)
+    /// <param name="coreScheduling">What may run beside a guest.</param>
+    public TenantVMHost(string corePath, int carriers, int maxTenants, CoreScheduling coreScheduling = CoreScheduling.Off)
     {
+        if (!Enum.IsDefined(coreScheduling)) throw new ArgumentOutOfRangeException(nameof(coreScheduling));
         ArgumentNullException.ThrowIfNull(corePath);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(carriers);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTenants);
         TenantVMCore.Use(corePath);
         _handle = new HostHandle();
-        if (_handle.Own(TenantVMCore.HostNew((uint)carriers, (uint)maxTenants))) return;
+        var options = new TenantVMCore.HostOptions { Carriers = (uint)carriers, MaxVms = (uint)maxTenants, CoreScheduling = coreScheduling };
+        if (_handle.Own(TenantVMCore.HostNew(in options)))
+        {
+            BesideGuests = TenantVMCore.BesideGuests(_handle);
+            return;
+        }
         _handle.Dispose();
-        throw new InvalidOperationException("the tenant-VM core could not start");
+        throw new InvalidOperationException(coreScheduling == CoreScheduling.Required
+            ? "the tenant-VM core could not start, or this system cannot schedule cores" : "the tenant-VM core could not start");
     }
 
     /// <summary>

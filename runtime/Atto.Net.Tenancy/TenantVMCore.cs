@@ -37,10 +37,10 @@ public sealed class TenantVMException(string action, TenantVMStatus status, int?
     public int? Kind { get; } = kind;
 }
 
-/// <summary>The C API of libtenantvm, version 9. None of the calls suppress the GC transition, because most can block.</summary>
+/// <summary>The C API of libtenantvm, version 10. None of the calls suppress the GC transition, because most can block.</summary>
 internal static partial class TenantVMCore
 {
-    private const uint RequiredApiVersion = 9;
+    private const uint RequiredApiVersion = 10;
     private const string Library = "tenantvm";
     private static readonly Lock Gate = new();
     private static string? _path;
@@ -71,8 +71,17 @@ internal static partial class TenantVMCore
 
     [LibraryImport(Library, EntryPoint = "ores_vm_c_api_version")]
     private static partial uint ApiVersion();
-    [LibraryImport(Library, EntryPoint = "ores_vm_c_host_new")]
-    internal static partial nint HostNew(uint carriers, uint maxVms);
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct HostOptions
+    {
+        internal uint Carriers, MaxVms;
+        internal CoreScheduling CoreScheduling;
+        private fixed uint _reserved[5];
+    }
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_host_new")]
+    internal static partial nint HostNew(in HostOptions options);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_core_scheduling")]
+    internal static partial BesideGuests BesideGuests(HostHandle host);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_host_free")]
     internal static partial void HostFree(nint host);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_guest_load", StringMarshalling = StringMarshalling.Utf8)]
