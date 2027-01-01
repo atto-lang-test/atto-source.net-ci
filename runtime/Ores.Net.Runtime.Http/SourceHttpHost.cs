@@ -260,8 +260,8 @@ public sealed class SourceHttpEnvironment
         }
         // Retires before the schedulers and the output that it uses.
         using var deployScheduler = environment._deploy is null ? null : runtime.CreateHostContinuationScheduler(16);
-        await using AttoDeployEndpointV1? deployEndpoint = environment._deploy?.Open(environment, reactor, deployScheduler!,
-            message => _ = environment._stderr?.WriteLineAsync(message, default));
+        await using AttoDeployEndpointV1? deployEndpoint = environment._deploy is not { } deploy ? null : await deploy.OpenAsync(environment, reactor, deployScheduler!,
+            message => _ = environment._stderr?.WriteLineAsync(message, default)).ConfigureAwait(false);
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int terminated = 0;
         // The OS signal publisher only publishes an event. The root

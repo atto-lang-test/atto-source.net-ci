@@ -21,10 +21,10 @@ public sealed class SourceActorDeploy(string socketPath, IReadOnlyList<SourceAct
     /// <summary>Offers actors of another kind on the same socket.</summary>
     public void Add(string cohort, string actorType, IAttoDeployTargetV1 target) => _others.Add((cohort, actorType, target));
 
-    internal AttoDeployEndpointV1 Open(SourceHttpEnvironment environment, SocketReadinessReactor reactor,
+    internal async Task<AttoDeployEndpointV1> OpenAsync(SourceHttpEnvironment environment, SocketReadinessReactor reactor,
         HostContinuationScheduler scheduler, Action<string> report)
     {
-        var endpoint = AttoDeployEndpointV1.Open(socketPath, reactor, scheduler);
+        var endpoint = await AttoDeployEndpointV1.OpenAsync(socketPath, reactor, scheduler).ConfigureAwait(false);
         var cohorts = versions.ToDictionary(version => version.Name, version => new SourceActorCohort(environment, version, load, Drain), StringComparer.Ordinal);
         foreach (var (name, type, target) in cohorts.Select(known => (known.Key, known.Key, (IAttoDeployTargetV1)known.Value)).Concat(_others))
             if (!endpoint.TryAdd(name, type, target))

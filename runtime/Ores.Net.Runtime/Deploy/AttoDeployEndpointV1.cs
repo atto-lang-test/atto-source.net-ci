@@ -55,7 +55,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
 
     /// <summary>Creates the socket, and replaces one that a dead process left.</summary>
     /// <exception cref="InvalidOperationException">The path cannot be used.</exception>
-    public static AttoDeployEndpointV1 Open(string path, SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
+    public static async Task<AttoDeployEndpointV1> OpenAsync(string path, SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(reactor);
@@ -71,7 +71,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             var address = new UnixDomainSocketEndPoint(path);
             if (FileOf(path) is { } existing)
             {
-                if (existing.Kind != FileKind.Socket || existing.Owner != user || !Dead(address)) throw Unusable();
+                if (existing.Kind != FileKind.Socket || existing.Owner != user || !await DeadAsync(address).ConfigureAwait(false)) throw Unusable();
                 File.Delete(path);
             }
             listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false };
@@ -86,11 +86,13 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         }
     }
 
-    private static bool Dead(UnixDomainSocketEndPoint address)
+    private static async Task<bool> DeadAsync(UnixDomainSocketEndPoint address)
     {
-        using var probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false };
-        try { probe.Connect(address); return false; }
+        using var probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        using var limit = new CancellationTokenSource(IoMilliseconds);
+        try { await probe.ConnectAsync(address, limit.Token).ConfigureAwait(false); return false; }
         catch (SocketException failure) { return failure.SocketErrorCode == SocketError.ConnectionRefused; }
+        catch (OperationCanceledException) { return false; }
     }
 
     /// <summary>Offers a target under a name. Call it before <see cref="Start"/>.
@@ -144,7 +146,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             }
             using (client)
                 try { if (SameUser(client)) await ServeAsync(client); }
-                catch (Exception failure) when (failure is SocketException or ObjectDisposedException) { }
+                catch (Exception) { } // this client gets no complete answer; the next one is served
         }
     }
 
