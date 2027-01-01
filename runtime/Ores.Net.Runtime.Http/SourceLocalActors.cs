@@ -10,8 +10,8 @@ public class SourceLocalActorContext
     internal ActorContext Actor { get; set; }
     private bool _guarded;
     protected bool GuardActive => _guarded;
-    /// <summary>Committed state of the failed incarnation this one replaces.</summary>
-    internal object[]? Stored { get; init; }
+    /// <summary>Committed state of the failed or upgraded incarnation this one replaces.</summary>
+    internal object?[]? Stored { get; init; }
     public bool Restarted { get; internal init; }
     internal SourceLocalActorContext(ActorContext actor) => Actor = actor;
 

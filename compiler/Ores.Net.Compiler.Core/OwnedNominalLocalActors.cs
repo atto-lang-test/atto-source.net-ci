@@ -25,7 +25,9 @@ public static partial class OresStructuredParser
             if (guardMoveDepth == 0 || !binding.Owns || !IsMovableNio(binding.Type) ||
                 lexicalScope < parentTaskCaptureScope || scopes.Count != taskCaptureScope + 1 ||
                 binding.MovedProjections.Count != 0 || taskOwnedCaptures is null)
-                throw Error("OWNERSHIP", "task capture requires a fixed copied value or explicit affine TCP move");
+                throw inLambda
+                    ? Error("CAPTURE", $"a lambda cannot use `{binding.Name}`: it may use only copyable values that never change")
+                    : Error("OWNERSHIP", "task capture requires a fixed copied value or explicit affine TCP move");
             binding.Live = false;
             RecordExceptionalMove(binding);
             var captured = new Binding(binding.Name, binding.Type, owns: true, mutable: false,

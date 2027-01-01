@@ -7,55 +7,10 @@ public static partial class OresStructuredParser
 {
     private sealed partial class NominalSourceReader
     {
-        /// <summary>A generic interface. Every distinct set of arguments becomes its own interface.</summary>
-        private sealed record InterfaceTemplate(SourceScope Scope, int Body, string[] Parameters, bool Public);
-
-        private const int MaxInterfaceInstances = 1024;
-        private readonly Dictionary<string, InterfaceTemplate> interfaceTemplates = new(StringComparer.Ordinal);
-        // What the parameters of the generic interface being read stand for.
-        private Dictionary<string, NominalType>? typeArguments;
-        private int interfaceInstances;
-
-        // Collected before other declarations, so a type can name a generic
-        // interface that is declared later or in another unit.
-        private void DiscoverInterfaceTemplates()
-        {
-            foreach (SourceScope scope in sourceScopes)
-            {
-                SwitchScope(scope);
-                for (int at = 1; at + 2 < tokens.Count; at++)
-                {
-                    if (tokens[at].Text != "interface" || tokens[at - 1].Text is not ("define" or "pub") || tokens[at + 2].Text != "<") continue;
-                    bool isPublic = tokens[at - 1].Text == "pub" || at > 1 && tokens[at - 2].Text == "pub";
-                    index = at + 1;
-                    string name = currentScope.Canonical(Name());
-                    Expect("<");
-                    var parameters = new List<string>();
-                    do
-                    {
-                        string parameter = Name();
-                        if (parameters.Contains(parameter)) throw Error("DUPLICATE", "type parameter " + parameter);
-                        parameters.Add(parameter);
-                    } while (Take(","));
-                    Expect(">");
-                    if (!interfaceTemplates.TryAdd(name, new InterfaceTemplate(scope, index, [.. parameters], isPublic)))
-                        throw Error("DUPLICATE", "interface " + name);
-                }
-            }
-        }
-
         private void ReadInterface(bool isPublic)
         {
             string name = currentScope.Canonical(Name());
-            if (interfaceTemplates.ContainsKey(name))
-            {
-                while (!Take("end"))
-                {
-                    if (Current.Text.Length == 0) throw Error("SYNTAX", "unterminated interface " + name);
-                    index++;
-                }
-                return;
-            }
+            if (IsTemplate(name, TemplateKind.Interface)) { SkipTypeDeclaration(name); return; }
             var owner = new Class(name, currentScope.Unit.Identity, isPublic, interfaceType: true);
             if (!classes.TryAdd(name, owner)) throw Error("DUPLICATE", "interface " + name);
             ReadInterfaceBody(owner);
@@ -80,29 +35,6 @@ public static partial class OresStructuredParser
                     throw Error("OVERLOAD", "duplicate interface method arity");
                 overloads.Add(member);
             }
-        }
-
-        // `Indexed<int>`, after its name.
-        private NominalType InstantiateInterface(string name, InterfaceTemplate template)
-        {
-            Expect("<");
-            var arguments = new List<NominalType>();
-            do { arguments.Add(ReadType()); } while (Take(","));
-            Expect(">");
-            if (arguments.Count != template.Parameters.Length)
-                throw Error("TYPE", $"{name} takes {template.Parameters.Length} type arguments");
-            string key = name + "_of" + string.Concat(arguments.Select(argument => "_" + IdentifierPart(DescribeType(argument))));
-            if (classes.ContainsKey(key)) return new NominalType(key);
-            if (++interfaceInstances > MaxInterfaceInstances) throw Error("LIMIT", "generic interface instances");
-            var owner = new Class(key, template.Scope.Unit.Identity, template.Public, interfaceType: true);
-            classes.Add(key, owner);
-            var (scope, at, outer) = (currentScope, index, typeArguments);
-            SwitchScope(template.Scope, template.Body);
-            typeArguments = template.Parameters.Zip(arguments).ToDictionary(pair => pair.First, pair => pair.Second, StringComparer.Ordinal);
-            ReadInterfaceBody(owner);
-            SwitchScope(scope, at);
-            typeArguments = outer;
-            return new NominalType(key);
         }
 
         // Letters and digits stay; anything else becomes its code between underscores.

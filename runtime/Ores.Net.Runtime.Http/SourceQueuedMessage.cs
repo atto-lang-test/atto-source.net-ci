@@ -13,6 +13,7 @@ internal abstract class SourceMessageCodec
 {
     internal abstract string Encode(object value);
     internal abstract object Decode(string text);
+    internal abstract string Definition { get; }
 }
 
 internal sealed class SourceTextCodec : SourceMessageCodec
@@ -20,6 +21,7 @@ internal sealed class SourceTextCodec : SourceMessageCodec
     internal static readonly SourceTextCodec Instance = new();
     internal override string Encode(object value) => (string)value;
     internal override object Decode(string text) => text;
+    internal override string Definition => "String";
 }
 
 internal sealed class SourceTagCodec<T> : SourceMessageCodec where T : ISourceFrameTag<T>
@@ -27,6 +29,7 @@ internal sealed class SourceTagCodec<T> : SourceMessageCodec where T : ISourceFr
     internal static readonly SourceTagCodec<T> Instance = new();
     internal override string Encode(object value) => ((T)value).Tag.ToString(CultureInfo.InvariantCulture);
     internal override object Decode(string text) => T.FromTag(long.Parse(text, CultureInfo.InvariantCulture));
+    internal override string Definition => T.Definition;
 }
 
 internal sealed class SourceCellsCodec<T> : SourceMessageCodec where T : ISourceFrameCells<T>
@@ -34,6 +37,7 @@ internal sealed class SourceCellsCodec<T> : SourceMessageCodec where T : ISource
     internal static readonly SourceCellsCodec<T> Instance = new();
     internal override string Encode(object value) => ((T)value).Encode();
     internal override object Decode(string text) => T.Decode(text);
+    internal override string Definition => T.Definition;
 }
 
 /// <summary>A String, enum or class message that waits for its receiver. It is in
@@ -63,10 +67,11 @@ internal sealed unsafe class SourceQueuedMessage
     internal static SourceQueuedMessage Store(object message, SourceMessageCodec codec, ActorRuntime runtime) =>
         new(codec, codec.Encode(message), runtime);
 
-    /// <summary>The value, in memory of the receiver's own. Ends the wait.</summary>
-    internal object Take()
+    /// <summary>The value, in memory of the receiver's own and as the type of
+    /// the code it runs now. Ends the wait.</summary>
+    internal object Take(SourceActorVersion? receiver)
     {
-        try { return _codec.Decode(_length == 0 ? "" : new string((char*)_text, 0, _length)); }
+        try { return (receiver?.CodecFor(_codec) ?? _codec).Decode(_length == 0 ? "" : new string((char*)_text, 0, _length)); }
         finally { Free(); }
     }
 

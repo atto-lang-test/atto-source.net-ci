@@ -120,7 +120,7 @@ public static partial class OresStructuredParser
                 for (int at = 0; at + 2 < tokens.Count; at++)
                 {
                     if (tokens[at].Text == "module" && at > 0 && tokens[at - 1].Text is "define" or "pub" &&
-                        tokens[at + 2].Text is "as" or "{") scope.ModuleName ??= tokens[at + 1].Text;
+                        tokens[at + 2].Text == "as") scope.ModuleName ??= tokens[at + 1].Text;
                     if (tokens[at].Text != "define") continue;
                     int cursor = at + 1;
                     if (tokens[cursor].Text == "pub") cursor++;
@@ -194,10 +194,12 @@ public static partial class OresStructuredParser
             {
                 Expect(":"); mutable |= Take("mut");
                 actor = Current.Text; key = NominalName();
+                if (IsTemplate(key, TemplateKind.Class)) { SkipCallable(); return; }
             }
             else
             {
                 actor = Current.Text; key = NominalName();
+                if (IsTemplate(key, TemplateKind.Class)) { SkipCallable(); return; }
                 mutable |= Take("mut");
                 Expect("self");
             }
@@ -234,7 +236,7 @@ public static partial class OresStructuredParser
             bool mutable = Take("let");
             if (!mutable) Expect("val");
             NominalType type = ReadType();
-            if (!type.Scalar && !type.Enum && !type.Targets && !IsMailActorReference(type))
+            if (!MailStateType(type))
                 throw Error("STATE", "actor state supports int, bool, String, enum, ActorRef and ActorTargets fields in this version");
             if (type.Targets && mutable) throw Error("STATE", "an ActorTargets field is val");
             string field = Name();
@@ -267,6 +269,7 @@ public static partial class OresStructuredParser
             while (!Take("end"))
             {
                 if (Current.Text is "let" or "val") ReadMailStateField(state ??= NewMailState(name));
+                else if (AtMigration) ReadMailMigration(key);
                 else if (Take("state"))
                 {
                     if (state is not null) throw Error("DUPLICATE", "actor state " + name);
@@ -339,6 +342,8 @@ public static partial class OresStructuredParser
                     if (state.Fields.Any(field => actor.Helpers.ContainsKey(field.Name)))
                         throw Error("DUPLICATE", "actor state field and method share a name");
                 }
+                ValidateMailMigrations(actor);
+                SwitchScope(sourceByIdentity[actor.Unit], actor.Receive.BodyStart);
                 foreach (NominalType message in actor.Contracts.Keys)
                 {
                     ValidateType(message);
@@ -554,9 +559,10 @@ public static partial class OresStructuredParser
             string state = actor.State is null ? "" : "actorState, ";
             bool Async(Method hook) => hook.Suspend || parksForOutput.Contains(hook);
             bool asyncStart = actor.Init is { } first && Async(first) || actor.Start is { } second && Async(second);
-            string identity = $"ActorKind.{(actor.Isolated ? "Private" : "Shared")}, \"{actor.Receive.Name["actor_".Length..^"_receive".Length]}\", {(actor.Serial ? "true" : "false")}";
+            string kind = $"ActorKind.{(actor.Isolated ? "Private" : "Shared")}";
+            string identity = $"{kind}, \"{actor.Receive.Name["actor_".Length..^"_receive".Length]}\", {(actor.Serial ? "true" : "false")}";
             Line(1, $"internal static SourceMailActorRef {SpawnIdentifier(actor.Key)}({signature}bool supervised = false, int mailboxCapacity = 0) =>");
-            Line(2, $"SourceHttpEnvironment.SpawnMailActor({identity}, {FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), supervised, mailboxCapacity);");
+            Line(2, $"SourceHttpEnvironment.SpawnMailActor({identity}, {FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), supervised, mailboxCapacity, {VersionIdentifier(actor.Key)});");
             if (usesTargets)
                 Line(1, $"internal static SourceMailActorSlot {ReserveIdentifier(actor.Key)}() => SourceHttpEnvironment.ReserveMailActor({identity});");
             Line(1, $"internal static Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> {FactoryIdentifier(actor.Key)}({signature.TrimEnd(',', ' ')}) =>");
@@ -575,6 +581,7 @@ public static partial class OresStructuredParser
                 (actor.TearDown is { } teardown ? ", " + Handler(teardown, "ending") : "") + ")";
             Line(3, asyncStart ? $"return {behavior};" : $"return Task.FromResult({behavior});");
             Line(2, "};");
+            EmitMailVersion(actor, kind, behavior);
         }
 
         // `Ok(n)` is the exit code. `Err` ends the program with a failure.

@@ -155,6 +155,11 @@ internal static class OwnedNominalInterfaceTests
         Emit("define module geo.shapes {" + body + "}" + Entry(use));
         Emit("define module geo {" + body + "}" + Entry("val b = new geo.Box(); return b.size + geo.one();"));
         Emit("define module geo.shapes {" + body + "}\ndefine module geo { pub fnc zero(): int { return 0; } }" + Entry("return geo.shapes.one() + geo.zero();"));
+        const string generic = " define pub class Cell<T> as val T item; pub constructor(T item) { self.item = item; } pub get(self)(): T { return self.item; } end" +
+            " pub fnc same<T>(T value): T { return value; } ";
+        const string generics = "val geo.shapes.Cell<int> c = new geo.shapes.Cell<int>(41); return c.get() + geo.shapes.same<int>(1);";
+        Emit("define module geo.shapes as" + generic + "end" + Entry(generics));
+        Emit("define module geo.shapes {" + generic + "}" + Entry(generics));
         // A name is free in every callable that does not use the path.
         const string shapes = "define module geo.shapes { fnc hidden(): int { return 1; } pub fnc one(): int { return 1; } }\n";
         Emit(shapes + "define class C as let int count = 40; pub plus(self)(int geo): int { return self.count + geo; }" +
