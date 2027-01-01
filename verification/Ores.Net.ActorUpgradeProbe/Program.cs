@@ -224,13 +224,14 @@ internal sealed class App : IAsyncDisposable
     internal Task Queued(string name, int count) => Queue(name, queued => queued >= count, "never had " + count);
     // Programs here ignore it when their own mailbox is full, so a test must not overrun it.
     internal Task Room(string name) => Queue(name, queued => queued < 256, "stays full of");
+    internal async Task<int> QueuedNow(string name) =>
+        int.Parse((await Ask("actors")).Split(';').Select(text => text.Split(' ')).Single(known => known[1] == name)[4]);
     private async Task Queue(string name, Func<int, bool> done, string what)
     {
         var clock = Stopwatch.StartNew();
         for (;; await Task.Delay(2))
         {
-            string[] actor = (await Ask("actors")).Split(';').Select(text => text.Split(' ')).Single(known => known[1] == name);
-            if (done(int.Parse(actor[4]))) return;
+            if (done(await QueuedNow(name))) return;
             if (clock.Elapsed > TimeSpan.FromSeconds(60)) throw new Failed($"{name} {what} messages\n{Text()}");
         }
     }
@@ -564,12 +565,25 @@ internal static class Scenarios
         {
             string next = await app.Load(image("till-field"));
             long till = (await app.Actor("Till")).Id;
-            app.Send("busy sale"); await app.Line("desk1 is busy"); await app.Queued("Till", 1);
-            Task<string> upgrade = app.Publish(till, next, 0);
-            while (!(await app.Actor("Till")).Upgrading) { }
-            if (app.Lines.Any(line => line.StartsWith("desk1 is done", StringComparison.Ordinal))) throw new Failed("the turn ended too early to test this");
-            Same(await upgrade, "Committed 1", "upgrade");
-            await app.Line("till1 busy 5/2");
+            // On a busy machine the turn can end before this has seen its message, so it gets a few turns.
+            for (int turn = 1, generation = 0; ; turn++)
+            {
+                bool Ended() => app.Lines.Count(line => line.StartsWith("desk1 is done", StringComparison.Ordinal)) >= turn;
+                if (turn > 20) throw new Failed("every turn ended too early to test this");
+                app.Send("busy sale"); await app.Line("desk1 is busy", turn);
+                while (await app.QueuedNow("Till") == 0 && !Ended()) { }
+                if (!Ended())
+                {
+                    Task<string> upgrade = app.Publish(till, next, generation);
+                    while (!upgrade.IsCompleted && !(await app.Actor("Till")).Upgrading) { }
+                    bool during = !Ended();
+                    Same(await upgrade, $"Committed {++generation}", "upgrade");
+                    await app.Line("till1 busy 5/2", turn);
+                    if (during) break;
+                    Same(await app.Publish(till, "1", generation), $"Committed {++generation}", "back for another turn");
+                }
+                else await app.Line("till1 busy 5/2", turn);
+            }
             await app.Finish();
         }),
         // The desk sends to the till while the till changes what it reads.

@@ -8,6 +8,7 @@ define actor Cart as
   let String customer = "";
   init(String customer, int number): void using state.write {
     self.handle_state(critical-write |s| -> { set s.customer <- copy! customer; });
+    stdio.println("v1 opens a cart");
   }
   receive(ActorMail<int> mail): void using state.write {
     val String line = self.handle_state(critical-write |s| -> {
