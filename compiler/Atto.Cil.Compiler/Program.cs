@@ -318,6 +318,7 @@ internal sealed partial class Parser
         var name = Peek;
         if (name.Length == 0 || !(name[0] is >= 'a' and <= 'z' or '_') ||
             name.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_')) ||
+            Ores.Net.Compiler.PrimitiveSpelling.IsSized(name) ||
             name is "fnc" or "pub" or "return" or "int" or "float" or "bool" or "val" or "let"
                 or "const" or "set" or "true" or "false" or "actor" or "unsafe" or "await" or "async"
                 or "susp" or "suspends" or "critical" or "trap" or "panic"
@@ -453,7 +454,8 @@ internal sealed partial class Parser
                         throw new CompilerError("E_COUNTED_READY_PROFILE", "invalid integer literal separator");
                 rawToken = rawToken.Replace("_", "", StringComparison.Ordinal);
             }
-            _tokens.Add(rawToken);
+            _tokens.Add(Ores.Net.Compiler.PrimitiveSpelling.Resolve(rawToken,
+                _tokens.Count > 0 && _tokens[^1] == "."));
             _offsets.Add(start);
             if (_tokens.Count > 8192) throw new CompilerError("E_LIMIT", "8192 token limit");
         }

@@ -161,8 +161,9 @@ public static partial class OresParser
         private string ReadVerifiedName()
         {
             var token = Current;
-            if (!IsSourceIdentifier(token.Text) || (StrictI64 && token.Text.StartsWith(StrictCellPrefix,StringComparison.Ordinal)) || token.Text is
-                "int" or "i32" or "type" or "fnc" or "val" or "let" or "return" or "pub" or "private" or "self")
+            if (!IsSourceIdentifier(token.Text) || (StrictI64 && token.Text.StartsWith(StrictCellPrefix,StringComparison.Ordinal)) ||
+                PrimitiveSpelling.IsSized(token.Text) || token.Text is
+                "int" or "type" or "fnc" or "val" or "let" or "return" or "pub" or "private" or "self")
                 throw new FormatException($"E_REFINEMENT_NAME: expected a name at offset {token.Offset}");
             _index++;
             return token.Text;
@@ -764,7 +765,7 @@ public static partial class OresParser
         {
             if (!_units.TryGetValue(name, out var unit))
                 throw new FormatException("E_UNIT_NAME: unknown unit");
-            if (refinementAliases.ContainsKey(name) || name is "int" or "i64" or "i32")
+            if (refinementAliases.ContainsKey(name) || name is "int" or "i32")
                 throw new FormatException("E_UNIT_NAME: ambiguous unit and type target");
             if (!term.Type.Unit.IsScalar)
                 throw new FormatException("E_UNIT_ATTACHMENT: unit attachment requires dimensionless scale one");
@@ -787,7 +788,7 @@ public static partial class OresParser
                 target with { Range = range }, term.Height + 1, term.UpperBounds);
         }
 
-        private RefinedQuantity ReadVerifiedCastTarget() => Take("i64") ? RefinedQuantity.Scalar : ReadRefinedType();
+        private RefinedQuantity ReadVerifiedCastTarget() => ReadRefinedType();
 
         private QuantityTerm ReadAndApplyVerifiedCast(int at, QuantityTerm term)
         {

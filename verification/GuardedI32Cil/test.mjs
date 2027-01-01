@@ -13,10 +13,17 @@ function emit(source,mode){const file=join(dir,'guest'+(++id)+'.atto'),dll=file+
 function compile(source,mode){const {dll,r}=emit(source,mode);assert.equal(r.status,0,r.stderr);assert.ok(existsSync(dll));return dll;}
 function execute(dll,vectors){const r=run([host,dll,...vectors.map(String)]);assert.equal(r.status,0,r.stderr);assert.equal(r.stderr,'');return r.stdout.trim().split(/\r?\n/);}
 try{
-let values=0,traps=0,denials=0;
-for(const c of f.positive)for(const mode of [false,true]){const dll=compile(c.source,mode);assert.deepEqual(execute(dll,f.vectors),c.expected.map(String),c.id);values+=f.vectors.length;}
-for(const c of f.negative){const dll=compile(c.source,false);assert.deepEqual(execute(dll,[c.overflowWitness]),['OVERFLOW'],c.id);traps++;const d=emit(c.source,true);assert.equal(d.r.status,2,c.id);assert.ok(!existsSync(d.dll));assert.match(d.r.stderr,/E_CHECKED_I32_UNPROVEN/);denials++;}
-assert.deepEqual([values,traps,denials],[180,8,8]);
-for(const source of ['pub fnc main(int x): i32 { return x; }','pub fnc main(i32 x): i32 { return missing; }','pub fnc main(i32 x): i32 { const i32 x = 1; return x; }','pub fnc main(i32 x): i32 { return 2147483648; }','pub fnc main(i32 x): i32 { return '+ '('.repeat(34)+'x'+')'.repeat(34)+'; }'])for(const mode of [false,true]){const d=emit(source,mode);assert.equal(d.r.status,2);assert.ok(!existsSync(d.dll));assert.match(d.r.stderr,/E_CHECKED_I32_SOURCE/);}
-console.log('NET_GUARDED_I32_CIL_PASS values=180 traps=8 static_denials=8 source_denials=10');
+for (const [name, spell] of [
+  ["i32", source => source],
+  ["int32", source => source.replace(/\bi32\b/g, "int32")],
+  ["mixed", source => source.replace("main(i32 ", "main(int32 ")],
+]) {
+  console.log("checked integer spelling", name);
+  let values=0,traps=0,denials=0;
+  for(const c of f.positive)for(const mode of [false,true]){const dll=compile(spell(c.source),mode);assert.deepEqual(execute(dll,f.vectors),c.expected.map(String),c.id);values+=f.vectors.length;}
+  for(const c of f.negative){const dll=compile(spell(c.source),false);assert.deepEqual(execute(dll,[c.overflowWitness]),['OVERFLOW'],c.id);traps++;const d=emit(spell(c.source),true);assert.equal(d.r.status,2,c.id);assert.ok(!existsSync(d.dll));assert.match(d.r.stderr,/E_CHECKED_I32_UNPROVEN/);denials++;}
+  assert.deepEqual([values,traps,denials],[180,8,8]);
+  for(const source of ['pub fnc main(int x): i32 { return x; }','pub fnc main(i32 x): i32 { return missing; }','pub fnc main(i32 x): i32 { const i32 x = 1; return x; }','pub fnc main(i32 x): i32 { return 2147483648; }','pub fnc main(i32 x): i32 { return '+ '('.repeat(34)+'x'+')'.repeat(34)+'; }'])for(const mode of [false,true]){const d=emit(spell(source),mode);assert.equal(d.r.status,2);assert.ok(!existsSync(d.dll));assert.match(d.r.stderr,/E_CHECKED_I32_SOURCE/);}
+  console.log('NET_GUARDED_I32_CIL_PASS values=180 traps=8 static_denials=8 source_denials=10');
+}
 }finally{rmSync(dir,{recursive:true,force:true});}

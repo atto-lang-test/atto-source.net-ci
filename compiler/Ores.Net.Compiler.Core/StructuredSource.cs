@@ -1497,6 +1497,7 @@ public static partial class OresStructuredParser
             }
             var tokenText = source[offset..index];
             if (tokenText is "susp" or "⧖" or "∂") tokenText = "suspends";
+            tokenText = PrimitiveSpelling.Resolve(tokenText, previousToken == ".");
             if (tokenText == "import" && !moduleMode)
                 throw new FormatException("source imports require verified module graph lowering");
             if (tokenText == "enum" && !ownedNominal)
