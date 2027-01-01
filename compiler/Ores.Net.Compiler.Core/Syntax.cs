@@ -1629,6 +1629,7 @@ public static partial class OresParser
             while (Current.Text is "*" or "/")
             {
                 char op = Current.Text[0];
+                if (op == '/' && unsignedScalar) throw IntDivision.Refuse(Current.Offset);
                 // A quantity slash has an exact signed-i64 profile. Plain
                 // int/int keeps the existing source rule; checked int/int
                 // division remains unsupported in this i64-only bootstrap.
@@ -1637,7 +1638,7 @@ public static partial class OresParser
                         "Checked integer division requires typed guest error lowering; unsupported in the i64 source subset");
                 _index++;
                 var rhs = ParseIdentityCast(depth + 1);
-                left = op == '/' && !unsignedScalar
+                left = op == '/'
                     ? new QuantityDivision(left, rhs)
                     : new Binary(op, left, rhs);
             }
