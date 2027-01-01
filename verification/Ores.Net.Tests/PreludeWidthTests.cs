@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text.RegularExpressions;
 using Ores.Net.Compiler;
 
 /// <summary>int, i64 and int64 are one type with no import; other sized names
@@ -65,6 +66,65 @@ internal static class PreludeWidthTests
             if (!Task(t).SequenceEqual(Task("int"))) throw new Exception("Task source differs for " + t);
         }
 
+        // Readers with a lexer of their own.
+        void Alike(string source, Func<string, string?> compile)
+        {
+            string? expected = compile(source);
+            if (string.IsNullOrEmpty(expected)) throw new Exception("No result for " + source);
+            foreach (var t in Same)
+            {
+                string spelled = Regex.Replace(source, @"\bint\b", t);
+                if (compile(spelled) != expected) throw new Exception("Different result for " + spelled);
+            }
+        }
+        Alike("define actor Flag as receive(ActorMail<int> amount):void { return; } reset(int n):void { return; } end",
+            source => string.Join(" ", OresActorDeclarationParser.Parse(source).Actors.Single().Handlers
+                .SelectMany(handler => handler.Parameters)));
+        Alike("""
+            define actor Worker as
+              init { int seed; int step; }
+              let int count;
+              on_start(): void {
+                const data = self.take_init();
+                self.handle_state(critical-write |s| -> { s.count = data.seed + data.step; });
+                return;
+              }
+              receive(ActorMail<String> mail): void {
+                self.send(self.handle_state(critical-read |s| -> s.count));
+                self.end();
+                return;
+              }
+            end
+            pub async routine main(): void {
+              let int step = 2;
+              val left = spawn Worker() with { init { step = step; seed = 40; } };
+              step = 9;
+              val right = spawn Worker() with { init { seed = 40; step = step; } };
+              await left.get_ready();
+              await right.get_ready();
+              left.send("go");
+              right.send("go");
+              val a = (await left.outputs.next()).value.unwrap();
+              val b = (await right.outputs.next()).value.unwrap();
+              stdio.stdout.write(a.value);
+              stdio.stdout.write("|");
+              stdio.stdout.write(b.value);
+              await left.get_done();
+              await right.get_done();
+              return;
+            }
+            """, OresActorDeclarationParser.TryEmitStartup);
+        Alike(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "AwaitCounter.atto")),
+            source => System.Text.Json.JsonSerializer.Serialize(OresParser.InspectActorAwait(source)));
+        Alike("define durable actor Ledger as state balance: int = -7; state open: bool = true; end",
+            OresParser.EmitDurableScalarV1);
+        Alike("fnc main(): Future<int> { return Future.from_task(task { return 42; }); }",
+            source => OresAsyncSourceSlice.Parse(source).ToString());
+        Alike("pub gen* values(): Iterator<int> { yield 20; yield 22; return; }",
+            source => string.Join(",", OresGeneratorV1Compiler.Compile(source).CopyYields()));
+        Alike(NominalEnumV1GuestTests.Source,
+            source => Execute(OresNominalEnumV1.LowerModule(source)) is 20L ? "20" : null);
+
         // Nominal programs, including type aliases.
         string Nominal(string t) => OresStructuredParser.EmitOwnedNominalCSharp($$"""
             type Count = {{t}};
@@ -118,14 +178,16 @@ internal static class PreludeWidthTests
         if (result is not 42L) throw new Exception($"Wrong result {result} for {source}");
     }
 
-    private static object? Execute(string source)
+    private static object? Execute(string source) => Execute(Lower(source));
+
+    private static object? Execute(VerifiedCfgModule module)
     {
         var dir = Directory.CreateTempSubdirectory("atto-width-");
         var loader = new AssemblyLoadContext("width", isCollectible: true);
         try
         {
             string file = Path.Combine(dir.FullName, "OresGenerated.dll");
-            CilEmitter.EmitLibrary(Lower(source), file);
+            CilEmitter.EmitLibrary(module, file);
             using var input = File.OpenRead(file);
             return loader.LoadFromStream(input).GetType("Oreslang.Generated.OresProgram", true)!
                 .GetMethod("Run", BindingFlags.Static | BindingFlags.Public)!.Invoke(null, null);

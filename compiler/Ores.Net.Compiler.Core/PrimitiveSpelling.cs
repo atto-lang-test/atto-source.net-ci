@@ -4,7 +4,7 @@ namespace Ores.Net.Compiler;
 /// Import-free spellings that name a type this compiler already knows under
 /// another word. Lexers resolve them once, so no parser sees two spellings.
 /// </summary>
-internal static class PrimitiveSpelling
+public static class PrimitiveSpelling
 {
     /// <summary>A name directly after '.' is a member, never a type.</summary>
     public static string Resolve(string word, bool afterDot) => afterDot ? word : word switch

@@ -110,7 +110,7 @@ internal sealed class Parser
             }
             else if (!"(){}:;,<>-".Contains(c))
                 throw new PreviewError("E_LEX");
-            _tokens.Add(source[start..i]);
+            _tokens.Add(Ores.Net.Compiler.PrimitiveSpelling.Resolve(source[start..i], false));
             if (_tokens.Count > MaxTokens) throw new PreviewError("E_LIMIT");
         }
         _tokens.Add("<eof>");

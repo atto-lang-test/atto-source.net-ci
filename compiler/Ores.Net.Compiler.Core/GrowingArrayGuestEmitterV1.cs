@@ -19,7 +19,7 @@ public sealed class GrowingArrayGuestEmitterV1 {
             if(source[i] is ' ' or '\t' or '\n' or '\r'){i++;continue;}
             Match m=Token.Match(source,i);
             if(!m.Success||m.Index!=i||tokens.Count>=1024)throw Deny();
-            tokens.Add(m.Value);i+=m.Length;
+            tokens.Add(PrimitiveSpelling.Resolve(m.Value,tokens.Count>0&&tokens[^1]=="."));i+=m.Length;
         }
     }
     private bool Eat(string s){if(at>=tokens.Count||tokens[at]!=s)return false;at++;return true;}
