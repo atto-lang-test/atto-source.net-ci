@@ -52,6 +52,11 @@ start pair2-next counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by =
 start pair3 counter "$pair" 's/(int, int) by/(int, int, int) by/' 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[2];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2, 3)))/'
 start counter-init counter 's/init(int first)/init(int first, bool again)/' 's/Counter(5)/Counter(5, true)/'
 start counter-serial counter 's/define actor/define serial actor/'
+start lists lists
+start lists-next lists 's/"one"/"two"/'
+# The columns are other ones now, so the old elements do not fit.
+start lists-row lists 's/pub let bool even;/pub let bool odd;/; s/self\.even/self.odd/; s/row\.even/row.odd/'
+start lists-more lists 's/^  let Array<int> seen.*/&\n  let Array<int> extra = new Array<int>();/'
 start counter-retyped counter "s/$label/let int label = 1;/" 's/+ label +/+ to_string(label) +/'
 start counter-renamed counter 's/label/title/g'
 start counter-wrong-block counter 's/label/title/g' 's/  init(int first)/  upgrade from (int count, String name) as |old, s| -> { s.title = old.name; }\n&/'

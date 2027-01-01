@@ -17,6 +17,10 @@ chapter 27.
 - `init` and `on_start` do not run again. A later restart after a failure runs
   `on_start` of the current code and keeps the state.
 - `tear_down` runs from the current code.
+- `Array` and `InvertedArray` fields keep their elements. They are copied into
+  the array classes of the new program, if the element type is the same, with
+  every field of a class. An actor with such a field cannot have migration
+  blocks yet.
 
 ## What is refused
 
