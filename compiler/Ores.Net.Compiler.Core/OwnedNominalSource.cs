@@ -389,6 +389,7 @@ public static partial class OresStructuredParser
                 return argument;
             }
             if (AtFunctionType() && TryReadFunctionType(resultPosition, out NominalType function)) return function;
+            if (TryReadAlias(out NominalType named)) return named;
             if (Take("("))
             {
                 NominalType element = ReadType();
@@ -469,6 +470,8 @@ public static partial class OresStructuredParser
 
         private string NominalName()
         {
+            if (TryReadAlias(out NominalType alias))
+                return alias.Argument is null && !alias.Copy && !alias.Void ? alias.Name : throw Error("TYPE", "expected the name of a class");
             string name = QualifierOrName();
             if (!Take(".")) return currentScope.Canonical(name);
             if (!currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) ||
@@ -1045,6 +1048,7 @@ public static partial class OresStructuredParser
 
         private void ReadDeclarations(bool allowLibrary)
         {
+            DiscoverAliases();
             DiscoverTemplates();
             DiscoverEnums();
             DiscoverTargets();
@@ -1081,7 +1085,8 @@ public static partial class OresStructuredParser
                 while (Current.Text.Length != 0 && (!module || Current.Text != "end"))
                 {
                     bool isPublic = Take("pub");
-                    if (Take("declare")) ReadForwardActor();
+                    if (AtAlias(index, "=")) SkipAlias();
+                    else if (Take("declare")) ReadForwardActor();
                     else if (Current.Text is "mtd" || Current.Text is "susp" or "suspends" && tokens[index + 1].Text == "mtd")
                     {
                         bool suspendsMethod = Take("susp") || Take("suspends");
@@ -1092,6 +1097,7 @@ public static partial class OresStructuredParser
                     {
                         if (!isPublic) isPublic = Take("pub");
                         if (AtEnumDeclaration(index)) { SkipEnumDeclaration(); continue; }
+                        if (AtAlias(index, "as")) { SkipAlias(); continue; }
                         if (Current.Text is "actor" or "isolated" or "shared" or "serial" or "unary")
                         {
                             if (IsMailActorDeclaration(index, out _)) ReadMailActor(isPublic);
@@ -1144,6 +1150,7 @@ public static partial class OresStructuredParser
                 }
             }
             FinishMailActors();
+            CheckAliases();
             InferReceivers();
             foreach (Class owner in classes.Values.ToArray()) ValidateClass(owner);
             ValidateNominalFieldDefaults();
@@ -2087,7 +2094,7 @@ public static partial class OresStructuredParser
                         tokens[subject + 3].Text == "over";
                     returns = nominalMail ? ReadLocalMailMatch(indentation) : ReadChannelWriteMatch(indentation);
                 }
-                else if (Current.Text == "val" && index + 1 < tokens.Count && tokens[index + 1].Text == "(" && AtTupleDestructure())
+                else if (Current.Text is "val" or "let" or "const" && index + 1 < tokens.Count && tokens[index + 1].Text == "(" && AtTupleDestructure())
                     ReadTupleDestructure(indentation);
                 else if (Current.Text is "val" or "let" or "const")
                 {
@@ -2403,6 +2410,7 @@ public static partial class OresStructuredParser
                 classes.ContainsKey(currentScope.Canonical(Current.Text)) || FindEnum(Current.Text) is not null ||
                 Current.Text == "DeliveryReport" && usesTargets || AtFunctionType() || typeArguments?.ContainsKey(Current.Text) == true ||
                 templates.ContainsKey(currentScope.Canonical(Current.Text)) ||
+                aliases.ContainsKey((currentScope, Current.Text)) && tokens[index + 1].Text is not ("=" or ":" or "as") ||
                 currentScope.Imports.ContainsKey(Current.Text) && index + 1 < tokens.Count && tokens[index + 1].Text == ".")
             {
                 annotation = ReadType();
@@ -2856,6 +2864,7 @@ public static partial class OresStructuredParser
                 // selection and other nested expressions check their own use.
                 Value result = Expression(expected: expectedExpression, argumentMode: argumentMode,
                     awaitOperand: awaitOperand);
+                if (Take(",")) return TupleConstructor(result);
                 Expect(")");
                 return result with { Code = "(" + result.Code + ")" };
             }
@@ -3175,21 +3184,24 @@ public static partial class OresStructuredParser
             return Call(target, TypeIdentifier(owner.Name) + ".", null);
         }
 
-        private Value TupleConstructor()
+        // `Tuple.of(a, b)`, or `(a, b)` after its first element and comma.
+        private Value TupleConstructor(Value? read = null)
         {
-            Expect("(");
+            bool first = read is not null;
+            if (!first) Expect("(");
             var elements = new List<string>();
             NominalType? elementType = null;
             do
             {
                 if (elements.Count == 64) throw Error("LIMIT", "fixed tuple arity budget");
-                Value element = Expression(expected: elementType);
+                Value element = read ?? Expression(expected: elementType);
+                read = null;
                 if (!element.Type.Scalar)
                     throw Error("TYPE", "fixed homogeneous tuple supports Copy scalar elements");
                 elementType ??= element.Type;
                 RequireType(element, elementType);
                 elements.Add(element.Code);
-            } while (Take(","));
+            } while (elements.Count == 1 && first || Take(","));
             Expect(")");
             var type = new NominalType("Tuple", elementType, Arity: elements.Count);
             fixedTupleArities.Add(elements.Count);

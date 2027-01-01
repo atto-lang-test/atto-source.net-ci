@@ -199,7 +199,8 @@ public static partial class OresStructuredParser
                     } while (Take(","));
                     Expect("|");
                 }
-                if (Take(":") || TakeTypeArrow(thin: false)) result = ReadSingleType();
+                // As after a callable's `:`, `(A, B) ->` is a tuple and then the body.
+                if (afterResult = Take(":") || TakeTypeArrow(thin: false)) result = ReadSingleType();
                 Expect("->");
                 bool block = Take("{");
                 if (block) Expect("return");
