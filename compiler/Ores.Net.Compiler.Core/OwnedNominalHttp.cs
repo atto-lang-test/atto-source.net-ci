@@ -143,12 +143,12 @@ public static partial class OresStructuredParser
                 if (actor.Unary)
                 {
                     Line(2, $"{key} => ActorHttpEndpoint.Unary(ActorKind.{kind}, static (context, request) =>");
-                    Line(3, $"{CallableCode(actor.Receive)}(new SourceUnaryHttpMail(context, request))),");
+                    Line(3, $"{CallableCode(actor.Receive)}(new SourceUnaryHttpMail(context, request))) with {{ SourceName = {key} }},");
                     continue;
                 }
                 string settings = $"SourceEndsAfterResponse = {actor.EndAfterResponse.ToString().ToLowerInvariant()}, " +
                     $"SourceSerial = {actor.Serial.ToString().ToLowerInvariant()}, " +
-                    $"SourceGeneralAsync = {actor.GeneralAsync.ToString().ToLowerInvariant()}";
+                    $"SourceGeneralAsync = {actor.GeneralAsync.ToString().ToLowerInvariant()}, SourceName = {key}";
                 string stateArgument = actor.State is not null ? "actorState, " : "";
                 string receiveCall = $"{CallableCode(actor.Receive)}({stateArgument}mail)";
                 string receiveCode = actor.GeneralAsync
@@ -160,11 +160,18 @@ public static partial class OresStructuredParser
                     Line(2, "{");
                     Line(3, "AfterResponse = static (context, runtime) => runtime.Stop(context.Self),");
                     Line(3, settings + ",");
-                    Line(3, "CreateSourceIncarnation = static () =>");
+                    // Stored values are those of a worker that changes its code.
+                    // It started long ago, and a null leaves a field at its literal.
+                    Line(3, "CreateSourceIncarnation = static stored =>");
                     Line(3, "{");
+                    IReadOnlyList<Field> fields = actor.State?.Fields ?? [];
                     if (actor.State is { } state)
+                    {
                         Line(4, $"var actorState = new {TypeIdentifier(state.Name)}();");
-                    if (actor.OnStart is not null) Line(4, "bool started = false;");
+                        for (int at = 0; at < fields.Count; at++)
+                            Line(4, $"if (stored?[{at}] is {TypeCode(fields[at].Type)} stored{at}) actorState.{FieldIdentifier(fields[at].Name)} = stored{at};");
+                    }
+                    if (actor.OnStart is not null) Line(4, "bool started = stored is not null;");
                     Line(4, $"return new ActorHttpEndpoint(ActorKind.{kind}, (context, exchange) =>");
                     Line(4, "{");
                     Line(5, "var mail = new SourceHttpMail(context, exchange);");
@@ -178,7 +185,8 @@ public static partial class OresStructuredParser
                     }
                     Line(5, receiveCode);
                     if (!actor.GeneralAsync) Line(5, "mail.ValidateTerminalAwait();");
-                    Line(4, "}) { AfterResponse = static (context, runtime) => runtime.Stop(context.Self), " + settings + " };");
+                    Line(4, "}) { AfterResponse = static (context, runtime) => runtime.Stop(context.Self), " + settings +
+                        $", SourceState = {(fields.Count == 0 ? "static " : "")}() => [{string.Join(", ", fields.Select(field => "actorState." + FieldIdentifier(field.Name)))}] }};");
                     Line(3, "}");
                     Line(2, "},");
                 }

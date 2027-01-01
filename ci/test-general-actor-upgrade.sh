@@ -89,6 +89,21 @@ start shop-v2 shop 's/"v1 /"v2 /'
 up='upgrade from (int asked, String customer) as |old, s| -> { s.total = old.asked; s.customer = old.customer; }'
 down='downgrade to (int asked, String customer) as |cur, s| -> { s.asked = cur.total; s.customer = cur.customer; }'
 start shop-state shop 's/"v1 /"v2 /; s/set s\.asked <- s\.asked/set s.total <- s.total/; s/to_string(s\.asked)/to_string(s.total)/' "s/let int asked = 0;/let int total = 0; $up $down/"
+# HTTP actors. The field of web-more has a literal, and that of web-started gets its value from on_start.
+start web web
+start web-v2 web 's/"v1 /"v2 /'
+start web-broken web 's|if target eq "/count/broken" do|if count > 0 do|; s/"v1 /"v2 /'
+start web-panics web 's/    val String target = request.target;/&\n    if count > 0 do panic! new Error("asked to fail"); fi/'
+start web-more web 's/"v1 /"v3 /; s/let String name = "none";/& let int extra = 41;/; s/to_string(count) + " " + name/& + " " + to_string(self.handle_state(critical-read |s| -> s.extra))/'
+start web-started web 's/let String name = "none";/& let int extra = 41;/; s/set s.name <- "started";/& set s.extra <- 42;/'
+start web-renamed web '/^define actor Counter/,/^end/s/count\([ ;)]\)/number\1/g'
+start web-unary web '/^define actor Fresh/,/^end/c\
+define unary http actor Fresh receives HttpRequest sends HttpResponse as\
+  susp receive(ActorMail<HttpRequest> mail): HttpResponse {\
+    return http.response(200, "text/plain", "v2 fresh");\
+  }\
+end'
+start web-serial web 's/define isolated actor Solo/define serial actor Solo/'
 for pid in "${pids[@]}"; do wait "$pid"; done
 # What the compiler says before an upgrade. The probe compares it with the live answer.
 check() { # OLDER NEWER EXPECTED_STATUS
@@ -99,12 +114,20 @@ check() { # OLDER NEWER EXPECTED_STATUS
 }
 pids=()
 for name in init serial retyped renamed wrong-block started; do check counter "counter-$name" 1 & pids+=($!); done
+for name in renamed started serial; do check web "web-$name" 1 & pids+=($!); done
+check web web-more 0 & pids+=($!)
 check counter counter-more 0 & pids+=($!)
 check desk desk-variants 0 & pids+=($!)
 check desk till-field 0 & pids+=($!)
 check counter relay1 1 & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 echo "E_UPGRADE_ACTOR_REMOVED: actor Counter: not defined by this version" | diff - "$work/relay1.refused"
+echo "E_UPGRADE_SEAM_INCOMPATIBLE: actor Solo: the actor kind changed" | diff - "$work/web-serial.refused"
+diff - "$work/web-more.allowed" <<'END'
+actor Counter: can be upgraded while it runs
+actor Solo: can be upgraded while it runs
+actor Fresh: can be upgraded while it runs
+END
 diff - "$work/desk-variants.allowed" <<'END'
 actor Till: can be upgraded while it runs
 actor Desk: can be upgraded while it runs
