@@ -366,8 +366,10 @@ internal static class AttoDurableKeyedActorsChecks
             Require(h.RunAll().Failure?.Message.Contains("the migration block failed") == true, "stopped");
             Equal(0, h.Actors(), "no actor is left behind");
             h.Table.Resume("k", Resume.Discard); // drops m2; the state stays v1's
+            h.Table.Tell("k", "m3", 2);
+            Require(h.RunAll().Failure?.Message.Contains("the migration block failed") == true, "stopped again");
         }
-        Run(file, Counter_M2.Generation, "k", 3, "m3/0=15033", 2); // average 13 / 1
+        Run(file, Counter_M2.Generation, "k", 3, "m3/0=15033"); // average 13 / 1
         // v3 has no way from v2's state. v5 does, and does not run on_start, which would set origin to 100.
         Run(file, Counter_M3.Generation, "k", 4, "removed field average", 1);
         Run(file, Counter_M5.Generation, "k", 4, "m4/0=16017"); // origin is minus the average, -13
