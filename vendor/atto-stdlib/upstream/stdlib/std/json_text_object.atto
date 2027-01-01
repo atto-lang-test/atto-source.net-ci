@@ -181,7 +181,7 @@ define pub module json_text_object as
 
   // Append one RFC 8259 string value to a scalar buffer. The caller owns
   // the buffer and the aggregate-output budget. No machine-specific encoding.
-  pub fnc append_quoted(borrow! mut Array<int> output, String text) -> void {
+  pub fnc append_quoted(mut Array<int> output, String text) -> void {
     output.add(34);
     val points = text.codepoints();
     for (const scalar of points) {

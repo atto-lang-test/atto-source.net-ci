@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Ores.Net.Runtime;
+using Ores.Net.Runtime.Http;
 
 namespace Ores.Net.Compiler;
 
@@ -332,6 +334,10 @@ public static partial class OresStructuredParser
                 : type.Name;
         }
 
+        /// <summary>What the runtime will compare, for a check before the program runs.</summary>
+        internal IReadOnlyList<SourceActorContract> ActorContracts => [.. actorContracts.Values];
+        private readonly Dictionary<string, SourceActorContract> actorContracts = new(StringComparer.Ordinal);
+
         private static string VersionIdentifier(string key) => "Version_" + key;
 
         // One per message type, or null if a message cannot be written down for another program.
@@ -350,6 +356,14 @@ public static partial class OresStructuredParser
                 $"new([{string.Join(", ", block.Header.Select(field => FieldCode(field, false)))}], {block.Identifier})")) + "]";
             string?[] messages = actor.Contracts.Keys.Select(MessageCode).ToArray();
             Parameter[] initial = (actor.Init?.Parameters ?? []).ToArray();
+            SourceActorField Described(Field field, bool starts) => new(field.Name, Definition(field.Type), starts);
+            IReadOnlyList<SourceActorField>[] Headers(bool reverse) => blocks.Where(block => block.Reverse == reverse)
+                .Select(block => (IReadOnlyList<SourceActorField>)block.Header.Select(field => Described(field, false)).ToArray()).ToArray();
+            actorContracts[actor.Key] = new(QualifiedName(actor.Key, actor.Unit), Enum.Parse<ActorKind>(kind[(kind.IndexOf('.') + 1)..]), actor.Serial,
+                initial.Select(formal => Definition(formal.Type)).ToArray(),
+                messages.Contains(null) ? null : actor.Contracts.Keys.Select(type => Definition(type)).ToArray(),
+                (actor.State?.Fields ?? []).Select(field => Described(field, LiteralField(field) && !replaced.Contains(field.Name))).ToArray(),
+                Headers(reverse: false), Headers(reverse: true));
             Line(1, $"internal static readonly SourceActorVersion {VersionIdentifier(actor.Key)} = new(\"{QualifiedName(actor.Key, actor.Unit)}\", {kind},");
             Line(2, $"{(actor.Serial ? "true" : "false")}, [{string.Join(", ", initial.Select(formal => $"\"{Definition(formal.Type)}\""))}],");
             Line(2, messages.Contains(null) ? "null," : $"[{string.Join(", ", messages)}],");
@@ -364,7 +378,36 @@ public static partial class OresStructuredParser
             Line(3, $"return {behavior};");
             Line(2, "},");
             Line(2, $"{FactoryIdentifier(actor.Key)}({string.Join(", ", initial.Select(_ => "default!"))}),");
-            Line(2, $"{Blocks(reverse: false)}, {Blocks(reverse: true)});");
+            string end = $") {{ InitialNames = [{string.Join(", ", initial.Select(formal => $"\"{formal.Name}\""))}] }};";
+            Line(2, $"{Blocks(reverse: false)}, {Blocks(reverse: true)}{(CanStartElsewhere(actor) ? "," : end)}");
+            if (!CanStartElsewhere(actor)) return;
+            if (initial.Length == 0) Line(2, $"static _ => {FactoryIdentifier(actor.Key)}(){end}");
+            else
+            {
+                Line(2, "static text =>");
+                Line(2, "{");
+                Line(3, "ReadOnlySpan<char> cells = text;");
+                Line(3, $"return {FactoryIdentifier(actor.Key)}({string.Join(", ", initial.Select(formal => ReadCell(formal.Type)))});");
+                Line(2, "}" + end);
+            }
+        }
+
+        // A rollout may start a new actor from another program. Its arguments go
+        // there as a message would.
+        private bool CanStartElsewhere(LocalActor actor) => (actor.Init?.Parameters ?? []).All(formal => Storable(formal.Type));
+
+        /// <summary>The last arguments of a spawn. One writes the init arguments
+        /// down if they are needed, the other tells which customer, or whatever an
+        /// argument names, the actor belongs to.</summary>
+        private string InitialCode(LocalActor actor, IReadOnlyList<string> arguments)
+        {
+            if (!CanStartElsewhere(actor)) return "";
+            Parameter[] formals = (actor.Init?.Parameters ?? []).ToArray();
+            string written = string.Concat(formals.Zip(arguments, (formal, code) => WriteCell(formal.Type, code) + " "));
+            string initial = written.Length == 0 ? ", static () => \"\"" : $", () => {{ var cells = new StringBuilder(); {written}return cells.ToString(); }}";
+            string keys = string.Concat(Enumerable.Range(0, formals.Length).Where(at => formals[at].Type == Int || formals[at].Type == Text)
+                .Select(at => $"{at + 1} => SourceActorVersion.Key({arguments[at]}), "));
+            return keys.Length == 0 ? initial : initial + $", key: at => at switch {{ {keys}_ => null }}";
         }
 
         private void EmitMailVersions()

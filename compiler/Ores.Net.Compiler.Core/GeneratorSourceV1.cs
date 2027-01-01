@@ -172,7 +172,7 @@ public static class OresGeneratorV1Compiler
             return value;
         }
 
-        private static bool IsReservedIdentifier(string value) => value is
+        private static bool IsReservedIdentifier(string value) => PrimitiveSpelling.IsSized(value) || value is
             "import" or "from" or "as" or "extends" or "implements" or
             "try" or "catch" or "throw" or "raise" or "panic" or "recover" or "finally" or
             "end" or "fi" or "if" or "do" or "else" or "then" or "new" or
@@ -271,7 +271,7 @@ public static class OresGeneratorV1Compiler
             while (_index < source.Length &&
                    source[_index] is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '_')
                 _index++;
-            value = source[start.._index];
+            value = PrimitiveSpelling.Resolve(source[start.._index], false);
             return true;
         }
 

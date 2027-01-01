@@ -354,6 +354,7 @@ public static class ExplicitExportSyntax
     }
 
     private static bool IsRuntimeTypeWord(string value) =>
+        PrimitiveSpelling.IsSized(value) ||
         value is "string" or "String" or "int" or "float" or "bool" or "void";
 
     private static bool IsIdentifier(string value)

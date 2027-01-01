@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Ores.Net.Runtime.Net;
 
 namespace Ores.Net.Runtime;
 
@@ -109,6 +110,7 @@ public sealed class ActorContext
 {
     private readonly ActorArena _arena;
     private readonly ActorArenaTurn _turn;
+    private readonly ActorRuntime _issuer;
     private readonly ActorExecutionStack _stack;
     private readonly object _guestFrameGate = new();
     private readonly List<ActorStackFrameHandle> _guestFrames = new();
@@ -118,13 +120,16 @@ public sealed class ActorContext
     private List<(Action Commit, Action Discard)>? _hostSends;
     private readonly ActorIoEnvelope _io;
     private int _ioInputRecordsRead;
+    private readonly ActorNativeQuicResources _nativeQuic;
 
     internal int IoInputRecordsRead => _ioInputRecordsRead;
 
-    internal ActorContext(ActorRef self, ActorKind kind,
+    internal ActorContext(ActorRuntime issuer, ActorRef self, ActorKind kind,
         ActorArena arena, ActorArenaTurn turn,
-        ActorExecutionContext execution, ActorIoEnvelope io)
+        ActorExecutionContext execution, ActorIoEnvelope io,
+        ActorNativeQuicResources nativeQuic)
     {
+        _issuer = issuer;
         Self = self;
         Kind = kind;
         _arena = arena;
@@ -132,6 +137,7 @@ public sealed class ActorContext
         _stack = execution.Stack;
         Execution = execution;
         _io = io;
+        _nativeQuic = nativeQuic;
     }
 
     public ActorRef Self { get; }
@@ -174,6 +180,9 @@ public sealed class ActorContext
     // Host capability providers must enforce the same physical-turn authority
     // as actor memory access. A retained context is not a reusable credential.
     internal void ValidateActiveTurn() => _arena.ValidateActiveTurn(_turn);
+
+    internal ActorArena OwnerArena => _arena;
+    internal ActorQuicOperation RegisterQuicOperation() => _nativeQuic.Register(this);
 
     // A trusted typed unary transport stages a private reply during the
     // current receive. Validation and physical turn exit happen before the
@@ -236,6 +245,17 @@ public sealed class ActorContext
         _commitHostReply = null;
         _discardHostReply = null;
         discard?.Invoke();
+    }
+
+    // The issuer is runtime-minted, never recovered from numeric ActorRef IDs.
+    // A retained context or context from another runtime cannot authenticate
+    // an application-domain singleton lookup outside its physical actor turn.
+    internal void ValidateIssuedBy(ActorRuntime expected)
+    {
+        if (!ReferenceEquals(_issuer, expected))
+            throw new InvalidOperationException(
+                "ORES-SINGLETON-FOREIGN-RUNTIME: actor context belongs to another runtime");
+        ValidateActiveTurn();
     }
 
     public ActorArenaHandle AllocatePersistent(int bytes, int alignment = 8) =>
@@ -460,7 +480,7 @@ public sealed class ActorContext
 /// its actor-domain token performs finalization after the current physical
 /// turn. Root/provider continuations may use a distinct control pool.
 /// </summary>
-public sealed class ActorRuntime : IDisposable
+public sealed class ActorRuntime : IDisposable, IAsyncDisposable
 {
     [ThreadStatic]
     private static ActorRuntime? s_currentRuntime;
@@ -494,11 +514,23 @@ public sealed class ActorRuntime : IDisposable
                 "; use a turn-scoped actor capability instead");
     }
 
+    // Host-bootstrap identity is minted once by each originating runtime,
+    // and flows only through the host's ExecutionContext. A captured runtime
+    // reference is insufficient to mint a singleton host controller.
+    // Weak locator: ambient host contexts must not root retired runtimes.
+    private sealed record SingletonHostBootstrap(
+        WeakReference<ActorRuntime> Runtime, object Issuer,
+        SingletonHostBootstrap? Previous);
+    private static readonly AsyncLocal<SingletonHostBootstrap?> s_hostBootstraps = new();
+    private readonly object _singletonBootstrapIssuer = new();
+
     private readonly object _gate = new();
     // A second Dispose caller must wait for worker joining and reclamation,
     // not merely observe the _closed admission flag and return prematurely.
     private readonly object _disposeGate = new();
     private readonly Dictionary<ulong, ActorCell> _actors = new();
+    private readonly HashSet<Task> _retiringQuic = new();
+    private Exception? _quicRetirementFailure;
     private readonly ActorRuntimeOptions _options;
     private ActorWorkersSupervisor? _workersSupervisor;
     private readonly ActorArenaBudget _nativeBudget;
@@ -571,6 +603,7 @@ public sealed class ActorRuntime : IDisposable
         // Stop() remains a distinct immediate abort that scrubs pending data.
         internal bool Draining;
         internal int Finalized;
+        internal ActorNativeQuicResources NativeQuic { get; } = new();
         internal TaskCompletionSource Terminated { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -581,8 +614,26 @@ public sealed class ActorRuntime : IDisposable
         }
     }
 
+    // Rebuild immutable ambient nodes instead of editing nodes that may have
+    // been copied to other host ExecutionContexts. Discard stale identities.
+    private static SingletonHostBootstrap? PruneSingletonHostBootstraps(
+        SingletonHostBootstrap? head)
+    {
+        var live = new List<SingletonHostBootstrap>();
+        for (var scope = head; scope is not null; scope = scope.Previous)
+            if (scope.Runtime.TryGetTarget(out ActorRuntime? runtime) &&
+                !Volatile.Read(ref runtime._closed))
+                live.Add(scope);
+
+        SingletonHostBootstrap? result = null;
+        for (int i = live.Count - 1; i >= 0; i--)
+            result = new SingletonHostBootstrap(live[i].Runtime, live[i].Issuer, result);
+        return result;
+    }
+
     public ActorRuntime(ActorRuntimeOptions? options = null)
     {
+        ValidateSingletonHostControl();
         options ??= new ActorRuntimeOptions();
         options.Validate();
         _options = options;
@@ -596,6 +647,46 @@ public sealed class ActorRuntime : IDisposable
             // Shared ActorGroup admission quota is 64 per actor, matching
             // the Java/Graal bounded cooperation contract.
             maxSubscriptionsPerActor: 64);
+        // Publish only after successful runtime admission. A child task
+        // started with SuppressFlow cannot borrow the issuer for THIS runtime.
+        s_hostBootstraps.Value = new SingletonHostBootstrap(
+            new WeakReference<ActorRuntime>(this), _singletonBootstrapIssuer,
+            PruneSingletonHostBootstraps(s_hostBootstraps.Value));
+    }
+
+    /// <summary>
+    /// Host bootstrap issuance for an explicitly scoped stage-0 singleton
+    /// registry. This does not expose the issuer secret or permit any actor
+    /// to create a controller for an already-existing ActorRuntime.
+    /// </summary>
+    public SingletonDomainHostControlStage0<T> CreateSingletonDomainHostControlStage0<T>(
+        int maxDeclarations = 64, int maxGrantsPerDeclaration = 256,
+        int maxPendingWaiters = 128, int maxActiveInitializers = 1024,
+        int maxDependencies = 4096)
+    {
+        ValidateSingletonHostControl();
+        bool issued = false;
+        for (var scope = s_hostBootstraps.Value; scope is not null;
+            scope = scope.Previous)
+        {
+            if (scope.Runtime.TryGetTarget(out ActorRuntime? boundRuntime) &&
+                ReferenceEquals(boundRuntime, this) &&
+                ReferenceEquals(scope.Issuer, _singletonBootstrapIssuer))
+            {
+                issued = true;
+                break;
+            }
+        }
+        if (!issued)
+            throw new InvalidOperationException(
+                "ORES-SINGLETON-HOST-ISSUANCE-DENIED: no issuer for owning runtime");
+        lock (_gate)
+        {
+            EnsureOpenLocked();
+            return new SingletonDomainHostControlStage0<T>(this,
+                maxDeclarations, maxGrantsPerDeclaration, maxPendingWaiters,
+                maxActiveInitializers, maxDependencies);
+        }
     }
 
     public ActorPubSub PubSub => _pubSub;
@@ -1021,7 +1112,63 @@ public sealed class ActorRuntime : IDisposable
         return completion;
     }
 
-    public void Stop(ActorRef actor)
+    /// <summary>
+    /// Proof that one stopped actor is physically gone, usable after the
+    /// actor has left the registry. Each open native QUIC connection pins the
+    /// actor's arena, so termination already waits for its disposal.
+    /// </summary>
+    public sealed class ActorRetirementReceipt
+    {
+        private readonly ActorCell _cell;
+
+        internal ActorRetirementReceipt(ActorRuntime owner, object cell)
+        {
+            Owner = owner;
+            _cell = (ActorCell)cell;
+        }
+
+        internal ActorRuntime Owner { get; }
+
+        public async Task<bool> WaitAsync(CancellationToken cancellationToken = default)
+        {
+            Owner.RejectRetirementWaitFromActor();
+            // A disposal failure is reported here, never as a clean stop.
+            await _cell.NativeQuic.Retired.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // A faulted actor is still physically retired.
+            await ((Task)_cell.Terminated.Task).WaitAsync(cancellationToken)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            cancellationToken.ThrowIfCancellationRequested();
+            return _cell.Arena.IsReclaimed;
+        }
+    }
+
+    private void RejectRetirementWaitFromActor()
+    {
+        if (ReferenceEquals(s_currentRuntime, this) || s_actorOrigin.Value)
+            throw new InvalidOperationException(
+                "An actor carrier cannot wait for its own physical retirement");
+    }
+
+    public Task<bool> StopAndDrainQuicAsync(ActorRef actor,
+        CancellationToken cancellationToken = default)
+    {
+        RejectRetirementWaitFromActor();
+        return StopWithReceipt(actor).WaitAsync(cancellationToken);
+    }
+
+    /// <summary>Await a receipt captured when the actor was stopped.</summary>
+    public Task<bool> StopAndDrainQuicAsync(ActorRetirementReceipt receipt,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        if (!ReferenceEquals(receipt.Owner, this))
+            throw new InvalidOperationException("Foreign actor retirement receipt");
+        return receipt.WaitAsync(cancellationToken);
+    }
+
+    public void Stop(ActorRef actor) => _ = StopWithReceipt(actor);
+
+    public ActorRetirementReceipt StopWithReceipt(ActorRef actor)
     {
         ActorCell cell = Lookup(actor);
         bool finalizeNow;
@@ -1037,6 +1184,7 @@ public sealed class ActorRuntime : IDisposable
 
         if (finalizeNow)
             FinalizeCell(cell);
+        return new ActorRetirementReceipt(this, cell);
     }
 
     /// <summary>
@@ -1079,6 +1227,28 @@ public sealed class ActorRuntime : IDisposable
         }
     }
 
+    // Neither a physical actor carrier nor an actor-spawned async task may
+    // administer a singleton domain. This is a *negative* check, not the
+    // authority to administer: the host control plane additionally requires
+    // a private issuer credential in the current ExecutionContext.
+    internal static void ValidateSingletonHostControl()
+    {
+        if (s_currentRuntime is not null || s_actorOrigin.Value)
+            throw new InvalidOperationException(
+                "ORES-SINGLETON-HOST-ONLY: registry administration denied from actor execution");
+    }
+
+    internal void ValidateSingletonGrantActor(ActorRef actor)
+    {
+        ActorCell cell = Lookup(actor);
+        lock (cell.Gate)
+        {
+            if (cell.Stopping || !cell.Mailbox.Authorizes(actor))
+                throw new InvalidOperationException(
+                    "ORES-SINGLETON-STALE-ACTOR: grant recipient is stopped or stale");
+        }
+    }
+
     // Statically bound capability-provider dispatch. This is the existing
     // bounded mailbox admission, not a socket send or asynchronous offload.
     internal void PostHostMessage(ActorRef actor, ReadOnlySpan<byte> payload = default) =>
@@ -1092,7 +1262,49 @@ public sealed class ActorRuntime : IDisposable
         _domains.RecordHttpActorWake(context.Kind);
     }
 
+    /// <summary>
+    /// Cannot wait for native QUIC connections to close, because that would
+    /// block on asynchronous work. It reports them instead of hiding them;
+    /// await <see cref="DisposeAsync"/> when actors use QUIC.
+    /// </summary>
     public void Dispose()
+    {
+        CloseAndJoin();
+        lock (_gate)
+        {
+            if (_retiringQuic.Count != 0)
+                throw new InvalidOperationException(
+                    "Native QUIC connections are still closing; await DisposeAsync");
+            ThrowIfQuicRetirementFailedLocked();
+        }
+    }
+
+    /// <summary>
+    /// Completes only when every actor has stopped and every native QUIC
+    /// connection is disposed; a failed disposal is thrown, not hidden.
+    /// </summary>
+    public ValueTask DisposeAsync()
+    {
+        // Joins the carriers on the calling thread, exactly as Dispose does.
+        CloseAndJoin();
+        return new ValueTask(NativeQuicRetirement());
+    }
+
+    private async Task NativeQuicRetirement()
+    {
+        Task[] pending;
+        lock (_gate) pending = _retiringQuic.ToArray();
+        await Task.WhenAll(pending).ConfigureAwait(false);
+        lock (_gate) ThrowIfQuicRetirementFailedLocked();
+    }
+
+    private void ThrowIfQuicRetirementFailedLocked()
+    {
+        if (_quicRetirementFailure is { } failure)
+            throw new InvalidOperationException("Prior native QUIC actor retirement failed", failure);
+    }
+
+    private void CloseAndJoin()
     {
         if (ReferenceEquals(s_currentRuntime, this) || s_actorOrigin.Value)
             throw new InvalidOperationException(
@@ -1293,8 +1505,8 @@ public sealed class ActorRuntime : IDisposable
                             cell.Reference, ++cell.NextExecutionSequence, cell.FrameStorage);
                         execution.Stack.Begin(turn);
                         context = new ActorContext(
-                            cell.Reference, cell.Kind, cell.Arena, turn, execution,
-                            cell.Io);
+                            this, cell.Reference, cell.Kind, cell.Arena, turn, execution,
+                            cell.Io, cell.NativeQuic);
                         s_currentTurn = context;
                         try
                         {
@@ -1426,8 +1638,8 @@ public sealed class ActorRuntime : IDisposable
             }
             finally
             {
-                // Even a failure during dispatch-token teardown must not
-                // poison a reusable carrier's thread-static runtime identity.
+                // Unwind both the physical carrier and flowed child-task
+                // provenance, even when dispatch or finalization faults.
                 s_currentRuntime = previous;
                 s_actorOrigin.Value = previousOrigin;
             }
@@ -1444,6 +1656,7 @@ public sealed class ActorRuntime : IDisposable
         // waiting for mailbox slots, and physical I/O scrub remains deferred
         // until all in-flight actor turns have quiesced.
         cell.PendingIoSignals = 0;
+        cell.NativeQuic.Stop(); // deny and cancel; never waits on a carrier
         cell.Mailbox.Stop();
         cell.Arena.Retire();
     }
@@ -1465,6 +1678,7 @@ public sealed class ActorRuntime : IDisposable
             if (_actors.TryGetValue(cell.Reference.Id, out ActorCell? current) &&
                 ReferenceEquals(current, cell))
                 _actors.Remove(cell.Reference.Id);
+            TrackQuicRetirementLocked(cell.NativeQuic.Retired);
         }
         // Logical retirement frees the registry slot. External owners may
         // still hold the native arena, so gate the terminal outcome on its
@@ -1474,6 +1688,23 @@ public sealed class ActorRuntime : IDisposable
             CompleteRetirement(cell);
         else
             _ = PublishAfterReclamationAsync(cell);
+    }
+
+    // Disposal must still wait for a connection whose actor already left the
+    // registry. Entries are dropped as soon as they finish.
+    private void TrackQuicRetirementLocked(Task retired)
+    {
+        if (retired.IsCompletedSuccessfully) return;
+        Task observed = null!;
+        observed = retired.ContinueWith(done =>
+        {
+            lock (_gate)
+            {
+                _quicRetirementFailure ??= done.Exception?.GetBaseException();
+                _retiringQuic.Remove(observed);
+            }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        _retiringQuic.Add(observed);
     }
 
     private async Task PublishAfterReclamationAsync(ActorCell cell)

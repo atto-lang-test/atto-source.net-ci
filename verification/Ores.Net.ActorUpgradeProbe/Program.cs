@@ -1,7 +1,7 @@
 // Upgrades live general actors of a running program to other compiled versions.
 //
-//   Ores.Net.ActorUpgradeProbe IMAGES         runs every scenario
-//   Ores.Net.ActorUpgradeProbe child PROGRAM SOCKET
+//   Ores.Net.ActorUpgradeProbe IMAGES [NAME]  runs every scenario, or those with this name
+//   Ores.Net.ActorUpgradeProbe child PROGRAM SOCKET [CONTROL_SOCKET DRAIN_MS]
 //
 // The child runs one compiled program. The program owns stdin and stdout, so the
 // scenario talks to its operator over a socket.
@@ -14,9 +14,10 @@ using System.Runtime.Loader;
 using System.Security.Cryptography;
 using Ores.Net.Runtime.Http;
 
-if (args is ["child", var guest, var socket]) return await Child.RunAsync(guest, socket);
-if (args is not [var images]) { Console.Error.WriteLine("usage: Ores.Net.ActorUpgradeProbe IMAGES"); return 2; }
-return await Scenarios.RunAsync(Path.GetFullPath(images));
+if (args is ["child", var guest, var socket, .. { Length: 0 or 2 } control])
+    return await Child.RunAsync(guest, socket, control.FirstOrDefault(), control.Length == 0 ? 0 : int.Parse(control[1]));
+if (args is not [var images, .. { Length: <= 1 } name]) { Console.Error.WriteLine("usage: Ores.Net.ActorUpgradeProbe IMAGES [NAME]"); return 2; }
+return await Scenarios.RunAsync(Path.GetFullPath(images), name.FirstOrDefault(""));
 
 internal static class Child
 {
@@ -24,12 +25,21 @@ internal static class Child
     private static readonly ConcurrentDictionary<int, SourceActorImage> Images = new();
     private static int s_last = 1;
 
-    internal static async Task<int> RunAsync(string path, string socket)
+    internal static async Task<int> RunAsync(string path, string socket, string? control, int drain)
     {
         Assembly program = Assembly.LoadFrom(path);
         var own = (IReadOnlyList<SourceActorVersion>)program.GetType("Oreslang.Generated.ProgramActors")!.GetProperty("Versions")!.GetValue(null)!;
         var run = (Func<Task<long>>)program.GetType("Oreslang.Generated.NominalProgram")!.GetMethod("RunAsync")!.CreateDelegate(typeof(Func<Task<long>>));
-        var actorOperator = new SourceActorOperator();
+        // A path, or "service:NAME:DIRECTORY".
+        string[] service = control is not null && control.StartsWith("service:", StringComparison.Ordinal) ? control.Split(':', 3) : [];
+        if (service.Length != 0) Environment.SetEnvironmentVariable("ATTO_DEPLOY_DIR", service[2]);
+        TimeSpan limit = TimeSpan.FromMilliseconds(drain);
+        var actorOperator = new SourceActorOperator
+        {
+            Deploy = control is null ? null : service.Length != 0 ? SourceActorDeploy.ForService(service[1], own, SourceActorImage.LoadAsync, limit)
+                : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = limit }
+        };
+        actorOperator.Deploy?.Add("Broken", "Broken", new BrokenTarget());
         _ = Task.Run(() => ServeAsync(socket, actorOperator, own));
         return (int)await actorOperator.RunAsync(run);
     }
@@ -60,7 +70,7 @@ internal static class Child
         switch (request)
         {
             case ["actors"]:
-                return string.Join(';', actorOperator.Actors().Select(actor => $"{actor.Id} {actor.Name} {actor.Generation} {actor.Upgrading}"));
+                return string.Join(';', actorOperator.Actors().Select(actor => $"{actor.Id} {actor.Name} {actor.Generation} {actor.Upgrading} {actor.Queued}"));
             case ["load", var sha256, var path]:
                 return await LoadAsync(path, sha256);
             case ["publish", var id, var image, var generation, var drain]:
@@ -73,6 +83,9 @@ internal static class Child
             case ["unload", var image]:
                 Forget(int.Parse(image));
                 return "ok";
+            case ["contexts"]: // images whose code is still in memory
+                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                return AssemblyLoadContext.All.Count(context => context.Name?.StartsWith("atto-actors-", StringComparison.Ordinal) == true).ToString();
             case ["collected", var image]:
                 for (int i = 0; i < 20 && Contexts[int.Parse(image)].IsAlive; i++)
                 {
@@ -115,17 +128,37 @@ internal sealed class App : IAsyncDisposable
 
     private App(Process process, Socket listener, string path) { _process = process; _listener = listener; _path = path; }
 
-    internal static async Task<App> StartAsync(string program)
+    private static ProcessStartInfo Command(params string[] arguments)
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        // `dotnet probe.dll` and the program's own launcher both work.
+        if (Path.GetFileNameWithoutExtension(Environment.ProcessPath!) == "dotnet") start.ArgumentList.Add(typeof(App).Assembly.Location);
+        foreach (string argument in arguments) start.ArgumentList.Add(argument);
+        return start;
+    }
+
+    /// <summary>What a program says that does not start with this control socket.</summary>
+    internal static async Task<string> FailedStart(string program, string control)
+    {
+        string unused = Path.Combine(Path.GetTempPath(), "atto-none");
+        using Process process = Process.Start(Command("child", program, unused, control, "0"))!;
+        Task<string> output = process.StandardOutput.ReadToEndAsync(), errors = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        if (process.ExitCode == 0 || await output != "") throw new Failed($"started with {control}: {await output}");
+        return await errors;
+    }
+
+    internal int Id => _process.Id;
+    internal async Task Kill() { _process.Kill(); await _process.WaitForExitAsync(); }
+
+    internal static async Task<App> StartAsync(string program, string? control = null, int drain = 0)
     {
         string path = Path.Combine(Path.GetTempPath(), "atto-" + Guid.NewGuid().ToString("N")[..12]);
         var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         listener.Bind(new UnixDomainSocketEndPoint(path));
         listener.Listen(1);
-        var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        // `dotnet probe.dll` and the program's own launcher both work.
-        if (Path.GetFileNameWithoutExtension(Environment.ProcessPath!) == "dotnet") start.ArgumentList.Add(typeof(App).Assembly.Location);
-        foreach (string argument in new[] { "child", program, path }) start.ArgumentList.Add(argument);
-        var app = new App(Process.Start(start)!, listener, path);
+        string[] deploy = control is null ? [] : [control, drain.ToString()];
+        var app = new App(Process.Start(Command(["child", program, path, .. deploy]))!, listener, path);
         app._process.OutputDataReceived += (_, line) => app.Add(app._lines, line.Data);
         app._process.ErrorDataReceived += (_, line) => app.Add(app._errors, line.Data);
         app._process.BeginOutputReadLine();
@@ -193,6 +226,20 @@ internal sealed class App : IAsyncDisposable
     {
         string[] actor = (await Ask("actors")).Split(';').Select(text => text.Split(' ')).Single(known => known[1] == name);
         return (long.Parse(actor[0]), long.Parse(actor[2]), bool.Parse(actor[3]));
+    }
+
+    internal Task Queued(string name, int count) => Queue(name, queued => queued >= count, "never had " + count);
+    // Programs here ignore it when their own mailbox is full, so a test must not overrun it.
+    internal Task Room(string name) => Queue(name, queued => queued < 256, "stays full of");
+    private async Task Queue(string name, Func<int, bool> done, string what)
+    {
+        var clock = Stopwatch.StartNew();
+        for (;; await Task.Delay(2))
+        {
+            string[] actor = (await Ask("actors")).Split(';').Select(text => text.Split(' ')).Single(known => known[1] == name);
+            if (done(int.Parse(actor[4]))) return;
+            if (clock.Elapsed > TimeSpan.FromSeconds(60)) throw new Failed($"{name} {what} messages\n{Text()}");
+        }
     }
 
     internal async Task<string> Load(string path)
@@ -379,13 +426,16 @@ internal static class Scenarios
             app.Send("x"); await app.Line("one v1 8 42");
             await app.Finish();
         }),
+        // The sender still makes pairs, so code for triples must never get one.
         ("the length of a tuple in a message counts", "pair2", async (app, image) =>
         {
             app.Send("x"); await app.Line("one v1 6");
             long counter = (await app.Actor("Counter")).Id;
-            Contains(await app.Publish(counter, await app.Load(image("pair3")), 0), "Refused 0 E_UPGRADE_SEAM_INCOMPATIBLE: actor Counter: message protocol changed");
-            Same(await app.Publish(counter, await app.Load(image("pair2-next")), 0), "Committed 1", "upgrade");
+            Same(await app.Publish(counter, await app.Load(image("pair3")), 0), "Committed 1", "triples");
+            app.Send("x", "x"); await Task.Delay(100);
+            Same(await app.Publish(counter, await app.Load(image("pair2-next")), 1), "Committed 2", "pairs");
             app.Send("x"); await app.Line("two v1 8");
+            Same(string.Join('|', app.Lines), "ready|one v1 6|two v1 8", "lines");
             await app.Finish();
         }),
         ("a changed enum is converted by a block", "level1", async (app, image) =>
@@ -397,12 +447,163 @@ internal static class Scenarios
             app.Send("x"); await app.Line("two peak6/0 7");
             await app.Finish();
         }),
+        // What both versions know runs on the new code, as the same variant with
+        // the same payload. The old code goes on until the last message only it knows.
+        ("queued variants keep their meaning", "desk", async (app, image) =>
+        {
+            string next = await app.Load(image("desk-variants"));
+            long desk = (await app.Actor("Desk")).Id;
+            app.Send("wait", "add", "gone", "quiet", "bye", "add", "quiet", "sale");
+            await app.Line("desk1 waits"); await app.Queued("Desk", 7);
+            Task<string> upgrade = app.Publish(desk, next, 0);
+            while (!(await app.Actor("Desk")).Upgrading) { }
+            app.Send("late"); await app.Line("main CLOSED: actor Desk does not take this version of the message");
+            Same((await app.Actor("Desk")).Generation, 0, "generation while old mail waits");
+            Same(await upgrade, "Committed 1", "upgrade");
+            await app.Line("till1 sale 5/2");
+            app.Send("add", "wait"); await app.Line("desk2 wakes");
+            Same(Of(app, "desk"), "desk1 waits|desk1 wakes|desk1 add 7!|desk1 old gone|desk1 quiet|desk1 old bye|" +
+                "desk2 add 7!|desk2 quiet|desk2 add 7!|desk2 waits|desk2 wakes", "order");
+            await app.Finish();
+        }),
+        ("a changed variant ends on the old code", "desk", async (app, image) =>
+        {
+            long desk = (await app.Actor("Desk")).Id, generation = 0;
+            foreach (var (name, last) in new[] { ("desk-payload", "desk2 quiet"), ("desk-name", "desk1 quiet") })
+            {
+                string next = await app.Load(image(name));
+                int from = app.Lines.Length;
+                app.Send("wait", "quiet", "add", "quiet"); await app.Queued("Desk", 3);
+                Same(await app.Publish(desk, next, generation), $"Committed {++generation}", name);
+                string expected = "desk1 waits|desk1 wakes|desk1 quiet|desk1 add 7!|" + last;
+                await app.Until("messages are missing", () => app.Lines.Length >= from + 5);
+                Same(string.Join('|', app.Lines.Skip(from)), expected, name);
+                Same(await app.Publish(desk, "1", generation), $"Committed {++generation}", name + " back");
+                await app.Ask("unload " + next);
+                Same(await app.Ask("collected " + next), "yes", "nothing of the new version is left");
+            }
+            await app.Finish();
+        }),
+        // No type name that the till mentions changes, except in the last version.
+        ("a changed nested type ends on the old code", "desk", async (app, image) =>
+        {
+            long desk = (await app.Actor("Desk")).Id, till = (await app.Actor("Till")).Id, deskAt = 0, tillAt = 0;
+            foreach (var (name, told) in new[] { ("till-field", "5/2"), ("till-type", "5/yes"), ("till-order", "2/5"), ("till-class", "5/2") })
+            {
+                string next = await app.Load(image(name));
+                int from = app.Lines.Length;
+                string expected = "till1 waits";
+                async Task Seen(string more)
+                {
+                    expected += more;
+                    await app.Until("lines are missing", () => app.Lines.Length >= from + expected.Split('|').Length);
+                    Same(string.Join('|', app.Lines.Skip(from)), expected, name);
+                }
+                app.Send("slow sale", "sale", "sale"); await app.Queued("Till", 2);
+                Same(await app.Publish(desk, next, deskAt), $"Committed {++deskAt}", name + " desk");
+                Task<string> upgrade = app.Publish(till, next, tillAt);
+                while (!(await app.Actor("Till")).Upgrading) { }
+                // The new desk writes what the till reads only after its switch.
+                app.Send("sale");
+                await Seen("|desk2 FULL: actor Till does not take this message yet|till1 slow 5/2|till1 sale 5/2|till1 sale 5/2");
+                Same(await upgrade, $"Committed {++tillAt}", name + " till");
+                app.Send("sale"); await Seen("|till2 sale " + told);
+                Same(await app.Publish(desk, "1", deskAt), $"Committed {++deskAt}", name + " desk back");
+                app.Send("sale"); await Seen("|desk1 CLOSED: actor Till does not take this version of the message");
+                Same(await app.Publish(till, "1", tillAt), $"Committed {++tillAt}", name + " till back");
+            }
+            await app.Finish();
+        }),
+        ("old mail that takes too long keeps the old code", "desk", async (app, image) =>
+        {
+            string next = await app.Load(image("desk-variants"));
+            long desk = (await app.Actor("Desk")).Id;
+            app.Send("long", "gone", "add"); await app.Queued("Desk", 2);
+            Same(await app.Publish(desk, next, 0, drain: 200), "DrainTimeout 0", "upgrade");
+            if (app.Lines.Contains("desk1 wakes")) throw new Failed("the receive ended too early to test this");
+            app.Send("later"); await app.Line("desk1 old later");
+            Same(Of(app, "desk"), "desk1 waits|desk1 wakes|desk1 old gone|desk1 add 7!|desk1 old later", "order");
+            Same(await app.Publish(desk, next, 0), "Committed 1", "second upgrade");
+            app.Send("add"); await app.Line("desk2 add 7!");
+            await app.Finish();
+        }),
+        // An int is only in the physical mailbox, so the actor counts it.
+        ("queued numbers are old mail for code that takes text", "numbers", async (app, image) =>
+        {
+            string next = await app.Load(image("numbers-text"));
+            long counter = (await app.Actor("Counter")).Id;
+            app.Send("x", "x", "x"); await app.Queued("Counter", 2);
+            Same(await app.Publish(counter, next, 0), "Committed 1", "upgrade");
+            await app.Line("one v1 8");
+            Same(string.Join('|', app.Lines), "ready|one v1 6|one v1 7|one v1 8", "lines");
+            app.Send("x"); await Task.Delay(100);
+            Same(await app.Publish(counter, "1", 1), "Committed 2", "back");
+            app.Send("x"); await app.Line("one v1 9");
+            await app.Finish();
+        }),
+        // Every message runs once and in order, or its sender is told.
+        ("other messages under load", "desk", async (app, image) =>
+        {
+            string next = await app.Load(image("desk-variants"));
+            long desk = (await app.Actor("Desk")).Id;
+            var names = new List<string>();
+            for (int round = 0; round < 30; round++)
+            {
+                for (int i = 0; i < 10; i++)
+                {
+                    if (i % 3 == 0) names.Add($"m{round}.{i}");
+                    app.Send(i % 3 == 0 ? names[^1] : "add");
+                }
+                Same(await app.Publish(desk, round % 2 == 0 ? next : "1", round), $"Committed {round + 1}", "round " + round);
+            }
+            int Adds() => app.Lines.Count(line => line is "desk1 add 7!" or "desk2 add 7!");
+            int Told() => app.Lines.Count(line => line.StartsWith("main ", StringComparison.Ordinal));
+            string[] Old() => [.. app.Lines.Where(line => line.StartsWith("desk1 old ", StringComparison.Ordinal)).Select(line => line[10..])];
+            await app.Until("messages were lost", () => Adds() >= 180 && Old().Length + Told() >= names.Count);
+            await app.Finish();
+            Same(Adds(), 180, "adds");
+            Same(Old().Length + Told(), names.Count, "other messages");
+            Same(string.Join('|', Old()), string.Join('|', names.Where(Old().Contains)), "order");
+            if (Old().Length < 10) throw new Failed($"only {Old().Length} old messages");
+        }),
+        // The till has accepted the message but does not have it yet, so it waits.
+        ("a send of a running turn counts as old mail", "desk", async (app, image) =>
+        {
+            string next = await app.Load(image("till-field"));
+            long till = (await app.Actor("Till")).Id;
+            // Not "desk1 is busy": with few processors that line waits for the end of the turn.
+            app.Send("busy sale"); await app.Queued("Till", 1);
+            Task<string> upgrade = app.Publish(till, next, 0);
+            while (!(await app.Actor("Till")).Upgrading) { }
+            if (app.Lines.Any(line => line.StartsWith("desk1 is done", StringComparison.Ordinal))) throw new Failed("the turn ended too early to test this");
+            Same(await upgrade, "Committed 1", "upgrade");
+            await app.Line("till1 busy 5/2");
+            await app.Finish();
+        }),
+        // The desk sends to the till while the till changes what it reads.
+        ("sends of a running turn under load", "desk", async (app, image) =>
+        {
+            string next = await app.Load(image("till-field"));
+            long till = (await app.Actor("Till")).Id;
+            int sent = 0;
+            for (int round = 0; round < 60; round++)
+            {
+                await app.Room("Desk");
+                for (int i = 0; i < 20; i++, sent++) app.Send("sale");
+                Same(await app.Publish(till, round % 2 == 0 ? next : "1", round), $"Committed {round + 1}", "round " + round);
+            }
+            int Sold() => app.Lines.Count(line => line == "till1 sale 5/2");
+            int Told() => app.Lines.Count(line => line.StartsWith("desk1 CLOSED: ", StringComparison.Ordinal) || line.StartsWith("desk1 FULL: ", StringComparison.Ordinal));
+            await app.Until("messages were lost", () => Sold() + Told() >= sent);
+            await app.Finish();
+            Same(Sold() + Told(), sent, "messages");
+            if (Sold() < 20 || Told() < 20) throw new Failed($"{Sold()} sold, {Told()} refused");
+        }),
         ("everything else is refused", "counter", async (app, image) =>
         {
             long counter = (await app.Actor("Counter")).Id;
             foreach (var (name, reason) in new[]
             {
-                ("counter-message", "E_UPGRADE_SEAM_INCOMPATIBLE: actor Counter: message protocol changed"),
                 ("counter-init", "E_UPGRADE_SEAM_INCOMPATIBLE: actor Counter: the init parameters changed"),
                 ("counter-serial", "E_UPGRADE_SEAM_INCOMPATIBLE: actor Counter: the actor kind changed"),
                 ("counter-retyped", "E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'label' changed its type, which needs an 'upgrade from' block"),
@@ -410,7 +611,13 @@ internal static class Scenarios
                 ("counter-wrong-block", "E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'label' was removed or renamed, and no 'upgrade from' block names exactly the previous fields"),
                 ("counter-started", "E_UPGRADE_FIELD_UNSOURCED: actor Counter: new field 'extra' has no literal to start from"),
             })
-                Contains(await app.Publish(counter, await app.Load(image(name)), 0), "Refused 0 " + reason);
+            {
+                string answer = await app.Publish(counter, await app.Load(image(name)), 0);
+                Contains(answer, "Refused 0 " + reason);
+                // The compiler gave the same reasons before the program ran.
+                string[] told = await File.ReadAllLinesAsync(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(image(name)))!, name + ".refused"));
+                Same(answer, "Refused 0 " + string.Join("; ", told), name + " at build time");
+            }
             Same(await app.Publish(counter, await app.Load(image("counter-more")), 3), "StaleGeneration 0", "stale");
             string file = image("counter-more"), other = new('0', 64);
             Contains(await app.Ask($"load {other} {file}"), "E_UPGRADE_IMAGE: the file has another SHA-256");
@@ -428,18 +635,28 @@ internal static class Scenarios
         }),
     ];
 
-    internal static async Task<int> RunAsync(string images)
+    private static string Of(App app, string actor) => string.Join('|', app.Lines.Where(line => line.StartsWith(actor, StringComparison.Ordinal)));
+
+    internal static async Task<int> RunAsync(string images, string name)
     {
         string Image(string name) => Path.Combine(images, name + ".net", "Program.dll");
-        int failed = 0;
+        (string Name, Func<Task> Run)[] chosen = [.. All.Select(scenario => (scenario.Name, (Func<Task>)(async () =>
+        {
+            await using App app = await App.StartAsync(Image(scenario.Program));
+            await scenario.Run(app, Image);
+        }))).Concat(DeployScenarios.Each.Select(scenario => (scenario.Name, (Func<Task>)(async () =>
+        {
+            await using Operator app = await Operator.StartAsync(scenario.Program, Image, scenario.Drain);
+            await scenario.Run(app);
+        })))).Where(scenario => scenario.Name.Contains(name, StringComparison.Ordinal))];
+        int failed = chosen.Length == 0 ? 1 : 0;
         using var slots = new SemaphoreSlim(4);
-        await Task.WhenAll(All.Select(async scenario =>
+        await Task.WhenAll(chosen.Select(async scenario =>
         {
             await slots.WaitAsync();
             try
             {
-                await using App app = await App.StartAsync(Image(scenario.Program));
-                await scenario.Run(app, Image);
+                await scenario.Run();
                 Console.WriteLine("PASS " + scenario.Name);
             }
             catch (Exception failure)
@@ -449,7 +666,7 @@ internal static class Scenarios
             }
             finally { slots.Release(); }
         }));
-        Console.WriteLine(failed == 0 ? $"ATTO_NET_GENERAL_ACTOR_UPGRADE_PASS scenarios={All.Length}" : $"{failed} of {All.Length} scenarios failed");
+        Console.WriteLine(failed == 0 ? $"ATTO_NET_GENERAL_ACTOR_UPGRADE_PASS scenarios={chosen.Length}" : $"{failed} of {chosen.Length} scenarios failed");
         return failed == 0 ? 0 : 1;
     }
 }

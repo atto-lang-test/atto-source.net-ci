@@ -252,15 +252,15 @@ internal static partial class NominalProgram
 }
 internal sealed partial class Class_u0_Bag_of_u0_5f_Chunk
 {
-    private GuestArray<Class_u0_Chunk> Field_items = new GuestArray<Class_u0_Chunk>();
-    private GuestOption<Class_u0_Chunk> Field_last = GuestOption<Class_u0_Chunk>.None();
+    internal GuestArray<Class_u0_Chunk> Field_items = new GuestArray<Class_u0_Chunk>();
+    internal GuestOption<Class_u0_Chunk> Field_last = GuestOption<Class_u0_Chunk>.None();
     internal Class_u0_Bag_of_u0_5f_Chunk()
     {
     }
 }
 internal sealed partial class Class_u0_Row_of_int : Class_u0_Sized_of_int
 {
-    private GuestArray<long> Field_items = new GuestArray<long>();
+    internal GuestArray<long> Field_items = new GuestArray<long>();
     internal Class_u0_Row_of_int()
     {
     }

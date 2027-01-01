@@ -132,15 +132,9 @@ public sealed class ActorCodeRouteV1
 
             bool sameSchema = string.Equals(candidate.StateDescriptor, current.StateDescriptor,
                 StringComparison.Ordinal);
-            var block = sameSchema ? null : BlockBetween(current, candidate);
             var status = sameSchema
                 ? _host.AdoptActorStateV1(_isolate, _actor, current.StateDescriptor, candidate.StateDescriptor)
-                : block is not null
-                ? _host.MigrateActorStateWithBlockV1(_isolate, _actor, current.StateDescriptor,
-                    candidate.StateDescriptor, candidate.Fields, block, budgetBytes)
-                : _host.MigrateActorStateV1(_isolate, _actor, current.StateDescriptor,
-                    candidate.StateDescriptor, candidate.Fields, candidate.ConstantInitialized,
-                    new HashSet<string>(), budgetBytes);
+                : ConvertState(_host, _isolate, _actor, current.StateDescriptor, current.DowngradesTo, candidate, budgetBytes);
             if (status != Status.Ok)
                 return Refuse(status, sameSchema ? "adopt refused"
                     : status == Status.Declined ? "migration block failed" : "migration refused");
@@ -149,10 +143,24 @@ public sealed class ActorCodeRouteV1
         }
     }
 
+    /// <summary>Turn the actor's state, which another version left, into that of <paramref name="to"/>.</summary>
+    /// <param name="fromDowngrades">The other version's <c>downgrade to</c> blocks, if they are known.</param>
+    internal static Status ConvertState(OresVmHost host, OresVmHost.IsolateHandle isolate, OresVmHost.ActorTicket actor,
+        string fromDescriptor, IReadOnlyList<ActorStateBlockV1>? fromDowngrades, ActorCodeGenerationV1 to,
+        long budgetBytes = long.MaxValue) =>
+        BlockBetween(fromDescriptor, fromDowngrades, to) is { } block
+            ? host.MigrateActorStateWithBlockV1(isolate, actor, fromDescriptor, to.StateDescriptor, to.Fields, block, budgetBytes)
+            : host.MigrateActorStateV1(isolate, actor, fromDescriptor, to.StateDescriptor, to.Fields, to.ConstantInitialized,
+                new HashSet<string>(), budgetBytes);
+
     /// <summary>The block written for this switch, if either version has one.</summary>
     internal static ActorStateBlockV1? BlockBetween(ActorCodeGenerationV1 from, ActorCodeGenerationV1 to) =>
-        to.UpgradesFrom?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(from.StateDescriptor, block.From))
-        ?? from.DowngradesTo?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(to.StateDescriptor, block.To));
+        BlockBetween(from.StateDescriptor, from.DowngradesTo, to);
+
+    internal static ActorStateBlockV1? BlockBetween(
+        string fromDescriptor, IReadOnlyList<ActorStateBlockV1>? fromDowngrades, ActorCodeGenerationV1 to) =>
+        to.UpgradesFrom?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(fromDescriptor, block.From))
+        ?? fromDowngrades?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(to.StateDescriptor, block.To));
 
     private static ActorCodeUpgradeResultV1 Refuse(Status status, string detail)
         => new(status, detail, null);

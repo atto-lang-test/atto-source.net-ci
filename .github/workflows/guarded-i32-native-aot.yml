@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - 'compiler/Atto.Cil.Compiler/**'
+      - 'compiler/Ores.Net.Compiler.Core/**'
+      - 'tests/direct-cil-int-spellings.mjs'
+      - 'verification/Ores.Net.Tests/PreludeWidthTests.cs'
       - 'verification/GuardedI32Cil/**'
       - 'global.json'
       - '.github/workflows/guarded-i32-native-aot.yml'
@@ -13,8 +16,8 @@ permissions:
   contents: read
 # A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: guarded-i32-native-aot-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: guarded-i32-native-aot-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   native:
@@ -49,6 +52,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y clang zlib1g-dev
           dotnet build compiler/Atto.Cil.Compiler/Atto.Cil.Compiler.csproj -c Release -o "$RUNNER_TEMP/compiler"
+          node tests/direct-cil-int-spellings.mjs "$RUNNER_TEMP/compiler/Atto.Cil.Compiler.dll"
+          dotnet run --project verification/Ores.Net.Tests/Ores.Net.Tests.csproj -c Release -- --prelude-widths
+          dotnet build verification/GuardedI32Cil/Host/Host.csproj -c Release -o "$RUNNER_TEMP/host"
+          node verification/GuardedI32Cil/test.mjs "$RUNNER_TEMP/compiler/Atto.Cil.Compiler.dll" "$RUNNER_TEMP/host/Host.dll"
           node verification/GuardedI32Cil/native-aot.mjs "$PWD" "$RUNNER_TEMP/compiler/Atto.Cil.Compiler.dll" "$RUNNER_TEMP/aot-guests" | tee "$RUNNER_TEMP/native-aot.log"
           grep -Fx 'NET_I32_NATIVE_AOT_SUBSET_PASS values=54 traps=3 static_denials=8 native_executables=9' "$RUNNER_TEMP/native-aot.log"
           git diff --exit-code HEAD --

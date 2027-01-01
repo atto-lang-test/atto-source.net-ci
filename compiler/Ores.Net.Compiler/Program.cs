@@ -2,6 +2,7 @@ using Ores.Net.Compiler;
 using System.Text;
 using System.Globalization;
 using Ores.Net.Runtime;
+using Ores.Net.Runtime.Http;
 
 // Exact default-runtime check transport. This only selects the existing
 // checked compiler lane, never a runtime capability or output mode.
@@ -110,6 +111,26 @@ if (args.Length > 0 && args[0] == "compile-coverage-v1")
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[6]))!);
         using (var output = new FileStream(args[6], FileMode.CreateNew)) output.Write(assembly);
         using (var output = new FileStream(args[4], FileMode.CreateNew)) output.Write(new UTF8Encoding(false).GetBytes(map));
+        return 0;
+    }
+    catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Console.Error.WriteLine("oresnet: " + ex.Message);
+        return 1;
+    }
+}
+
+// Text Lambda: one public invoke(String): String, run by the worker host.
+if (args.Length > 0 && args[0] is "check-lambda" or "compile-lambda")
+{
+    try
+    {
+        bool emit = args[0] == "compile-lambda";
+        if (args.Length != (emit ? 4 : 2) || (emit && (args[2] != "--out" || Path.GetFileName(args[3]) != "OresGenerated.dll")))
+            throw new ArgumentException("usage: oresnet check-lambda input.atto | compile-lambda input.atto --out path/OresGenerated.dll");
+        var lambda = OresLambdaTextParser.Parse(ReadBoundedSource(args[1]));
+        if (emit) LambdaTextCilEmitter.EmitLibrary(lambda, args[3]);
+        Console.WriteLine(emit ? $"Emitted Lambda CIL: {Path.GetFullPath(args[3])}" : "Atto text Lambda syntax: OK");
         return 0;
     }
     catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
@@ -257,7 +278,7 @@ if (explicitLanguageVersion.HasValue &&
 
 // The bootstrap CLR capability is a deliberate compiler invocation grant,
 // not an authority inferred from host type names or environment variables.
-// It is valid only for scalar check/compile, never module/structured/facts paths.
+// Valid for scalar or explicit structured check/compile, never module/facts paths.
 bool mathI64Granted = args.Length >= 4 &&
     args[^2] == "--capability" && args[^1] == "interop.dotnet.math-i64";
 if (mathI64Granted) args = args[..^2];
@@ -327,23 +348,30 @@ bool validEmitSource = args.Length == 4 && args[2] == "--out" &&
     (args[0] == "emit-csharp" || args[0] == "emit-fsharp");
 bool validStaticFacts = args.Length == 2 &&
     (args[0] == "static-facts" || args[0] == "static-facts-structured");
-// Explicit source-only preview. Never accept actor pipes in normal check/compile.
+// Both actor pipe entry points require the bounded, typed graph profile.
 bool validActorPipePlan = args.Length == 2 && args[0] == "plan-actor-pipe";
+bool validActorPipeCompile = args.Length == 4 && args[0] == "compile-actor-pipe" && args[2] == "--out";
+// Whether live actors of a running program can become those of another version.
+bool validActorUpgradeCheck = args.Length == 3 && args[0] == "check-actor-upgrade";
 bool nominalModuleCheck = args.Length >= 1 && args[0] == "check-owned-nominal-modules";
 bool nominalModuleCommand = args.Length >= 1 && args[0] == "emit-owned-nominal-modules-csharp";
 bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-modules" or "emit-owned-nominal-modules-csharp" or "check-owned-nominal-modules";
 if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValue ||
         (!validCheck && !validCompile) || !string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))) ||
-    (mathI64Granted && !validCheck && !validCompile) ||
+    (mathI64Granted && !validCheck && !validCompile && !validStructuredCheck &&
+        !(validStructuredCompile && args[0] == "compile-structured")) ||
     (!validEmitActorImage && !validEmitActorGeneration && !validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
      !validStaticFacts && !validTaskCheck && !validTaskCompile && !validChannelTaskCheck && !validChannelTaskCompile &&
-     !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !moduleCommand))
+     !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validActorPipeCompile && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !validActorUpgradeCheck && !moduleCommand))
 {
     Console.Error.WriteLine("       oresnet compile-class-scalar-v1 input.atto --out path/OresGenerated.dll");
+    Console.Error.WriteLine("       oresnet plan-actor-pipe input.atto | oresnet compile-actor-pipe input.atto --out path/OresGenerated.dll");
+    Console.Error.WriteLine("       oresnet check-lambda input.atto | oresnet compile-lambda input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet emit-http-actors-csharp input.atto --out path/HttpActors.g.cs");
     Console.Error.WriteLine("       oresnet emit-owned-nominal-csharp input.atto --out path/NominalProgram.g.cs");
     Console.Error.WriteLine("       oresnet check-owned-nominal-modules input.atto --root ROOT");
     Console.Error.WriteLine("       oresnet emit-owned-nominal-modules-csharp input.atto --root ROOT --out path/NominalProgram.g.cs");
+    Console.Error.WriteLine("       oresnet check-actor-upgrade OLDER.atto NEWER.atto");
     Console.Error.WriteLine("       oresnet emit-actor-await-csharp AwaitCounter.atto --out path/AwaitActor_Counter.g.cs");
     Console.Error.WriteLine("       oresnet check-udp-task-i64 input.atto | oresnet compile-udp-task-i64 input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet check-async-iterator-i64 input.atto | oresnet compile-async-iterator-i64 input.atto --out path/OresGenerated.dll");
@@ -354,6 +382,30 @@ if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValu
 
 try
 {
+    if (validActorUpgradeCheck)
+    {
+        // Imports are looked up next to each program.
+        IReadOnlyList<SourceActorContract> Actors(string path) => OresStructuredParser.EmitOwnedNominalModules(path,
+            [Path.GetDirectoryName(Path.GetFullPath(path))!], allowLibrary: true).Actors;
+        IReadOnlyList<SourceActorContract> older = Actors(args[1]), newer = Actors(args[2]);
+        if (older.Count == 0) throw new FormatException("E_UPGRADE_NO_ACTORS: " + args[1] + " has no actors with receive(ActorMail<T>)");
+        int refused = 0;
+        foreach (SourceActorContract old in older)
+        {
+            SourceActorContract? next = newer.FirstOrDefault(actor => actor.Name == old.Name);
+            IReadOnlyList<string> refusals = next is null
+                ? [$"E_UPGRADE_ACTOR_REMOVED: actor {old.Name}: not defined by this version"] : old.RefusalsTo(next);
+            foreach (string reason in refusals) Console.Error.WriteLine(reason);
+            refused += refusals.Count;
+            if (next is null || refusals.Count != 0) continue;
+            Console.WriteLine($"actor {old.Name}: can be upgraded while it runs");
+            foreach (string message in old.MessagesLostBy(next))
+                Console.WriteLine($"actor {old.Name}: the old code finishes queued {message} messages; later ones are refused with CLOSED, so upgrade their senders too");
+            foreach (string message in next.MessagesLostBy(old))
+                Console.WriteLine($"actor {old.Name}: {message} messages are refused until it has switched, so upgrade it before their senders");
+        }
+        return refused == 0 ? 0 : 1;
+    }
     if (moduleCommand)
     {
         if (args.Length < 4 || args.Length % 2 != 0)
@@ -558,6 +610,15 @@ try
             $"|stop={admitted.StopOnMailValue}|guest_not_executed");
         return 0;
     }
+    if (validActorPipeCompile)
+    {
+        if (!string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))
+            throw new FormatException("Actor pipe compilation requires an .atto source file");
+        if (Path.GetFileName(args[3]) != "OresGenerated.dll")
+            throw new ArgumentException("Generated assembly must be named OresGenerated.dll");
+        CilEmitter.EmitActorPipeLibrary(source, args[3]);
+        return 0;
+    }
     if (validActorPipePlan)
     {
         string extension = Path.GetExtension(args[1]);
@@ -749,7 +810,7 @@ try
         ? OresParser.TryLowerVerifiedRefinementModule(source) : null;
     var verifiedCfg = verifiedRefinement ??
         (validStructuredCheck || validStructuredCompile
-            ? (args[0] == "compile-projected-wrapper-v1" ? OresStructuredCfgLowering.LowerProjectedWrapperModule(source).Module : OresStructuredCfgLowering.LowerModule(source))
+            ? (args[0] == "compile-projected-wrapper-v1" ? OresStructuredCfgLowering.LowerProjectedWrapperModule(source).Module : OresStructuredCfgLowering.LowerModule(source, dotnetPolicy))
             : normalStructuredEntry ? OresStructuredCfgLowering.TryLowerProductionModule(source, deferredStdoutGranted) : null);
     if (verifiedCfg is not null)
     {
