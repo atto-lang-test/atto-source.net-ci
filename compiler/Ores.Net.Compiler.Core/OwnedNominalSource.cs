@@ -1418,6 +1418,7 @@ public static partial class OresStructuredParser
             EmitInstances(emittedFunctions, EmitClasses);
             EmitFixedTuples();
             EmitSavedFrames();
+            EmitInterfaceCells();
         }
 
         private readonly HashSet<int> fixedTupleArities = [];
@@ -1446,6 +1447,15 @@ public static partial class OresStructuredParser
                     Line(2, $"{i}L => slot{i},");
                 Line(2, "_ => throw new IndexOutOfRangeException(\"tuple index out of bounds\")");
                 Line(1, "};");
+                if (SavesActorFrames)
+                {
+                    Line(1, "internal void Write(StringBuilder cells, Action<StringBuilder, T> write)");
+                    Line(1, "{");
+                    for (int i = 0; i < arity; i++) Line(2, $"write(cells, slot{i});");
+                    Line(1, "}");
+                    Line(1, $"internal static {name}<T> Read(ref ReadOnlySpan<char> cells, GuestCellReader<T> read) =>");
+                    Line(2, $"new({string.Join(", ", Enumerable.Repeat("read(ref cells)", arity))});");
+                }
                 Line(0, "}");
             }
         }
@@ -1501,7 +1511,7 @@ public static partial class OresStructuredParser
                     /// <summary>The value, left in place; only copyable values are read this way.</summary>
                     internal GuestOption<T> Copy() => new(present, value);
                     internal T Peek() => present ? value : throw new InvalidOperationException("None");
-                    internal T UnwrapOr(T fallback) => present ? Unwrap() : fallback;
+                    internal T UnwrapOr(T fallback) => present ? value : fallback;
                     internal T Unwrap()
                     {
                         if (!present) throw new InvalidOperationException("None");
@@ -3492,7 +3502,9 @@ public static partial class OresStructuredParser
                 if (!payload.Scalar)
                     throw Error("TAGGED", "unwrap_or requires a Copy payload in this profile");
                 string fallback = Arguments([new Parameter("fallback", payload, ParameterMode.Value)]);
-                receiver = ConsumeIntrinsicReceiver(receiver);
+                // The payload is copied, so this reads the option and leaves it in place.
+                if (receiver.Binding is { Live: false }) throw Error("MOVED", "the fallback moved the option it is for");
+                EnsureReadable(receiver);
                 return new Value(payload, Access.Value, $"{receiver.Code}.UnwrapOr({fallback})");
             }
             Expect("("); Expect(")");

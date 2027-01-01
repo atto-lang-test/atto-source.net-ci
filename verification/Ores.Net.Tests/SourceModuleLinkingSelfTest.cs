@@ -258,6 +258,14 @@ internal static class SourceModuleLinkingSelfTest
                 DottedMain("import module foo from \"./bad.atto\"; pub fnc main(): int { return 1; }");
                 Reject(CompileDotted, "malformed module name: " + header);
             }
+            foreach (string header in new[] { "class", "trait.foo", "foo.unless", "shared" })
+            {
+                Write("bad.atto", "define pub module " + header + " as pub fnc one(): int { return 1; } end");
+                Reject(CompileDotted, "a reserved word names a module: " + header, "E_RESERVED");
+                DottedMain("define module " + header + " as pub fnc one(): int { return 1; } end pub fnc main(): int { return 1; }");
+                Reject(CompileDotted, "a reserved word names a local module: " + header, "E_RESERVED");
+                DottedMain("import module foo from \"./bad.atto\"; pub fnc main(): int { return 1; }");
+            }
             Write("bad.atto", "define pub module foo { pub fnc one(): int { return 1; } end");
             Reject(CompileDotted, "a braced module must close with a brace");
             Write("bad.atto", "define pub module foo as pub fnc one(): int { return 1; } }");

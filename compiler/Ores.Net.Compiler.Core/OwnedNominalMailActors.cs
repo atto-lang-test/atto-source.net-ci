@@ -98,9 +98,13 @@ public static partial class OresStructuredParser
             NominalType type = binding.Type;
             if (type.Scalar || IsMailActorReference(type)) return "";
             if (type.Enum) return EnumOf(type).Plain ? "Tag" : "Cells";
-            if (!Storable(type) || !binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
-            for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
-            if (!type.Option && !type.Result && !type.Array) return "Cells";
+            if (!Storable(type)) return null;
+            if (!type.Copy)
+            {
+                if (!binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
+                for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
+                if (type.Argument is null && classes.TryGetValue(type.Name, out Class? owner) && !owner.Interface) return "Cells";
+            }
             string code = TypeCode(type);
             if (!savedValues.TryGetValue(code, out var saved))
                 savedValues.Add(code, saved = (savedValues.Count, WriteCell(type, "value"), ReadCell(type)));

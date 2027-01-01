@@ -33,6 +33,10 @@ start relay2 relay 's/VERSION/v2/'
 start counter counter
 start counter-more counter "s/$label/let int extra = 40; &/" 's/println("one " + label + " " + to_string(count))/println("one " + label + " " + to_string(count) + " " + to_string(self.handle_state(critical-write |s| -> { set s.extra <- s.extra + 1; return s.extra; })))/'
 start counter-message counter 's/ActorMail<int>/ActorMail<String>/' 's/val by = mail.value;/val by = 1;/' 's/counter.send(1)/counter.send("x")/'
+pair="s/^define actor Counter/define class Step as pub val (int, int) by; end\n&/"
+start pair2 counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[0];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2)))/'
+start pair2-next counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[1];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2)))/' 's/"one "/"two "/'
+start pair3 counter "$pair" 's/(int, int) by/(int, int, int) by/' 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[2];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2, 3)))/'
 start counter-init counter 's/init(int first)/init(int first, bool again)/' 's/Counter(5)/Counter(5, true)/'
 start counter-serial counter 's/define actor/define serial actor/'
 start counter-retyped counter "s/$label/let int label = 1;/" 's/+ label +/+ to_string(label) +/'

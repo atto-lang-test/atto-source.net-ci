@@ -729,8 +729,29 @@ internal static class ActorAwaitSourceTests
         host.BeginShutdown(tenant); host.CompleteShutdown(tenant); host.Destroy(tenant);
     }
 
+    private static void CheckErrorParts()
+    {
+        var first = GuestResults.CreateError("é");
+        GuestError unwrapped = first;
+        for (int i = 0; i < 2; i++)
+            try { GuestResults.Unwrap(GuestResults.Err(unwrapped)); }
+            catch (GuestThrowSignal signal) { unwrapped = signal.Error; }
+        string[] parts = unwrapped.Parts();
+        Require(parts.Length == 6 && parts[0] == "ResultUnwrapError" && parts[4] == "Error" && parts[5] == "é", "error causes");
+        Require(GuestError.OfParts(parts).Parts().SequenceEqual(parts), "error causes restored");
+        try { GuestResults.Unwrap(GuestResults.ErrText("")); }
+        catch (GuestThrowSignal signal)
+        {
+            parts = signal.Error.Parts();
+            Require(parts.Length == 3 && parts[2] == "", "error made from a String");
+            Require(GuestError.OfParts(parts).Parts().SequenceEqual(parts), "error made from a String restored");
+        }
+        Require(GuestError.OfParts(first.Parts()).Parts().SequenceEqual(["Error", "é"]), "plain error restored");
+    }
+
     private static void CheckTrapAwaitAbi()
     {
+        CheckErrorParts();
         var error = GuestResults.CreateError("original async error");
         var ordinary = GuestAwaitResults.TrapCompletedI64(Task.FromException<long>(GuestResults.Throw(error)));
         Require(GuestResults.IsErr(ordinary) && ReferenceEquals(GuestResults.UnwrapErr(ordinary), error),
