@@ -751,8 +751,9 @@ public static partial class OresStructuredParser
                 future = ConsumeIntrinsicReceiver(future);
                 borrowObserver?.DropTemporary(future.ReportOwner, Current.Offset);
                 borrowObserver?.Suspend(Current.Offset);
+                string join = AwaitStep($"{future.Code}.JoinAsync()");
                 return new Value(result, result.Owned ? Access.Owned : Access.Value,
-                    $"({AwaitStep($"{future.Code}.JoinAsync()")})", Writable: result.Owned);
+                    result.Void ? join : $"({join})", Writable: result.Owned);
             }
             if (InStageActor)
             {
