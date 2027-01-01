@@ -37,6 +37,7 @@ public static partial class OresActorDeclarationParser
         {
             var name = Next();
             if (name.Length == 0 || !IsIdentifierStart(name[0]) ||
+                PrimitiveSpelling.IsSized(name) ||
                 name is "self" or "int" or "true" or "false" or "return" or "spawn" or "val" or "let" or "const")
                 throw Error("E_INIT_IDENTIFIER");
             i++;

@@ -3,6 +3,13 @@ using Mono.Cecil.Cil;
 using Ores.Net.Compiler;
 using Ores.Net.Runtime;
 
+if (args.Length == 1 && args[0] == "--prelude-widths")
+{
+    PreludeWidthTests.Run();
+    Console.WriteLine("NET_PRELUDE_WIDTHS_PASS");
+    return;
+}
+
 // Focused host qualification; does not replace the full suite or guest gates.
 if (args is ["--finite-ontology-host-v1"])
 {
@@ -923,6 +930,7 @@ SuiteLedger.Run("VmIsolateHostHardeningTests.Run", () => VmIsolateHostHardeningT
 SuiteLedger.Run("OptionResultTrapAdmissionTests.Run", () => OptionResultTrapAdmissionTests.Run());
 SuiteLedger.Run("OptionI64CompilerTests.Run", () => OptionI64CompilerTests.Run()); // opt-in typed Option<int> source -> verified CFG -> CIL
 SuiteLedger.Run("CoreTypeRegistryTests.Run", () => CoreTypeRegistryTests.Run()); // canonical type identity, allocation, drop, Send and parser admission
+SuiteLedger.Run("PreludeWidthTests.Run", PreludeWidthTests.Run); // int/i64/int64 are one import-free type
 SuiteLedger.Run("FixedArrayOptionCompilerTests.Run", () => FixedArrayOptionCompilerTests.Run()); // immutable Array<int>.get -> tagged Option<int> verified CIL
 SuiteLedger.Run("SafeCollectionSourceAdmissionTests.Run", () => SafeCollectionSourceAdmissionTests.Run()); // indexed collection access remains fail-closed
 // Shared TCP-pool capabilities are not guest-lowered by either .NET frontend.

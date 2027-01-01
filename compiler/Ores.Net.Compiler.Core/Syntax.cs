@@ -871,7 +871,8 @@ public static partial class OresParser
                 if (word is "gen" or "generator")
                     throw new FormatException(
                         $"generator declarations require iterator-frame and continuation lowering in .NET Native AOT backend at offset {start}");
-                return new Token(word == "susp" ? "suspends" : word, start);
+                return new Token(word == "susp" ? "suspends"
+                    : PrimitiveSpelling.Resolve(word, start > 0 && text[start - 1] == '.'), start);
             }
             if (ch == '"')
             {

@@ -234,7 +234,7 @@ public static partial class OresActorDeclarationParser
                 string word = source[tokenStart..i];
                 if (word.Length > MaxIdentifierLength)
                     throw new FormatException($"E_ACTOR_SOURCE: identifier exceeds {MaxIdentifierLength} at {tokenStart}");
-                tokens.Add(new Token(word, tokenStart, i));
+                tokens.Add(new Token(PrimitiveSpelling.Resolve(word, tokens.Count > 0 && tokens[^1].Text == "."), tokenStart, i));
             }
             else if (char.IsAsciiDigit(c))
             {
@@ -307,6 +307,7 @@ public static partial class OresActorDeclarationParser
         {
             Token token = Current;
             if (token.Text.Length == 0 || !IsIdentifierStart(token.Text[0]) ||
+                PrimitiveSpelling.IsSized(token.Text) ||
                 token.Text is "define" or "pub" or "actor" or "class" or "as" or
                     "self" or "int" or "bool" or "void" or "await" or
                     "suspends" or "critical" ||

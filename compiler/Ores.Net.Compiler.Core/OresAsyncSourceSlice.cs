@@ -142,7 +142,8 @@ public static class OresAsyncSourceSlice
             }
             else if ("(){}:;.<>" .IndexOf(ch) < 0)
                 throw new FormatException($"Unsupported async source token at offset {start}");
-            tokens.Add(new Token(source[start..i], start));
+            tokens.Add(new Token(PrimitiveSpelling.Resolve(source[start..i],
+                tokens.Count > 0 && tokens[^1].Value == "."), start));
         }
         tokens.Add(new Token("", source.Length));
         return tokens;

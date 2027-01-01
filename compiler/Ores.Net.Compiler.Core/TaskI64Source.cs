@@ -309,14 +309,14 @@ public static class TaskI64Source
             else if (!"(){}:;=<>.,+-*^".Contains(c) && !(iteratorSyntax && c == '!'))
                 throw new FormatException($"Unsupported Task-i64 source character at offset {start}");
             if (i - start > 128) throw new FormatException("Task-i64 token exceeds 128 characters");
-            tokens.Add(source[start..i]);
+            tokens.Add(PrimitiveSpelling.Resolve(source[start..i], tokens.Count > 0 && tokens[^1] == "."));
             if (tokens.Count > 100_000) throw new FormatException("Task-i64 token budget exceeded");
         }
         return tokens;
     }
 
     internal static bool IsBinding(string name) => !(name.Length is < 1 or > 128 || !IdentifierStart(name[0]) ||
-            !name.All(IdentifierPart) || name is "task" or "await" or "return" or "susp" or "suspends" or "val" or "sync" or
+            !name.All(IdentifierPart) || PrimitiveSpelling.IsSized(name) || name is "task" or "await" or "return" or "susp" or "suspends" or "val" or "sync" or
                 "Future" or "TaskFuture" or "Task" or "self" or "main" or "int" or "let" or "const" or
                 "throw" or "raise" or "panic" or "async" or "suspend" or "spawn" or
                 "actor" or "class" or "if" or "else" or "while" or "for" or "end" or
