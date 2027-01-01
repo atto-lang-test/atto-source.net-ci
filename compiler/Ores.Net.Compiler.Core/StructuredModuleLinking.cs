@@ -87,7 +87,7 @@ public static class OresSourceModuleCompiler
     private static readonly IReadOnlyDictionary<string, (string Layer, string Resource, string Sha256)> V1Units =
         new Dictionary<string, (string, string, string)>(StringComparer.Ordinal)
         {
-            ["core/num"] = ("core", "Atto.Lib.Core.Num", "f8317646b786a6793a8ea1f284570607a2dbce722595692439aa4793eab45be2"),
+            ["core/num"] = ("core", "Atto.Lib.Core.Num", "b24ac2dc8edf162176d80ca9fea293afc1c991ef2652bc245c8b96380ee94c7c"),
             ["core/cmp"] = ("core", "Atto.Lib.Core.Cmp", "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d"),
             ["core/mem"] = ("core", "Atto.Lib.Core.Mem", "68fc25df29f43c70ba10aead8d30969363ea5f0be2aaf1e98d07db0352c27a83"),
             ["core/perf_policy"] = ("core", "Atto.Lib.Core.PerfPolicy", "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee"),
