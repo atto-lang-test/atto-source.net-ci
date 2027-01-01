@@ -224,11 +224,10 @@ internal sealed class App : IAsyncDisposable
         return await answer.Task.WaitAsync(TimeSpan.FromSeconds(60));
     }
 
-    internal async Task<(long Id, long Generation, bool Upgrading)> Actor(string name)
-    {
-        string[] actor = (await Ask("actors")).Split(';').Select(text => text.Split(' ')).Single(known => known[1] == name);
-        return (long.Parse(actor[0]), long.Parse(actor[2]), bool.Parse(actor[3]));
-    }
+    internal async Task<(long Id, long Generation, bool Upgrading)> Actor(string name) => (await Actors(name)).Single();
+    internal async Task<(long Id, long Generation, bool Upgrading)[]> Actors(string name) =>
+        [.. (await Ask("actors")).Split(';').Select(text => text.Split(' ')).Where(known => known[1] == name)
+            .Select(actor => (long.Parse(actor[0]), long.Parse(actor[2]), bool.Parse(actor[3])))];
 
     internal Task Queued(string name, int count) => Queue(name, queued => queued >= count, "never had " + count);
     // Programs here ignore it when their own mailbox is full, so a test must not overrun it.
@@ -461,6 +460,29 @@ internal static class Scenarios
             Contains(await app.Publish(counter, await app.Load(image("level-inplace")), 0), "Refused 0 E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'level' changed its type");
             Same(await app.Publish(counter, await app.Load(image("level2")), 0), "Committed 1", "upgrade");
             app.Send("x"); await app.Line("two peak6/0 7");
+            await app.Finish();
+        }),
+        // The enum stores the number of the actor, which no program changes.
+        ("an enum in the state holds an ActorRef", "mesh1", async (app, image) =>
+        {
+            app.Send("x"); await app.Line("hub1 nobody x");
+            app.Send("left", "a"); await app.Line("log1 left hub1 L a");
+            string next = await app.Load(image("mesh2")), route = await app.Load(image("mesh-route"));
+            long hub = (await app.Actor("Hub")).Id;
+            // A queued message brings another reference to the new code.
+            app.Send("wait", "right", "b"); await app.Line("hub1 waits"); await app.Queued("Hub", 2);
+            Same(await app.Publish(hub, next, 0), "Committed 1", "hub");
+            await app.Line("log1 right hub2 R b");
+            foreach (var (log, _, _) in await app.Actors("Log")) Same(await app.Publish(log, next, 0), "Committed 1", "log");
+            app.Send("c"); await app.Line("log2 right hub2 R c");
+            // Blocks move the reference to another enum and back.
+            Same(await app.Publish(hub, route, 1), "Committed 2", "route");
+            app.Send("d"); await app.Line("log2 right hub3 R d");
+            app.Send("left", "fail", "e"); await app.Line("log2 left hub3 L! e");
+            Same(await app.Publish(hub, next, 2), "Committed 3", "route back");
+            app.Send("f"); await app.Line("log2 left hub2 L f");
+            Contains(await app.Publish(hub, await app.Load(image("mesh-journal")), 3), "Refused 3 E_UPGRADE_MIGRATE_MISSING: actor Hub: field 'link' changed its type");
+            app.Send("g"); await app.Line("log2 left hub2 L g");
             await app.Finish();
         }),
         // What both versions know runs on the new code, as the same variant with

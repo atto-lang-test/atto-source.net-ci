@@ -105,9 +105,17 @@ public static partial class OresStructuredParser
                 var fields = new List<(string? Name, NominalType Type)>();
                 NominalType FieldType()
                 {
-                    NominalType type = ReadSingleType();
-                    if (!type.Scalar && !type.Enum || ++fieldCount > MaximumEnumFields)
-                        throw Error("TYPE", "enum fields are int, bool, String or another enum");
+                    // Other actors are not known yet, and have no number to store.
+                    NominalType type;
+                    if (Take("ActorRef"))
+                    {
+                        Expect("<");
+                        type = LocalActorReference(NominalName());
+                        Expect(">");
+                    }
+                    else type = ReadSingleType();
+                    if (!type.Scalar && !type.Enum && !IsMailActorReference(type) || ++fieldCount > MaximumEnumFields)
+                        throw Error("TYPE", "enum fields are int, bool, String, another enum or the ActorRef of a general actor");
                     return type;
                 }
                 if (Take("{"))
@@ -201,7 +209,7 @@ public static partial class OresStructuredParser
                 if (SavesActorFrames) Line(1, $"public static string Definition => \"{Definition(new NominalType(EnumPrefix + declared.Key))}\";");
                 if (SavesActorFrames && declared.Plain) Line(1, $"public static {type} FromTag(long tag) => new(tag);");
                 foreach (var field in fields)
-                    Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : "")}");
+                    Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : field.Type.ActorReference ? " = null!;" : "")}");
                 if (!declared.Plain)
                 {
                     Line(1, "internal void Write(StringBuilder cells)");

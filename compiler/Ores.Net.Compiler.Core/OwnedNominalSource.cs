@@ -1103,9 +1103,10 @@ public static partial class OresStructuredParser
         {
             DiscoverAliases();
             DiscoverTemplates();
+            // An enum can hold references to actors.
+            DiscoverMailActors();
             DiscoverEnums();
             DiscoverTargets();
-            DiscoverMailActors();
             foreach (SourceScope scope in sourceScopes)
             {
                 SwitchScope(scope);
