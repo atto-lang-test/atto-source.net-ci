@@ -1,8 +1,9 @@
-// Compile one .atto file with `oresnet compile-structured`, run its `main` and
-// exit with the value it returns.
+// Compile one .atto file, run its `main` and exit with the value it returns.
 //   node scripts/run-guest-main.mjs COMPILER_DIR HOST_DIR <file>
-// COMPILER_DIR and HOST_DIR come from:
+// COMPILER_DIR holds `oresnet`, used as `compile-structured`, or `atto-cil`,
+// used as `--typed-scalar-v1`. It and HOST_DIR come from:
 //   dotnet build compiler/Ores.Net.Compiler -c Release -o COMPILER_DIR
+//   dotnet build compiler/Atto.Cil.Compiler -c Release -o COMPILER_DIR
 //   dotnet build verification/GuestMain -c Release -o HOST_DIR
 // Exit 1: the compiler rejected the file. Exit 125: the program did not run.
 import {spawnSync} from 'node:child_process';
@@ -15,7 +16,10 @@ const dir = mkdtempSync(join(tmpdir(), 'atto-guest-'));
 try {
   const guest = join(dir, 'OresGenerated.dll');
   const dotnet = args => spawnSync('dotnet', args, {encoding: 'utf8', cwd: dir});
-  const built = dotnet([join(compiler, 'oresnet.dll'), 'compile-structured', source, '--out', guest]);
+  const cil = join(compiler, 'Atto.Cil.Compiler.dll');
+  const isCil = existsSync(cil);
+  const built = dotnet(isCil ? [cil, '--typed-scalar-v1', source, guest]
+    : [join(compiler, 'oresnet.dll'), 'compile-structured', source, '--out', guest]);
   if (built.status === 0 && existsSync(guest)) {
     const ran = dotnet([join(host, 'GuestMain.dll'), guest]);
     process.stdout.write(ran.stdout ?? '');
@@ -23,8 +27,10 @@ try {
     process.exitCode = ran.status ?? 125;
   } else {
     process.stderr.write(built.error ? `${built.error}\n` : built.stdout + built.stderr);
-    // The compiler reports a rejection as `oresnet: ...` with status 1. Anything else is a failure to run it.
-    process.exitCode = built.status === 1 && built.stderr.startsWith('oresnet: ') ? 1 : 125;
+    // A rejection is `oresnet: ...` with status 1, or `E_...` with status 2 from atto-cil. Anything else is a failure to run it.
+    const rejected = isCil ? built.status === 2 && built.stderr.startsWith('E_')
+      : built.status === 1 && built.stderr.startsWith('oresnet: ');
+    process.exitCode = rejected ? 1 : 125;
   }
 } finally {
   rmSync(dir, {recursive: true, force: true});

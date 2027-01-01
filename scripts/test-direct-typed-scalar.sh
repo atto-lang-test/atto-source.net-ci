@@ -37,7 +37,20 @@ pub fnc main(): int {
   if false do return 0; elif true do return pick(0); else do return 1; fi
 }
 ATTO
-for id in vrtl lazy arms; do
+cat >"$work/methods.atto" <<'ATTO'
+define class X as end
+routine check(int a, yes: bool) -> void { if yes { return; } overflow(a); }
+fnc overflow(int a): int { return 9223372036854775807 + a; }
+pub mtd (X self) hi(a: int, bool b): void { check(a, b); }
+pub mtd (self: X) pick(int a, b: int) -> int { return a - b; }
+pub fnc main(): int {
+  val x = new X();
+  x.hi(1, true);
+  x.pick(1, 2);
+  return x.pick(50, 8);
+}
+ATTO
+for id in vrtl lazy arms methods; do
   test ! -e artifacts/AttoGuest.dll && test ! -L artifacts/AttoGuest.dll
   dotnet "$compiler" --typed-scalar-v1 "$work/$id.atto" artifacts/AttoGuest.dll
   test -s artifacts/AttoGuest.dll
@@ -79,4 +92,4 @@ printf '%s\n' 'pub fnc main(): int { return missing; }' >"$work/undefined.atto"
 for id in condition return operand argument; do reject "$id" E_TYPE --typed-scalar-v1; done
 reject missing-fi E_PARSE --typed-scalar-v1
 reject undefined E_SYMBOL --typed-scalar-v1
-echo 'TYPED_SCALAR_PASS positive=6 negative=7'
+echo 'TYPED_SCALAR_PASS positive=8 negative=7'
