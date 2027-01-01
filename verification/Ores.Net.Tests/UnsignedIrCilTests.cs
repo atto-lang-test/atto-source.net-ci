@@ -23,13 +23,26 @@ internal static class UnsignedIrCilTests
 
     public static void Run()
     {
-        var parsed = OresParser.LowerUnsigned("pub fnc main():uint { return (2+3)*4/2; }");
+        var parsed = OresParser.LowerUnsigned("pub fnc main():uint { return (2+3)*4-2; }");
         Require(parsed.ResultType == IrValueType.U64, "source result signedness");
         Require(parsed.Instructions.Where(x => x.Opcode != IrOpcode.ConstantU64).Select(x => x.Opcode)
-            .SequenceEqual(new[] { IrOpcode.CheckedAddU64, IrOpcode.CheckedMultiplyU64, IrOpcode.CheckedDivideU64 }),
+            .SequenceEqual(new[] { IrOpcode.CheckedAddU64, IrOpcode.CheckedMultiplyU64, IrOpcode.CheckedSubtractU64 }),
             "source precedence and ordered SSA");
         Require(OresParser.LowerUnsigned("pub fnc main():u64 {return 18_446_744_073_709_551_615;}").Instructions[0].UnsignedConstant == ulong.MaxValue,
             "source literal full width");
+        Require(OresParser.LowerUnsigned("pub fnc main():u64{return Integer.div_trunc(7+1, 2)*3;}").Instructions
+            .Where(x => x.Opcode != IrOpcode.ConstantU64).Select(x => x.Opcode)
+            .SequenceEqual(new[] { IrOpcode.CheckedAddU64, IrOpcode.CheckedDivideU64, IrOpcode.CheckedMultiplyU64 }),
+            "whole-number division of two u64 values");
+        foreach (string malformed in new[] { "Integer", "Integer.div_trunc", "Integer.div_trunc(1)", "Integer.div_trunc(1,2,3)", "Integer.div_trunc(-1,2)", "Integer.rem(7,2)" })
+            Reject(() => OresParser.LowerUnsigned("pub fnc main():u64{return " + malformed + ";}"));
+        // Two integers give a double, which this profile does not have (the spec's sized-integer rule).
+        foreach (string divided in new[] { "4/2", "1/0", "1+8/3*2" })
+        {
+            try { _ = OresParser.LowerUnsigned("pub fnc main():u64{return " + divided + ";}"); }
+            catch (FormatException error) when (error.Message.Contains("E_INT_DIVISION:", StringComparison.Ordinal)) { continue; }
+            throw new Exception("Unsigned IR divided into a whole number: " + divided);
+        }
         foreach (string invalid in new[] { "-1", "01", "18446744073709551616", "1.0", "1^^2", "x", "f()", "1;return 2", new string('(', 130) + "1" + new string(')', 130) })
             Reject(() => OresParser.LowerUnsigned("pub fnc main():u64{return " + invalid + ";}"));
         Reject(() => OresParser.LowerUnsigned("pub fnc main():int{return 1;}"));

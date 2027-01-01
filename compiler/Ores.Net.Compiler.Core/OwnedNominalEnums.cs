@@ -12,6 +12,7 @@ public static partial class OresStructuredParser
         // enum value is an immutable copy; it becomes one readonly struct.
         private const string EnumPrefix = "Enum:", CasePrefix = "EnumCase:";
         private const int MaximumEnumFields = 31;
+        private const int MaximumEnumSize = 1024;
         private sealed record EnumVariant(string Name, IReadOnlyList<(string? Name, NominalType Type)> Fields);
         private sealed class EnumDeclaration(string key, string unit, bool isPublic)
         {
@@ -67,16 +68,28 @@ public static partial class OresStructuredParser
             foreach (var (scope, at, declared) in found)
             {
                 SwitchScope(scope, at);
-                RequireFiniteEnum(declared, []);
+                EnumSize(declared, []);
             }
         }
 
-        private void RequireFiniteEnum(EnumDeclaration declared, HashSet<string> outer)
+        private readonly Dictionary<string, int> enumSizes = new(StringComparer.Ordinal);
+
+        // How many values one enum value stores: its tag, and the fields of every
+        // variant with the enums inside them. An enum is a value type, so a few
+        // layers that each name the one below twice would be larger than memory.
+        private int EnumSize(EnumDeclaration declared, HashSet<string> outer)
         {
+            if (enumSizes.TryGetValue(declared.Key, out int known)) return known;
             if (!outer.Add(declared.Key)) throw Error("TYPE", "an enum cannot contain itself");
+            int size = 1;
             foreach (var (_, type) in declared.Variants.SelectMany(variant => variant.Fields))
-                if (type.Enum) RequireFiniteEnum(EnumOf(type), outer);
+            {
+                if (outer.Count <= MaximumEnumSize) size += type.Enum ? EnumSize(EnumOf(type), outer) : 1;
+                if (outer.Count > MaximumEnumSize || size > MaximumEnumSize)
+                    throw Error("LIMIT", $"enum {SourceName(declared.Key)} stores more than {MaximumEnumSize} values, counting the enums inside it");
+            }
             outer.Remove(declared.Key);
+            return enumSizes[declared.Key] = size;
         }
 
         private void ReadEnumVariants(EnumDeclaration declared)
@@ -92,9 +105,17 @@ public static partial class OresStructuredParser
                 var fields = new List<(string? Name, NominalType Type)>();
                 NominalType FieldType()
                 {
-                    NominalType type = ReadSingleType();
-                    if (!type.Scalar && !type.Enum || ++fieldCount > MaximumEnumFields)
-                        throw Error("TYPE", "enum fields are int, bool, String or another enum");
+                    // Other actors are not known yet, and have no number to store.
+                    NominalType type;
+                    if (Take("ActorRef"))
+                    {
+                        Expect("<");
+                        type = LocalActorReference(NominalName());
+                        Expect(">");
+                    }
+                    else type = ReadSingleType();
+                    if (!type.Scalar && !type.Enum && !IsMailActorReference(type) || ++fieldCount > MaximumEnumFields)
+                        throw Error("TYPE", "enum fields are int, bool, String, another enum or the ActorRef of a general actor");
                     return type;
                 }
                 if (Take("{"))
@@ -188,7 +209,7 @@ public static partial class OresStructuredParser
                 if (SavesActorFrames) Line(1, $"public static string Definition => \"{Definition(new NominalType(EnumPrefix + declared.Key))}\";");
                 if (SavesActorFrames && declared.Plain) Line(1, $"public static {type} FromTag(long tag) => new(tag);");
                 foreach (var field in fields)
-                    Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : "")}");
+                    Line(1, $"internal {TypeCode(field.Type)} {field.Code} {{ get; init; }}{(field.Type == Text ? " = \"\";" : field.Type.ActorReference ? " = null!;" : "")}");
                 if (!declared.Plain)
                 {
                     Line(1, "internal void Write(StringBuilder cells)");
@@ -230,6 +251,17 @@ public static partial class OresStructuredParser
                     {
                         Write(cells, (long)value.Length);
                         cells.Append(value);
+                    }
+                    internal static void Write(StringBuilder cells, string[] values)
+                    {
+                        Write(cells, (long)values.Length);
+                        foreach (string value in values) Write(cells, value);
+                    }
+                    internal static string[] ReadTexts(ref ReadOnlySpan<char> cells)
+                    {
+                        var values = new string[checked((int)ReadInt(ref cells))];
+                        for (int i = 0; i < values.Length; i++) values[i] = ReadText(ref cells);
+                        return values;
                     }
                     internal static long ReadInt(ref ReadOnlySpan<char> cells)
                     {
@@ -305,16 +337,27 @@ public static partial class OresStructuredParser
                 """);
         }
 
+        // A failure that the runtime made: a number and a text.
+        private static bool CodedError(NominalType type) => type == IoErrorValue || type == RequestErrorType || type == SendErrorType;
+
         private string WriteCell(NominalType type, string code) =>
             type.Void ? "" :
-            type.Option || type.Array ? $"{code}.Write(cells, {CellWriter(type.Argument!)});" :
+            type == ErrorValue ? $"GuestCells.Write(cells, {code}.Parts());" :
+            type == SendAckType ? $"GuestCells.Write(cells, {code}.Sequence);" :
+            CodedError(type) ? $"GuestCells.Write(cells, {code}.Code); GuestCells.Write(cells, {code}.Message);" :
+            InterfaceCells(type) is { } contract ? $"{contract}.Write(cells, {code});" :
+            type.Option || type.Array || type.Tuple ? $"{code}.Write(cells, {CellWriter(type.Argument!)});" :
             type.Result ? $"{code}.Write(cells, {CellWriter(type.Argument!)}, {CellWriter(type.Error!)});" :
             type.Owned || type.Enum && !EnumOf(type).Plain ? $"{code}.Write(cells);"
             : $"GuestCells.Write(cells, {code}{(type.Enum ? ".Tag" : type.ActorReference ? ".Id" : "")});";
 
         private string ReadCell(NominalType type) =>
             type.Void ? "default" :
-            type.Option || type.Array ? $"{TypeCode(type)}.Read(ref cells, {CellReader(type.Argument!)})" :
+            type == ErrorValue ? "Ores.Net.Runtime.GuestError.OfParts(GuestCells.ReadTexts(ref cells))" :
+            type == SendAckType ? "new SourceSendAck(GuestCells.ReadInt(ref cells))" :
+            CodedError(type) ? $"new {TypeCode(type)}(GuestCells.ReadInt(ref cells), GuestCells.ReadText(ref cells))" :
+            InterfaceCells(type) is { } contract ? $"{contract}.Read(ref cells)" :
+            type.Option || type.Array || type.Tuple ? $"{TypeCode(type)}.Read(ref cells, {CellReader(type.Argument!)})" :
             type.Result ? $"{TypeCode(type)}.Read(ref cells, {CellReader(type.Argument!)}, {CellReader(type.Error!)})" :
             type.Owned || type.Enum && !EnumOf(type).Plain ? $"{TypeCode(type)}.Read(ref cells)"
             : type.Enum ? $"new {TypeCode(type)}(GuestCells.ReadInt(ref cells))"
@@ -332,11 +375,12 @@ public static partial class OresStructuredParser
         }
 
         // A value can be stored when it is a number, a String, an enum, a
-        // reference to a general actor, or an Option, Result, array or class of
-        // such values. A class that can contain itself cannot. An Error cannot:
-        // it keeps the object it was made from.
+        // reference to a general actor, an Error, or a tuple, Option, Result,
+        // array or class of such values. A class that can contain itself cannot.
+        // A value of an interface can, when every class that implements it can.
         private bool Storable(NominalType type) => type.Scalar || type.Enum || IsMailActorReference(type) ||
-            (type.Option || type.Array) && Storable(type.Argument!) ||
+            type == ErrorValue || type == SendAckType || CodedError(type) ||
+            (type.Option || type.Array || type.Tuple) && Storable(type.Argument!) ||
             type.Result && (type.Argument!.Void || Storable(type.Argument!)) && Storable(type.Error!) ||
             type is { Argument: null, Error: null } && classes.TryGetValue(type.Name, out Class? owner) && Storable(owner);
 
@@ -345,8 +389,9 @@ public static partial class OresStructuredParser
         {
             if (storable.TryGetValue(owner.Name, out bool known)) return known;
             storable.Add(owner.Name, false);
-            return storable[owner.Name] = !owner.Interface && !owner.ActorState && !owner.NativeState && owner.Fields.All(field =>
-                field.Default != "default!" && Storable(field.Type));
+            return storable[owner.Name] = owner.Interface ? !HasGenericImplementer(owner) && Implementers(owner).All(Storable)
+                : !owner.ActorState && !owner.NativeState && owner.Fields.All(field =>
+                    field.Default != "default!" && Storable(field.Type));
         }
 
         // Reading runs no source constructor: the object already exists, and
@@ -436,10 +481,10 @@ public static partial class OresStructuredParser
             else
             {
                 EnumDeclaration declared = EnumOf(type);
-                string name = Name();
+                string name = QualifierOrName();
                 while (Take("."))
                 {
-                    if (currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) && imported.Import.Kind == "module")
+                    if (currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) && imported.Import.Qualifies)
                     {
                         name = Name();
                         if (sourceByIdentity[imported.TargetIdentity].Canonical(name) != declared.Key) throw Error("TYPE", "pattern names another enum");
@@ -540,7 +585,7 @@ public static partial class OresStructuredParser
         }
 
         // `match value over on A -> expression, ... end`, after `match`.
-        private Value ReadMatchExpression()
+        private Value ReadMatchExpression(bool returned)
         {
             borrowObserver?.Unavailable("match ownership requires its typed arm graph");
             NominalType? result = expectedExpression;
@@ -561,6 +606,7 @@ public static partial class OresStructuredParser
                 Restore(before);
                 scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
                 string condition = MatchPattern(subject.Type, local, coverage);
+                if (returned) returnedAt = index;
                 Value value = Expression(expected: result);
                 RequireRetainableValue(value);
                 result ??= value.Type;
@@ -584,7 +630,7 @@ public static partial class OresStructuredParser
         }
 
         // `if a then x elif b then y else z fi` as a value.
-        private Value ReadConditionalValue(bool negated = false)
+        private Value ReadConditionalValue(bool negated = false, bool returned = false)
         {
             borrowObserver?.Unavailable("conditional expression requires typed result ownership join");
             NominalType? result = expectedExpression;
@@ -593,14 +639,16 @@ public static partial class OresStructuredParser
             Expect("then");
             conditionalDepth++;
             var before = LiveBindings();
+            if (returned) returnedAt = index;
             Value yes = Expression(expected: result);
             var after = LiveBindings();
             Restore(before);
             Value no;
-            if (Take("elif")) no = ReadConditionalValue();
+            if (Take("elif")) no = ReadConditionalValue(returned: returned);
             else
             {
                 if (!Take("else")) throw Error("TYPE", "an if value needs an else part");
+                if (returned) returnedAt = index;
                 no = Expression(expected: result ?? yes.Type);
                 Expect("fi");
             }
@@ -609,7 +657,9 @@ public static partial class OresStructuredParser
             if (yes.Type.Void || yes.Type.Owned && (yes.Mode != Access.Owned || no.Mode != Access.Owned))
                 throw Error("OWNERSHIP", "the parts of an if value must give a copy or a new value");
             Join(after, LiveBindings());
-            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({(negated ? "!" : "")}({test.Code}) ? {yes.Code} : {no.Code})",
+            // One part can be a Task that the runtime made, and the other a receipt.
+            string shared = yes.Type is { Future: true, Argument.Void: true } ? $"({TypeCode(yes.Type)})" : "";
+            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({(negated ? "!" : "")}({test.Code}) ? {shared}{yes.Code} : {shared}{no.Code})",
                 Writable: yes.Type.Owned && !yes.Type.Shared);
         }
 
@@ -647,6 +697,7 @@ public static partial class OresStructuredParser
             if (conditionalDepth != 0 || effectsBefore != hoistedEffects)
                 throw Error("EFFECT", "bind the result of this postfix ? to a local first");
             operand = ConsumeIntrinsicReceiver(operand);
+            RequireUsedBeforeReturn();
             string local = "__early_" + nextBinding++;
             Line(statementIndentation, $"var {local} = {operand.Code};");
             Line(statementIndentation, type.Result

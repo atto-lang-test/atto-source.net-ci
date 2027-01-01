@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
@@ -225,7 +226,7 @@ public static class CilEmitter
                 attributes: MethodBodyAttributes.InitLocals);
             return (bodyOffset, methodCode, localsBlob);
         }, entryName, hostCallIdentity: string.Join(";", program.Instructions
-            .Where(op => op.Opcode is IrOpcode.DotnetMathAbsI64 or IrOpcode.DotnetMathMaxI64 or
+            .Where(op => op.Opcode is IrOpcode.DotnetMathAbsI64 or IrOpcode.DotnetMathMaxI64 or IrOpcode.DotnetMathMinI64 or
                 IrOpcode.StrictRem or IrOpcode.StrictMod or IrOpcode.StrictPow)
             .Select(op => op.Opcode.ToString()).Distinct().Order(StringComparer.Ordinal)),
             unsignedResult: unsignedResult, taskStep: scheduling is not null,
@@ -304,6 +305,102 @@ public static class CilEmitter
     public static void EmitLibrary(VerifiedCfgModule module, string outputFile) =>
         CfgCilEmitter.EmitLibrary(module, outputFile);
 
+    // Until the untrusted 128-backedge safepoint emitter is complete, only a
+    // statically bounded, call-free, acyclic verified CFG may reach this
+    // explicitly opt-in prototype path. Never silently fall back to the
+    // normal (trusted) CFG emitter on an unsafe untrusted graph.
+    // This is a compiler admission gate, NOT a hostile-process sandbox.
+    public static void EmitLoopFreeUntrustedPrototypeLibrary(
+        VerifiedCfgFunction program, string outputFile)
+    {
+        UntrustedLoopFreeCfgAdmission.Require(program);
+        CfgCilEmitter.EmitLibrary(program, outputFile);
+    }
+
+    // This separate opt-in path instruments EVERY verified CFG block entry.
+    // 128 cheap countdown visits separate slow hard-fuel checks, and 4096
+    // visits cause a terminal CIL trap. It cannot suspend or preserve an
+    // actor turn across a native stack; keep it out of production paths.
+    public static void EmitMeteredUntrustedPrototypeLibrary(
+        VerifiedCfgFunction program, string outputFile) =>
+        CfgCilEmitter.EmitMeteredUntrustedPrototypeLibrary(program, outputFile);
+
+    /// <summary>
+    /// Compiles one linear actor pipe. The library exports its input message,
+    /// its stage count and a call that runs the handler of one stage; the host
+    /// gives each stage an actor and its mailbox.
+    /// </summary>
+    public static void EmitActorPipeLibrary(string source, string outputFile)
+    {
+        var graph = OresStructuredParser.PlanActorPipeV1(source);
+        var linked = new System.Text.StringBuilder(graph.HandlerSource);
+        linked.Append("fnc actor_pipe_stage(int stage,int payload):int{\n");
+        for (int i = 0; i < graph.Stages.Count; i++)
+        {
+            var stage = graph.Stages[i];
+            string input = stage.MessageInput == "bool" ? "payload != 0" : "payload";
+            string call = stage.HandlerMethod + "(" + input + ")";
+            linked.Append(CultureInfo.InvariantCulture, $"if stage == {i}{{");
+            if (stage.MessageOutput == "bool")
+                linked.Append("if ").Append(call).Append("{return 1;}return 0;");
+            else
+                linked.Append("return ").Append(call).Append(';');
+            linked.Append("}\n");
+        }
+        // The runtime invokes this ABI only with indices from the compiled count.
+        linked.Append("return 0;}\n");
+        linked.Append(CultureInfo.InvariantCulture,
+            $"fnc actor_pipe_stage_count():int{{return {graph.Stages.Count};}}\n");
+        linked.Append(CultureInfo.InvariantCulture,
+            $"fnc main():int{{return {graph.InputMessage};}}\n");
+
+        var module = OresStructuredCfgLowering.LowerModule(linked.ToString());
+        foreach (var handler in module.Helpers)
+            RequireFiniteActorPipeTurn(handler);
+
+        CfgCilEmitter.EmitLibrary(module, outputFile,
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["main"] = "ActorPipeInput",
+                ["actor_pipe_stage"] = "ActorPipeStage",
+                ["actor_pipe_stage_count"] = "ActorPipeStageCount"
+            });
+    }
+
+    private static void RequireFiniteActorPipeTurn(VerifiedCfgFunction function)
+    {
+        var blocks = function.Blocks.ToDictionary(block => block.Name, StringComparer.Ordinal);
+        var completed = new Dictionary<string, bool>(StringComparer.Ordinal);
+        Visit(function.Entry);
+
+        void Visit(string name)
+        {
+            if (completed.TryGetValue(name, out bool done))
+            {
+                if (!done)
+                    throw new FormatException(
+                        "E_ACTOR_PIPE_TURN_UNBOUNDED: pipeline handlers require acyclic control flow");
+                return;
+            }
+
+            completed.Add(name, false);
+            var block = blocks[name];
+            if (block.OverflowTarget is { } overflow)
+                Visit(overflow);
+            switch (block.Terminator)
+            {
+                case CfgJump jump:
+                    Visit(jump.Target);
+                    break;
+                case CfgBranch branch:
+                    Visit(branch.TrueTarget);
+                    Visit(branch.FalseTarget);
+                    break;
+            }
+            completed[name] = true;
+        }
+    }
+
     /// <summary>Build actual verified deterministic CIL in memory, with the
     /// same independent module linkage verification as file emission.</summary>
     public static byte[] BuildLibrary(VerifiedCfgModule module) =>
@@ -312,14 +409,16 @@ public static class CilEmitter
     private static int WriteVerifiedIr(VerifiedIrFunction program, InstructionEncoder il,
         MetadataBuilder metadata)
     {
-        // Only two exact, pure scalar framework signatures are available.
+        // Only three exact scalar framework signatures are available.
         // Reference assembly lookup is pinned to the existing System.Runtime
         // identity, never dynamic reflection or host object construction.
         MemberReferenceHandle mathAbs = default;
         MemberReferenceHandle mathMax = default;
+        MemberReferenceHandle mathMin = default;
         bool hasAbs = program.Instructions.Any(op => op.Opcode == IrOpcode.DotnetMathAbsI64);
         bool hasMax = program.Instructions.Any(op => op.Opcode == IrOpcode.DotnetMathMaxI64);
-        if (hasAbs || hasMax)
+        bool hasMin = program.Instructions.Any(op => op.Opcode == IrOpcode.DotnetMathMinI64);
+        if (hasAbs || hasMax || hasMin)
         {
             var math = metadata.AddTypeReference(
                 MetadataTokens.AssemblyReferenceHandle(1),
@@ -345,11 +444,23 @@ public static class CilEmitter
                 mathMax = metadata.AddMemberReference(math,
                     metadata.GetOrAddString("Max"), metadata.GetOrAddBlob(signature));
             }
+            if (hasMin)
+            {
+                var signature = new BlobBuilder();
+                new BlobEncoder(signature).MethodSignature().Parameters(
+                    2, result => result.Type().Int64(), parameters =>
+                    {
+                        parameters.AddParameter().Type().Int64();
+                        parameters.AddParameter().Type().Int64();
+                    });
+                mathMin = metadata.AddMemberReference(math,
+                    metadata.GetOrAddString("Min"), metadata.GetOrAddBlob(signature));
+            }
         }
         // Named signed-64 Integer.rem/mod/pow: closed static calls into the
         // runtime the AOT host already statically references. One AssemblyRef
         // and TypeRef per module; never reflection or dynamic code loading.
-        // Integer.bitXor stays main's inline CIL xor (IrOpcode.BitXor).
+        // Integer.bit_xor stays main's inline CIL xor (IrOpcode.BitXor).
         MemberReferenceHandle strictRem = default;
         MemberReferenceHandle strictMod = default;
         MemberReferenceHandle strictPow = default;
@@ -416,6 +527,12 @@ public static class CilEmitter
                 case IrOpcode.DotnetMathAbsI64:
                     il.LoadLocal(operation.Left!.Value);
                     il.Call(mathAbs);
+                    break;
+                case IrOpcode.DotnetMathMinI64:
+                    il.LoadLocal(operation.Left!.Value);
+                    il.LoadLocal(operation.Right!.Value);
+                    il.Call(mathMin);
+                    maxStack = 2;
                     break;
                 case IrOpcode.DotnetMathMaxI64:
                     il.LoadLocal(operation.Left!.Value);
@@ -597,7 +714,8 @@ public static class CilEmitter
         VerifiedCfgModule module,
         Func<VerifiedCfgFunction, MetadataBuilder, MethodBodyStreamEncoder,
             IReadOnlyDictionary<string, MethodDefinitionHandle>, CfgGuestResultEmitter?,
-            (int BodyOffset, BlobBuilder Code, BlobBuilder? Locals)> buildBody)
+            (int BodyOffset, BlobBuilder Code, BlobBuilder? Locals)> buildBody,
+        IReadOnlyDictionary<string, string>? exportedNames = null)
     {
         ArgumentNullException.ThrowIfNull(module);
         var methods = new[] { module.Main }.Concat(module.Helpers).ToArray();
@@ -693,6 +811,21 @@ public static class CilEmitter
                 hash.AppendData(literalBytes);
             }
         }
+        // Preserve existing identities for modules without host calls. Include
+        // method position and exact member sequence for host-capable modules.
+        foreach (var method in methods)
+        {
+            var identity = CfgCilEmitter.HostCallIdentity(method);
+            if (identity.Length != 0)
+                hash.AppendData(System.Text.Encoding.UTF8.GetBytes(
+                    "atto-cfg-dotnet-host-v1\0" + method.Name + "\0" + identity + "\0"));
+        }
+        // Exported names are part of the library's public surface.
+        if (exportedNames is not null)
+            foreach (var method in methods)
+                if (exportedNames.TryGetValue(method.Name, out var exported))
+                    hash.AppendData(System.Text.Encoding.UTF8.GetBytes(
+                        "atto-cfg-export-v1\0" + method.Name + "\0" + exported + "\0"));
         var mvid = new Guid(hash.GetHashAndReset().AsSpan(0, 16));
         metadata.AddModule(0, metadata.GetOrAddString("OresGenerated.dll"),
             metadata.GetOrAddGuid(mvid), default, default);
@@ -709,11 +842,13 @@ public static class CilEmitter
         int nextParameterRow = 1;
         for (int i = 0; i < methods.Length; i++)
         {
+            string? export = i == 0 ? "Run" : null;
+            if (exportedNames is not null) exportedNames.TryGetValue(methods[i].Name, out export);
             var handle = metadata.AddMethodDefinition(
-                (i == 0 ? MethodAttributes.Public : MethodAttributes.Private) |
+                (export is null ? MethodAttributes.Private : MethodAttributes.Public) |
                     MethodAttributes.Static | MethodAttributes.HideBySig,
                 MethodImplAttributes.IL,
-                metadata.GetOrAddString(i == 0 ? "Run" : "helper_" + methods[i].Name),
+                metadata.GetOrAddString(export ?? "helper_" + methods[i].Name),
                 metadata.GetOrAddBlob(signatureBlobs[i]),
                 bodies[i].Offset, MetadataTokens.ParameterHandle(nextParameterRow));
             if (handle != handles[methods[i].Name])
@@ -793,7 +928,7 @@ public static class CilEmitter
 
             foreach (var op in caller.Blocks.SelectMany(b => b.Instructions))
             {
-                if (op.Opcode is not (CfgOpcode.Call or CfgOpcode.TrapCall)) continue;
+                if (op.Opcode is not (CfgOpcode.Call or CfgOpcode.CallVoid or CfgOpcode.TrapCall)) continue;
                 if (op.Target is null || op.Arguments is null ||
                     !positions.TryGetValue(op.Target, out int targetIndex) ||
                     !handles.ContainsKey(op.Target) ||
@@ -801,7 +936,8 @@ public static class CilEmitter
                     (index != 0 && targetIndex >= index))
                     throw new FormatException("Unlinked or cyclic CFG static call");
                 var callee = methods[targetIndex];
-                if (op.Type != callee.ResultType ||
+                var returned = op.Opcode == CfgOpcode.CallVoid ? IrValueType.Void : op.Type;
+                if (returned != callee.ResultType ||
                     op.Arguments.Count != callee.Parameters.Count)
                     throw new FormatException("CFG MethodDef call signature mismatch");
                 for (int argument = 0; argument < op.Arguments.Count; argument++)

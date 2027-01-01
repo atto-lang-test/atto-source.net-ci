@@ -83,7 +83,7 @@ internal static class ActorStateAdmission
                 while (i < source.Length && char.IsAsciiDigit(source[i])) i++;
             }
             else i++;
-            tokens.Add(source[start..i]);
+            tokens.Add(Ores.Net.Compiler.PrimitiveSpelling.Resolve(source[start..i], tokens.Count > 0 && tokens[^1] == "."));
             if (tokens.Count > 8192) throw new CompilerError("E_LIMIT", "actor source token limit");
         }
         return tokens;

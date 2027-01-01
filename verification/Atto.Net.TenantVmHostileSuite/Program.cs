@@ -4,7 +4,16 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Atto.Net.Tenancy;
 
-if (args.Length != 4) { Console.Error.WriteLine("usage: TENANT_VM_LIBRARY GUEST_LIBRARY SHA256 CASES_TSV"); return 2; }
+if (args is ["atto", _, _, _]) return AttoSuite.Run(Path.GetFullPath(args[1]), args[2], args[3]);
+if (args is ["files", _, _]) return FilesSuite.Run(Path.GetFullPath(args[1]), args[2]);
+if (args is ["http", _, _]) return HttpSuite.Run(Path.GetFullPath(args[1]), args[2]);
+if (args is ["upgrade", _, _]) return UpgradeSuite.Run(Path.GetFullPath(args[1]), args[2]);
+if (args is ["deploy", _, _]) return DeploySuite.Run(Path.GetFullPath(args[1]), Path.GetFullPath(args[2]));
+if (args.Length != 4)
+{
+    Console.Error.WriteLine("usage: TENANT_VM_LIBRARY GUEST_LIBRARY SHA256 CASES_TSV\n       atto TENANT_VM_LIBRARY GUESTS_FOLDER ATTO_CASES_TSV");
+    return 2;
+}
 
 var suite = new Suite();
 return suite.Run(Path.GetFullPath(args[0]), args[1], args[2], args[3]);
@@ -101,6 +110,9 @@ internal sealed class Suite
         Throws<ArgumentOutOfRangeException>("no deadline", () => _host.Open("a", _guest, TimeSpan.Zero));
         Throws<InvalidOperationException>("a second core", () => new TenantVMHost(corePath + "2", 1, 1));
 
+        CheckCoreScheduling(corePath);
+        CheckPredictorFlush(corePath);
+
         // Disposing a tenant ends it, also while an actor is still held and its name can be used again.
         TenantVM vm = _host.Open("disposed", _guest, TimeSpan.FromSeconds(60));
         TenantActor held = vm.Spawn(0);
@@ -137,6 +149,132 @@ internal sealed class Suite
             catch (TenantVMException e) when (e.Status == TenantVMStatus.DuplicateTenant && i < 500) { Thread.Sleep(10); }
         }
         NeighbourUnharmed("host checks");
+    }
+
+    // The core's own test shows that it works. Here, that the question and the answer get through.
+    private void CheckCoreScheduling(string corePath)
+    {
+        if (_host.BesideGuests != BesideGuests.NotAsked) Fail("the host scheduled cores without being asked");
+        Throws<ArgumentOutOfRangeException>("an unknown mode", () => new TenantVMHost(corePath, 1, 1, (CoreScheduling)3));
+        using var host = new TenantVMHost(corePath, 2, 1, CoreScheduling.IfPossible);
+        Console.WriteLine($"  beside a guest: {host.BesideGuests}");
+        if (host.BesideGuests == BesideGuests.Unavailable)
+            Throws<InvalidOperationException>("required core scheduling", () => new TenantVMHost(corePath, 1, 1, CoreScheduling.Required));
+        else
+        {
+            using var required = new TenantVMHost(corePath, 1, 1, CoreScheduling.Required);
+            if (host.BesideGuests is not (BesideGuests.Nothing or BesideGuests.NotNeeded) || required.BesideGuests != host.BesideGuests)
+                Fail($"core scheduling: {host.BesideGuests} if possible, {required.BesideGuests} if required");
+        }
+        using TenantVM vm = host.Open("alone", _guest, TimeSpan.FromSeconds(5));
+        using TenantActor actor = vm.Spawn(0);
+        if (Turn(actor, 0, 5, 0, out long reply) != TenantVMStatus.Ok || reply != 5) Fail("no turn on a host that schedules cores");
+    }
+
+    // As for core scheduling.
+    private void CheckPredictorFlush(string corePath)
+    {
+        if (_host.Predictors != Predictors.NotAsked) Fail("the host flushed predictors without being asked");
+        Throws<ArgumentOutOfRangeException>("an unknown flush mode", () => new TenantVMHost(corePath, 1, 1, predictorFlush: (PredictorFlush)3));
+        Predictors predictors;
+        using (var host = new TenantVMHost(corePath, 1, 1, predictorFlush: PredictorFlush.IfPossible))
+        {
+            predictors = host.Predictors;
+            Console.WriteLine($"  branch predictors: {predictors}");
+            using TenantVM vm = host.Open("forgotten", _guest, TimeSpan.FromSeconds(5));
+            using TenantActor actor = vm.Spawn(0);
+            if (Turn(actor, 0, 5, 0, out long reply) != TenantVMStatus.Ok || reply != 5) Fail("no turn on a host that may flush predictors");
+        }
+        if (predictors == Predictors.Unavailable)
+        {
+            Throws<InvalidOperationException>("required predictor flush", () => new TenantVMHost(corePath, 1, 1, predictorFlush: PredictorFlush.Required));
+            return;
+        }
+        for (int i = 0; ; i++) // the core of the host above is free again some time later
+        {
+            try
+            {
+                using var required = new TenantVMHost(corePath, 1, 1, predictorFlush: PredictorFlush.Required);
+                if (predictors != Predictors.Flushed || required.Predictors != Predictors.Flushed)
+                    Fail($"predictor flush: {predictors} if possible, {required.Predictors} if required");
+                return;
+            }
+            catch (InvalidOperationException) when (i < 50)
+            {
+                Thread.Sleep(100);
+            }
+        }
+    }
+
+    // That each limit and each number lands in the property with its name. What the limits do is tested in the core.
+    private void CheckLimits()
+    {
+        TenantLimits defaults = _host.DefaultLimits;
+        var want = new TenantLimits
+        {
+            HeapBytes = 64 << 20, MaxQueuedBytes = 16 << 20, CpuBudgetMs = 0, MaxActors = 4096, MailboxCapacity = 64, MaxInflight = 65536,
+            MaxParallelTurns = 4, MaxPayloadBytes = 65536, MaxReplyBytes = 65536, TurnDeadlineMs = 1000, RestartBudget = 3,
+            RestartWindowMs = 10000, RestartBackoffMs = 10
+        };
+        if (defaults != want) Fail($"the default limits are {defaults}");
+        Refused(TenantVMStatus.InvalidArgument, () => _host.Open("a", _guest, default(TenantLimits)));
+        using TenantVM vm = _host.Open("limited", _guest, defaults with { MaxActors = 1, MaxPayloadBytes = 24 });
+        using TenantActor actor = vm.Spawn(0);
+        Refused(TenantVMStatus.ActorQuota, () => vm.Spawn(0));
+        for (int i = 0; i < 3; ++i) Turn(actor, 0, 1, 0, out _);
+        TenantVMStatus large = actor.Call(new byte[25], [], out _);
+        if (large != TenantVMStatus.PayloadTooLarge) Fail($"a message over the limit: {large}");
+        TenantUsage now = vm.Usage;
+        if (now is not { Turns: 3, TurnNanoseconds: > 0, LiveActors: 1, WaitingMessages: 0, UsedBytes: > 0 } || now.UsedBytes > now.CommittedBytes)
+            Fail($"the usage of a live tenant is {now}");
+        vm.Kill();
+        vm.WaitClosed();
+        if (vm.Usage != new TenantUsage { Turns = 3, TurnNanoseconds = now.TurnNanoseconds }) Fail($"after the end the usage is {vm.Usage}");
+    }
+
+    // Turns that do not hold a thread.
+    private async Task CheckAsync(string corePath)
+    {
+        const int Actors = 100, Turns = 20;
+        static byte[] Input(long op, long a, long b = 0) => MemoryMarshal.AsBytes<long>([op, a, b]).ToArray();
+        using (TenantVM vm = _host.Open("async", _guest, TimeSpan.FromSeconds(30)))
+        {
+            TenantActor[] actors = Enumerable.Range(0, Actors).Select(_ => vm.Spawn(0)).ToArray();
+            TenantActor spinner = vm.Spawn(0);
+            Task<TenantTurn> spinning = spinner.CallAsync(Input(6, 0));
+            // All of them are under way at once. Each actor adds up its own turns.
+            Task<TenantTurn>[] turns = actors.SelectMany(actor => Enumerable.Range(0, Turns).Select(_ => actor.CallAsync(Input(0, 1)))).ToArray();
+            TenantTurn[] ended = await Task.WhenAll(turns);
+            for (int i = 0; i < ended.Length; ++i)
+                if (ended[i].Status != TenantVMStatus.Ok || MemoryMarshal.Read<long>(ended[i].Reply) != i % Turns + 1)
+                    Fail($"async turn {i} ended with {ended[i].Status}");
+            TenantTurn large = await actors[0].CallAsync(new byte[1 << 20]);
+            if (large is not { Status: TenantVMStatus.PayloadTooLarge, Reply.Length: 0 }) Fail($"async large payload: {large.Status}");
+            if (spinning.IsCompleted) Fail("the spinning turn ended by itself");
+            vm.Dispose();
+            TenantTurn killed = await spinning.WaitAsync(TimeSpan.FromSeconds(15));
+            if (killed.Status != TenantVMStatus.TenantFailed) Fail($"the killed async turn returned {killed.Status}");
+            if ((await actors[0].CallAsync(Input(0, 1))).Status == TenantVMStatus.Ok) Fail("an async turn ran in a disposed tenant");
+            actors[1].Dispose();
+            Throws<ObjectDisposedException>("a disposed actor, async", () => actors[1].CallAsync(Input(0, 1)));
+        }
+
+        // A turn keeps its tenant from being collected, and its host's queue works after the host is disposed.
+        Task<TenantTurn> orphan = StartAndForget(corePath, Input(6, 0));
+        for (int i = 0; i < 20; ++i) { GC.Collect(); GC.WaitForPendingFinalizers(); Thread.Sleep(10); }
+        if (orphan.IsCompleted) Fail("collecting garbage ended a tenant in the middle of a turn");
+        TenantTurn last = await orphan.WaitAsync(TimeSpan.FromSeconds(60));
+        if (last.Status != TenantVMStatus.TenantFailed) Fail($"the turn past its deadline returned {last.Status}");
+        NeighbourUnharmed("async checks");
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Task<TenantTurn> StartAndForget(string corePath, byte[] input)
+    {
+        var host = new TenantVMHost(corePath, 1, 1);
+        TenantActor actor = host.Open("forgotten", _guest, TimeSpan.FromSeconds(5)).Spawn(0);
+        Task<TenantTurn> turn = actor.CallAsync(input);
+        host.Dispose();
+        return turn;
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AbandonTenant() => _host.Open("abandoned", _guest, TimeSpan.FromSeconds(60)).Spawn(0);
@@ -209,6 +347,8 @@ internal sealed class Suite
         Refused(TenantVMStatus.BadKind, () => vm.Spawn(1));
         Refused(TenantVMStatus.DuplicateTenant, () => _host.Open("neighbour", _guest, TimeSpan.FromSeconds(2)));
         CheckHost(corePath, guestPath, digest);
+        CheckLimits();
+        CheckAsync(corePath).GetAwaiter().GetResult();
 
         _stop = true;
         foreach (Thread t in noise) t.Join();

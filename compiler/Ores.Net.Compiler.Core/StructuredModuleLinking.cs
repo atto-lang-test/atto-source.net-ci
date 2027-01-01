@@ -10,6 +10,9 @@ internal sealed record SourceImport(string Kind, string Name, string Specifier, 
     string? ExportedName = null, bool Package = false)
 {
     internal string Binding => Name;
+
+    /// <summary>The name stands for a file, whose public declarations follow it: `name.member`.</summary>
+    internal bool Qualifies => Kind is "module" or "namespace";
 }
 internal sealed record StructuredLinkedUnit(StructuredProgram Program, string? ModuleName,
     IReadOnlyDictionary<string, StructuredFunction> Exports);
@@ -73,9 +76,9 @@ public static class OresSourceModuleCompiler
     private const string CoreIter = "@atto.core/iter.atto";
     private const string IterResourceName = "Atto.Core.Iter";
     private const string IterSha256 = "366d4c5ab75a08290e2063080749e24ad347fdbd0b9dd73b7765f2e50aca02a6";
-    private const string MathSha256 = "d4363bc341067dc2830b7d3477f435afb0c3c61a08240f785fb8660dec0f5945";
-    private const string HashSha256 = "de35f6da5d9b8793f23212150c1280c280fffd0ec0cee01758a6d455b9f880d1";
-    private const string CellSha256 = "ad876ea26e04754e1a62cc85245860876dc8ed512645e30d5150a144e6b96ce3";
+    private const string MathSha256 = "43b5098ebd9e5ab9a9ec7fee47518852cbc4c50df7e15aee4cc39dc5ade35b8a";
+    private const string HashSha256 = "8f1627965e1f1459d508efa041f8f9eb784419506bb8b31daf37d5bbcd22718c";
+    private const string CellSha256 = "ad35ecf72ce0898cee0e406363281bd602c1fb788fb3c2fd579ee8f25420b1f4";
 
     // Layered core/alloc/std v1 units (atto-spec core-alloc-std-libraries-v1).
     // Canonical selector "<layer>/<unit>"; "atto.<layer>/" and ".atto" are
@@ -84,23 +87,26 @@ public static class OresSourceModuleCompiler
     private static readonly IReadOnlyDictionary<string, (string Layer, string Resource, string Sha256)> V1Units =
         new Dictionary<string, (string, string, string)>(StringComparer.Ordinal)
         {
-            ["core/num"] = ("core", "Atto.Lib.Core.Num", "42b0adc66e34c44918538e71b3b6de935ee2c48e0b047ac443191db35614e1e3"),
+            ["core/num"] = ("core", "Atto.Lib.Core.Num", "b24ac2dc8edf162176d80ca9fea293afc1c991ef2652bc245c8b96380ee94c7c"),
             ["core/cmp"] = ("core", "Atto.Lib.Core.Cmp", "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d"),
-            ["core/mem"] = ("core", "Atto.Lib.Core.Mem", "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4"),
+            ["core/mem"] = ("core", "Atto.Lib.Core.Mem", "68fc25df29f43c70ba10aead8d30969363ea5f0be2aaf1e98d07db0352c27a83"),
+            ["core/perf_policy"] = ("core", "Atto.Lib.Core.PerfPolicy", "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee"),
+            ["core/tcp_policy"] = ("core", "Atto.Lib.Core.TcpPolicy", "bf20d1603dd6323a23ec911c5c7fa1ad25efee18f1126b7ab86ab5288a05cce0"),
+            ["std/sync"] = ("std", "Atto.Lib.Std.Sync", "4a0450ec7c5d2293310dee7ef3f51695f0eaf022e9e94a74439b3c8fd9cd8bb8"),
             ["core/byte_budget"] = ("core", "Atto.Lib.Core.ByteBudget", "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876"),
             ["core/borrow_ranges"] = ("core", "Atto.Lib.Core.BorrowRanges", "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44"),
             ["core/arena_limits"] = ("core", "Atto.Lib.Core.ArenaLimits", "c472fde2c33e6abcd43d62709e1825bb1a1bb22ff13a2669413cf28b3252df5c"),
             ["alloc/arena_lifecycle"] = ("alloc", "Atto.Lib.Alloc.ArenaLifecycle", "6524664ceecad25ff5d61569ef207950b413be4f7712f59dc5e666faf79ce804"),
-            ["alloc/capacity_plan"] = ("alloc", "Atto.Lib.Alloc.CapacityPlan", "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428"),
-            ["std/stream_watermarks"] = ("std", "Atto.Lib.Std.StreamWatermarks", "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41"),
+            ["alloc/capacity_plan"] = ("alloc", "Atto.Lib.Alloc.CapacityPlan", "3864bcc57dbca72cc0c3a0031293452cc895ce1b15c994f1264c85014eb7f248"),
+            ["std/stream_watermarks"] = ("std", "Atto.Lib.Std.StreamWatermarks", "19eb0c17bcba90c38da1aa68289294d4cac883bc7ebb0c35a433c3510a318ca5"),
             ["std/fs_text_policy"] = ("std", "Atto.Lib.Std.FsTextPolicy", "38b20ee2f06f4bfa785e17f62e67c41b3ed00f5595ce0fe779a5b55cc280175d"),
             ["core/utf8_width_v1"] = ("core", "Atto.Lib.Core.Utf8WidthV1", "eb6ec2e83eac3d07a798fb49e4e6c8dd09e2af104d1d9ea733d2ef17b67683bf"),
             ["core/budget_growth_v2"] = ("core", "Atto.Lib.Core.BudgetGrowthV2", "5d5d6baf82a03f6f46864f3bd461ed24a00b854d0f349606b817af7f3f86eba7"),
-            // Exact atto-common-source 5eea9d73 allocation String source.
-            ["alloc/string"] = ("alloc", "Atto.Lib.Alloc.String", "d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47"),
+            // Exact atto-common-source 3b237f16 allocation String source.
+            ["alloc/string"] = ("alloc", "Atto.Lib.Alloc.String", "dc3b21bf5d1e6feb30ef3a8c44f8d121f95d31889b2f75ff05da7e06b4856cf5"),
             ["core/html_text_width_v1"] = ("core", "Atto.Lib.Core.HtmlTextWidthV1", "5269bef3fc9214df54da131d68ca681ec1f531f0aeb4c4d0eb56d4d1ee5d0459"),
-            // Exact atto-common-source 5eea9d73 text-object JSON source.
-            ["std/json_text_object"] = ("std", "Atto.Lib.Std.JsonTextObject", "e7a64d0e2f6acce55df7e35a19a569ee7711e408a0811e5b89517e6d381f5fee"),
+            // Exact atto-common-source 3b237f16 text-object JSON source.
+            ["std/json_text_object"] = ("std", "Atto.Lib.Std.JsonTextObject", "516179782750b1966d66ec48f2fb07441a6537eb859a6c86dc24a3d060b3a731"),
             // Exact atto-common-source ded0f155 text-object JSON source.
             ["std/stream"] = ("std", "Atto.Lib.Std.NativeStream", "ff048925228490045d1979582bc1d591ecef3f0e8b8ccdae8336dec7a1f2cc8f"),
             ["std/rx"] = ("std", "Atto.Lib.Std.NativeRx", "468bef841546327fc6772ec622e06f10d35c11428a8411a0a7e2614b4b99cfba"),

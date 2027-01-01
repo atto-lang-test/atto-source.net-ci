@@ -266,7 +266,7 @@ public static partial class OresStructuredParser
         while(pending.Count!=0){
             var method=pending.Pop();
             foreach(var op in method.Blocks.SelectMany(b=>b.Instructions)){
-                if(op.Opcode is not (CfgOpcode.Call or CfgOpcode.TrapCall))continue;
+                if(op.Opcode is not (CfgOpcode.Call or CfgOpcode.CallVoid or CfgOpcode.TrapCall))continue;
                 if(op.Target is null||!byName.TryGetValue(op.Target,out var target))
                     throw new FormatException("E_UNBOUND: verified frozen call target missing");
                 if(reached.Add(target.Name))pending.Push(target);

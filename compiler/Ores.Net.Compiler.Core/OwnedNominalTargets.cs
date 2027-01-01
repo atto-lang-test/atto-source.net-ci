@@ -136,10 +136,11 @@ public static partial class OresStructuredParser
                 case ("ActorSlot", "spawn"):
                 {
                     LocalActor actor = localActors[type.Argument!.Name["ActorRef:".Length..]];
+                    RequireNoOutput(actor);
                     spawnArguments = true;
                     string args = Arguments(actor.Init?.Parameters ?? []);
                     receiver = ConsumeIntrinsicReceiver(receiver);
-                    return new Value(Void, Access.Value, $"{receiver.Code}.Spawn(NominalProgram.{FactoryIdentifier(actor.Key)}({args}), NominalProgram.{VersionIdentifier(actor.Key)})");
+                    return new Value(Void, Access.Value, $"NominalProgram.{StartIdentifier(actor.Key)}({receiver.Code}{(args.Length == 0 ? "" : ", " + args)})");
                 }
             }
             throw Error("ACTOR", type.Name switch

@@ -56,6 +56,7 @@ internal static class OwnedNominalInterfaceTests
         Matches();
         Constructors();
         SmallForms();
+        Modules();
         if (Failures.Count != 0) throw new Exception(string.Join("\n---\n", Failures));
         Console.WriteLine("PASS .NET interfaces, receivers, borrowed matches and shared-library syntax");
     }
@@ -120,6 +121,10 @@ internal static class OwnedNominalInterfaceTests
         // Small sums are copied out of a borrow; others still have to be moved.
         Has("fnc same(Option<int> o): Option<int> { return o; }" + Entry("return same(Some(1)).unwrap_or(0);"), ".Copy()");
         Reject(chunk + "fnc same(Option<Chunk> o): Option<Chunk> { return o; }" + Entry("return 0;"), "OWNERSHIP");
+        // unwrap_or only reads, so a borrowed option works, more than once.
+        Has("fnc both(Option<int> o): int { return o.unwrap_or(1) + o.unwrap_or(2); }" + Entry("val Option<int> o = Some(3); return both(o) + o.unwrap_or(4);"), ".UnwrapOr(1L)", ".UnwrapOr(2L)");
+        Reject("fnc eat(take! Option<int> o): int { return 1; }" + Entry("let Option<int> o = Some(3); return o.unwrap_or(eat(take! o));"), "MOVED");
+        Reject("fnc eat(take! Option<int> o): int { return 1; }" + Entry("let Option<int> o = Some(3); val int n = eat(take! o); return o.unwrap_or(n);"), "MOVED");
     }
 
     private static void Constructors()
@@ -142,5 +147,42 @@ internal static class OwnedNominalInterfaceTests
         Emit("define class Gauge as let int v = 0; pub set(mut self)(int n): void { self.v = n; } end" + Entry("let mut Gauge g = new Gauge(); g.set(1); return 0;"));
         Emit(Entry("let mut Array<int> a = [1]; a.add(a.get(0)); a.set(0, a.get(1) + 1); return a.get(0);"));
         Emit(Entry("val parts = \"a,b\".split_literal(\",\"); return \"ab\".contains_literal(\"b\") ? parts.size : 0;"));
+    }
+
+    private static void Modules()
+    {
+        const string body = " define pub class Box as pub val int size = 41; end define pub enum Kind { Round, Square }" +
+            " fnc hidden(): int { if 1 == 1 { return 1; } return 2; } pub fnc one(): int { return hidden(); } ";
+        const string use = "val geo.shapes.Box b = new geo.shapes.Box(); val geo.shapes.Kind k = geo.shapes.Kind.Round;" +
+            " match k over on geo.shapes.Kind.Round -> { return b.size + geo.shapes.one(); } on geo.shapes.Kind.Square -> { return 0; } end";
+        Emit("define module geo.shapes as" + body + "end" + Entry(use));
+        Emit("define module geo.shapes {" + body + "}" + Entry(use));
+        Emit("define module geo {" + body + "}" + Entry("val b = new geo.Box(); return b.size + geo.one();"));
+        Emit("define module geo.shapes {" + body + "}\ndefine module geo { pub fnc zero(): int { return 0; } }" + Entry("return geo.shapes.one() + geo.zero();"));
+        const string generic = " define pub class Cell<T> as val T item; pub constructor(T item) { self.item = item; } pub get(self)(): T { return self.item; } end" +
+            " pub fnc same<T>(T value): T { return value; } ";
+        const string generics = "val geo.shapes.Cell<int> c = new geo.shapes.Cell<int>(41); return c.get() + geo.shapes.same<int>(1);";
+        Emit("define module geo.shapes as" + generic + "end" + Entry(generics));
+        Emit("define module geo.shapes {" + generic + "}" + Entry(generics));
+        // A name is free in every callable that does not use the path.
+        const string shapes = "define module geo.shapes { fnc hidden(): int { return 1; } pub fnc one(): int { return 1; } }\n";
+        Emit(shapes + "define class C as let int count = 40; pub plus(self)(int geo): int { return self.count + geo; }" +
+            " pub path(self)(): int { return self.count + geo.shapes.one(); } end" + Entry("val c = new C(); return c.plus(1) + geo.shapes.one();"));
+        foreach (string source in new[] {
+            shapes + Entry("val int geo = 41; return geo + geo.shapes.one();"),
+            shapes + Entry("val int n = geo.shapes.one(); val int geo = 41; return geo + n;"),
+            shapes + "define class C as let int geo = 41; pub path(self)(): int { return self.geo + geo.shapes.one(); } end" + Entry("return 0;") })
+            try { OresStructuredParser.EmitOwnedNominalCSharp(source); Failures.Add("expected an ambiguous module path for " + source); }
+            catch (FormatException error) when (error.Message.StartsWith("E_MODULE_PATH_AMBIGUOUS:", StringComparison.Ordinal)) { }
+        Reject(shapes + Entry("return geo.shapes.hidden();"), "VISIBILITY");
+        Reject(shapes + shapes + Entry("return geo.shapes.one();"), "IMPORT");
+        Reject("define module geo.shapes { pub fnc one(): int { return 1; } end" + Entry("return geo.shapes.one();"), "SYNTAX");
+        Reject("define module geo.shapes as pub fnc one(): int { return 1; } }" + Entry("return geo.shapes.one();"), "SYNTAX");
+        foreach (string name in new[] { "class", "class.geo", "geo.class", "geo.unless" })
+        {
+            string source = "define module " + name + " { pub fnc one(): int { return 1; } }" + Entry("return 0;");
+            try { OresStructuredParser.EmitOwnedNominalCSharp(source); Failures.Add("expected a reserved module name for " + source); }
+            catch (FormatException error) when (error.Message.StartsWith("E_RESERVED:", StringComparison.Ordinal)) { }
+        }
     }
 }

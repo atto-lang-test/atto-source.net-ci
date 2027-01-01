@@ -20,7 +20,8 @@ internal static class AttoLibrariesV1SelfTest
         "aliases.atto", "neg_unknown_core.atto", "neg_unknown_std.atto", "neg_traversal.atto",
         "neg_nested.atto", "neg_private.atto", "neg_dotted_selector.atto", "neg_ores_selector.atto",
         "net_core_int_slice.atto", "net_layered_policy.atto", "net_shared_byte_budget.atto",
-        "net_shared_fs_text_policy.atto", "net_shared_borrow_ranges.atto",
+        "net_shared_fs_text_policy.atto", "net_shared_perf_policy.atto",
+        "net_shared_sync.atto", "net_shared_tcp_policy.atto", "net_shared_borrow_ranges.atto",
         "net_shared_borrow_ranges_2.atto", "net_shared_borrow_ranges_3.atto",
         "net_shared_borrow_ranges_4.atto", "net_shared_arena_policy.atto"
     };
@@ -46,15 +47,18 @@ internal static class AttoLibrariesV1SelfTest
 
     private static readonly Dictionary<string, string> PinnedLayeredSources = new(StringComparer.Ordinal)
     {
-        ["@atto.core/num.atto"] = "42b0adc66e34c44918538e71b3b6de935ee2c48e0b047ac443191db35614e1e3",
+        ["@atto.core/num.atto"] = "b24ac2dc8edf162176d80ca9fea293afc1c991ef2652bc245c8b96380ee94c7c",
         ["@atto.core/cmp.atto"] = "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d",
-        ["@atto.core/mem.atto"] = "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4",
+        ["@atto.core/mem.atto"] = "68fc25df29f43c70ba10aead8d30969363ea5f0be2aaf1e98d07db0352c27a83",
+        ["@atto.core/perf_policy.atto"] = "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee",
+        ["@atto.core/tcp_policy.atto"] = "bf20d1603dd6323a23ec911c5c7fa1ad25efee18f1126b7ab86ab5288a05cce0",
+        ["@atto.std/sync.atto"] = "4a0450ec7c5d2293310dee7ef3f51695f0eaf022e9e94a74439b3c8fd9cd8bb8",
         ["@atto.core/byte_budget.atto"] = "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876",
         ["@atto.core/borrow_ranges.atto"] = "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44",
         ["@atto.core/arena_limits.atto"] = "c472fde2c33e6abcd43d62709e1825bb1a1bb22ff13a2669413cf28b3252df5c",
         ["@atto.alloc/arena_lifecycle.atto"] = "6524664ceecad25ff5d61569ef207950b413be4f7712f59dc5e666faf79ce804",
-        ["@atto.alloc/capacity_plan.atto"] = "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428",
-        ["@atto.std/stream_watermarks.atto"] = "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41",
+        ["@atto.alloc/capacity_plan.atto"] = "3864bcc57dbca72cc0c3a0031293452cc895ce1b15c994f1264c85014eb7f248",
+        ["@atto.std/stream_watermarks.atto"] = "19eb0c17bcba90c38da1aa68289294d4cac883bc7ebb0c35a433c3510a318ca5",
         ["@atto.std/fs_text_policy.atto"] = "38b20ee2f06f4bfa785e17f62e67c41b3ed00f5595ce0fe779a5b55cc280175d"
     };
 
@@ -65,6 +69,9 @@ internal static class AttoLibrariesV1SelfTest
             "aliases.atto" => new[] { "@atto.core/num.atto", "@atto.core/cmp.atto" },
             "core_cmp.atto" => new[] { "@atto.core/cmp.atto" },
             "net_core_int_slice.atto" => new[] { "@atto.core/num.atto", "@atto.core/cmp.atto", "@atto.core/mem.atto" },
+            "net_shared_perf_policy.atto" => new[] { "@atto.core/perf_policy.atto" },
+            "net_shared_tcp_policy.atto" => new[] { "@atto.core/tcp_policy.atto" },
+            "net_shared_sync.atto" => new[] { "@atto.std/sync.atto" },
             "net_shared_byte_budget.atto" => new[] { "@atto.core/byte_budget.atto" },
             "net_shared_borrow_ranges.atto" or "net_shared_borrow_ranges_2.atto" or
                 "net_shared_borrow_ranges_3.atto" or "net_shared_borrow_ranges_4.atto" =>

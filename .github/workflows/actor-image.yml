@@ -8,12 +8,18 @@ on:
       - 'native/actor-image/**'
       - 'scripts/build-actor-image.sh'
       - 'ci/test-actor-image.sh'
+      - 'ci/test-durable-deploy.sh'
+      - 'verification/AttoDurableKeyedActorsChecks.cs'
+      - 'verification/Ores.Net.DurableKeyedActors/**'
       - 'verification/ActorGeneration*'
       - 'verification/Ores.Net.ActorImageProbe/**'
       - 'verification/fixtures/actor-upgrade-v1/**'
       - 'compiler/Ores.Net.Compiler.Core/OwnedNominal*Actor*.cs'
       - 'runtime/Ores.Net.Runtime.Http/Source*Actor*.cs'
       - 'runtime/Ores.Net.Runtime.Http/SourceQueuedMessage.cs'
+      - 'runtime/Ores.Net.Runtime.Http/SourceHttp*.cs'
+      - 'runtime/Ores.Net.Runtime.Http/ActorHttp*.cs'
+      - 'compiler/Ores.Net.Compiler.Core/OwnedNominalHttp.cs'
       - 'ci/test-general-actor-upgrade.sh'
       - 'verification/Ores.Net.ActorUpgradeProbe/**'
       - 'verification/fixtures/general-actor-upgrade-v1/**'
@@ -44,3 +50,4 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
       - run: bash ci/test-actor-image.sh
       - run: bash ci/test-general-actor-upgrade.sh
+      - run: bash ci/test-durable-deploy.sh

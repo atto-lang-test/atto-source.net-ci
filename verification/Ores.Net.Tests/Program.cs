@@ -3,12 +3,38 @@ using Mono.Cecil.Cil;
 using Ores.Net.Compiler;
 using Ores.Net.Runtime;
 
+if (args.Length == 1 && args[0] == "--prelude-widths")
+{
+    PreludeWidthTests.Run();
+    Console.WriteLine("NET_PRELUDE_WIDTHS_PASS");
+    return;
+}
+
+// Focused host qualification; does not replace the full suite or guest gates.
+if (args is ["--finite-ontology-host-v1"])
+{
+    FiniteOntologyTests.Run();
+    Console.WriteLine("NET_FINITE_ONTOLOGY_FOCUSED_HOST_PASS");
+    return;
+}
+if (args.Length == 1 && args[0] == "--dotnet-host-import")
+{
+    DotnetHostImportTests.Run();
+    Console.WriteLine("NET_DOTNET_HOST_IMPORT_PASS");
+    return;
+}
+
 if (args.Length == 2 && args[0] == "--electrical-dimensions-cil")
 {
     ElectricalDimensionsCilTests.Run(args[1]);
     return;
 }
 
+if (args is ["--event-sourced-actors"])
+{
+    EventSourcedActorTests.Run();
+    return;
+}
 if (args is ["--durable-keyed-actors"])
 {
     AttoDurableKeyedActorsChecks.Run();
@@ -57,6 +83,30 @@ if (args is ["--interfaces"])
 {
     OwnedNominalInterfaceTests.Run();
     OwnedNominalGenericTests.Run();
+    OwnedNominalErrorClassTests.Run();
+    OwnedNominalNamespaceImportTests.Run();
+    return;
+}
+if (args is ["--lambdas"])
+{
+    OwnedNominalLambdaTests.Run();
+    return;
+}
+if (args is ["--inverted"])
+{
+    OwnedNominalInvertedTests.Run();
+    return;
+}
+if (args is ["--owned-nominal-arrows"])
+{
+    OwnedNominalArrowTests.Run();
+    Console.WriteLine("NET_OWNED_NOMINAL_ARROWS_PASS");
+    return;
+}
+if (args is ["--owned-nominal-call-site-ownership"])
+{
+    OwnedNominalCallSiteOwnershipTests.Run();
+    Console.WriteLine("NET_OWNED_NOMINAL_CALL_SITE_OWNERSHIP_PASS");
     return;
 }
 if (args is ["--integer-div-trunc"])
@@ -235,6 +285,7 @@ SuiteLedger.Run("ActorSlabHeapSelfTest.Run", () => ActorSlabHeapSelfTest.Run());
 SuiteLedger.Run("DeclaredActorReceiveSyntaxTests.Run", () => DeclaredActorReceiveSyntaxTests.Run());
 SuiteLedger.Run("AttoCallableLanguageVersionTests.Run", () => AttoCallableLanguageVersionTests.Run());
 SuiteLedger.Run("MtdReceiverAdmissionTests.Run", () => MtdReceiverAdmissionTests.Run());
+SuiteLedger.Run("StructuredReceiverMethodTests.Run", () => StructuredReceiverMethodTests.Run());
 SuiteLedger.Run("ActorForwardNamespaceAdmissionTests.Run", () => ActorForwardNamespaceAdmissionTests.Run());
 
 static void Require(bool value, string why)
@@ -264,6 +315,11 @@ static void InvalidSend(Action action, string why)
     throw new Exception("Expected mailbox rejection: " + why);
 }
 
+// Host-only contract. This is not proof of compiler-injected untrusted CIL.
+AmortizedCooperationQuantumTests.Run();
+UntrustedLoopFreeCfgAdmissionTests.Run();
+// Independent verified source->CIL trap-only checkpoint proof (not actor cooperation).
+UntrustedMeteredCfgTests.Run();
 // Reconcile legacy PR #183 onto current main: both .NET source parsers
 // already deny raw ESC/DEL before comment/string parsing. Test the
 // rejection without overwriting the newer main validation logic.
@@ -865,6 +921,15 @@ Require(OresParser.Parse(
     "fnc main():int{return 1;} /* enum Color /* enum Mode */ end */") is Literal,
     "nested block-comment enum words must not trigger overload admission");
 
+SingletonDeclarationAdmissionTests.Run();
+SingletonStage0Tests.Run();
+IsolationPolicySelfTest.Run();
+WorkerProtocolSelfTest.Run();
+WorkerOutputIsolationSelfTest.Run();
+WorkerTextAbiSelfTest.Run();
+LambdaTextSourceSelfTest.Run();
+ExecutionCallbackContextTests.Run();
+ExecutionCallbackSourceGateTests.Run();
 SuiteLedger.Run("ClosedAggregateSpreadPlanTests.Run", () => ClosedAggregateSpreadPlanTests.Run()); // closed inferred struct/record spread plans
 SuiteLedger.Run("PortableScalarV1Tests.Run", () => PortableScalarV1Tests.Run());
 SuiteLedger.Run("NativeScalarZeroTests.Run", () => NativeScalarZeroTests.Run()); // 5 pinned .ores zero assertions: typed IR + emitted CIL, not NativeAOT
@@ -875,6 +940,7 @@ SuiteLedger.Run("VmIsolateHostHardeningTests.Run", () => VmIsolateHostHardeningT
 SuiteLedger.Run("OptionResultTrapAdmissionTests.Run", () => OptionResultTrapAdmissionTests.Run());
 SuiteLedger.Run("OptionI64CompilerTests.Run", () => OptionI64CompilerTests.Run()); // opt-in typed Option<int> source -> verified CFG -> CIL
 SuiteLedger.Run("CoreTypeRegistryTests.Run", () => CoreTypeRegistryTests.Run()); // canonical type identity, allocation, drop, Send and parser admission
+SuiteLedger.Run("PreludeWidthTests.Run", PreludeWidthTests.Run); // int/i64/int64 are one import-free type
 SuiteLedger.Run("FixedArrayOptionCompilerTests.Run", () => FixedArrayOptionCompilerTests.Run()); // immutable Array<int>.get -> tagged Option<int> verified CIL
 SuiteLedger.Run("SafeCollectionSourceAdmissionTests.Run", () => SafeCollectionSourceAdmissionTests.Run()); // indexed collection access remains fail-closed
 // Shared TCP-pool capabilities are not guest-lowered by either .NET frontend.
@@ -939,6 +1005,7 @@ SuiteLedger.Run("ActorCodeRouteV1Tests.Run", () => ActorCodeRouteV1Tests.Run());
 SuiteLedger.Run("ActorGenerationSourceEmitterTests.Run", () => ActorGenerationSourceEmitterTests.Run()); // hot upgrade between .atto versions linked ahead of time
 SuiteLedger.Run("ActorScalarSourceTests.Run", () => ActorScalarSourceTests.Run()); // migration blocks on the .atto files every backend shares
 SuiteLedger.Run("ActorUpgradeCheckV1Tests.Run", () => ActorUpgradeCheckV1Tests.Run()); // build-time upgrade verdict equals the live one (atto-cbc21 HU02)
+SuiteLedger.Run("EventSourcedActorTests.Run", () => EventSourcedActorTests.Run()); // the same programs as Java, Rust and Cranelift; running them needs the C++ runtime
 SuiteLedger.Run("ActorSealedStateTests.Run", () => ActorSealedStateTests.Run()); // every actor uses handle_state, serial ones included
 SuiteLedger.Run("AttoKeyedActorShardsV1Tests.Run", () => AttoKeyedActorShardsV1Tests.Run()); // one actor per key; shards move with state and unread mail
 SuiteLedger.Run("AttoDurableKeyedActorsChecks.Run", () => AttoDurableKeyedActorsChecks.Run()); // the same over SQLite: state survives the owning process
@@ -994,6 +1061,7 @@ SuiteLedger.Run("AsyncInteropFailClosedTests.Run", () => AsyncInteropFailClosedT
 SuiteLedger.Run("EtsPgFailClosedTests.Run", () => EtsPgFailClosedTests.Run());
 await HostTaskObservationTests.Run();
 await AsyncSourceSliceTests.Run();
+FiniteOntologyTests.Run();
 SuiteLedger.Run("TaskI64SourceTests.Run", () => TaskI64SourceTests.Run());
 await RootTaskI64Tests.Run();
 
@@ -1107,6 +1175,8 @@ foreach (var source in new[] {
 
 SuiteLedger.Run("FrozenTcpSlabSelfTest.Run", () => FrozenTcpSlabSelfTest.Run()); // host-only immutable shared-buffer parity
 SuiteLedger.Run("TcpPoolLeaseLedgerSelfTest.Run", () => TcpPoolLeaseLedgerSelfTest.Run()); // trusted TCP lease authority, no socket I/O
+await SingletonCellStage0Tests.Run();
+await SingletonDomainRegistryStage0Tests.Run();
 await TcpPoolPhysicalCloseLoopbackSelfTest.RunAsync(); // host-only real TCP close fence
 SuiteLedger.Run("ActorIoEnvelopeSelfTest.Run", () => ActorIoEnvelopeSelfTest.Run());
 SuiteLedger.Run("ActorRefNoWireSelfTest.Run", () => ActorRefNoWireSelfTest.Run());
@@ -1153,6 +1223,8 @@ SuiteLedger.Run("ActorNativeArenaSelfTest.Run", () => ActorNativeArenaSelfTest.R
 SuiteLedger.Run("ActorNativeAggregateStoreTests.Run", () => ActorNativeAggregateStoreTests.Run()); // unmanaged per-actor aggregate values, not compiler guest parity
 SuiteLedger.Run("NativeAggregateLayoutVerifierTests.Run", () => NativeAggregateLayoutVerifierTests.Run()); // immutable checked HIR layout and native ABI tag matching
 SuiteLedger.Run("NativeInvertedF64LayoutPlanV1Tests.Run", () => NativeInvertedF64LayoutPlanV1Tests.Run()); // host-only checked F64 inverted geometry, NOT guest CIL
+SuiteLedger.Run("ScopedPermissionPolicyTests.Run", () => ScopedPermissionPolicyTests.Run());
+SuiteLedger.Run("AuthorizedTcpConnectorTests.Run", () => AuthorizedTcpConnectorTests.Run());
 
 // Import parity is deliberately not claimed for the .NET scalar compiler.
 // Each form must fail at lexical admission with a specific import diagnostic,
@@ -1533,7 +1605,7 @@ try
         ("5 + 6 ^^ 4", 15),
         ("11 ^^ 4 ^^ 7", 8),
         ("(12 ^^ 10) * 7", 42),
-        ("Integer.bitXor(12, 10)", 6)
+        ("Integer.bit_xor(12, 10)", 6)
     })
     {
         var xorAst = OresParser.Parse($"fnc main():int{{return {expression};}}");
@@ -1803,12 +1875,20 @@ SuiteLedger.Run("CfgCilStressTests.Run", () => CfgCilStressTests.Run());
 SuiteLedger.Run("NominalReceiverMethodSlotTests.Run", () => NominalReceiverMethodSlotTests.Run());
 SuiteLedger.Run("OwnedNominalCatchSelectTests.Run", () => OwnedNominalCatchSelectTests.Run());
 SuiteLedger.Run("OwnedNominalChannelImmediateTests.Run", () => OwnedNominalChannelImmediateTests.Run());
+SuiteLedger.Run("OwnedNominalTaskValueTests.Run", () => OwnedNominalTaskValueTests.Run());
+SuiteLedger.Run("OwnedNominalThreadTests.Run", () => OwnedNominalThreadTests.Run());
+SuiteLedger.Run("OwnedNominalLambdaTests.Run", () => OwnedNominalLambdaTests.Run());
 SuiteLedger.Run("GeneralActorMigrationBlockTests.Run", () => GeneralActorMigrationBlockTests.Run());
 SuiteLedger.Run("OwnedNominalSuspendingLoanTests.Run", () => OwnedNominalSuspendingLoanTests.Run());
 SuiteLedger.Run("OwnedNominalControlMoveTests.Run", () => OwnedNominalControlMoveTests.Run());
 SuiteLedger.Run("OwnedNominalLocalAuthorityTests.Run", () => OwnedNominalLocalAuthorityTests.Run());
 SuiteLedger.Run("OwnedNominalInterfaceTests.Run", () => OwnedNominalInterfaceTests.Run());
 SuiteLedger.Run("OwnedNominalGenericTests.Run", () => OwnedNominalGenericTests.Run());
+SuiteLedger.Run("OwnedNominalInvertedTests.Run", () => OwnedNominalInvertedTests.Run());
+SuiteLedger.Run("OwnedNominalErrorClassTests.Run", () => OwnedNominalErrorClassTests.Run());
+SuiteLedger.Run("OwnedNominalArrowTests.Run", () => OwnedNominalArrowTests.Run());
+SuiteLedger.Run("OwnedNominalCallSiteOwnershipTests.Run", () => OwnedNominalCallSiteOwnershipTests.Run());
+SuiteLedger.Run("OwnedNominalNamespaceImportTests.Run", () => OwnedNominalNamespaceImportTests.Run());
 SuiteLedger.Run("OwnedNominalLifetimeTests.Run", () => OwnedNominalLifetimeTests.Run());
 SuiteLedger.Run("OwnedNominalBorrowReportTests.Run", () => OwnedNominalBorrowReportTests.Run());
 SuiteLedger.Run("OwnedNominalTcpSourceTests.Run", () => OwnedNominalTcpSourceTests.Run());

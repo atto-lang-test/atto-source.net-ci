@@ -25,6 +25,15 @@ def saved_locals(n):
 SAVED_LOCALS = {saved_locals(n) for n in range(1, 9)}
 # name: (exit code, lines in order, or a set when actors may interleave)
 EXPECTED = {
+    "array-state": (0, ["100021", "300105", "600314", "rows 3"]),
+    "array-state-columns-wait": (0, ["20: 3 1040 21240", "100: 23260 1200 22200", "200: 24300 1400 23400"]),
+    "array-state-in-place": (0, ["0 71234", "2 71234", "4 71234", "6 71234", "7 71268", "9 71369"]),
+    "array-state-interleaved": (0, ["20: 300 150 20 200", "150: 301 151 21 201 1500", "300: 301 151 21 201 1500 3000"]),
+    "array-state-kinds": (0, ["x t 3 +202 -103", "xx t f 3 3 +202 -103 +204 -105",
+                              "xxx t f f 3 3 3 +202 -103 +204 -105 +206 -107"]),
+    "array-state-limit": (0, ["5", "11", "12"]),
+    "array-state-private": (0, {"4103", "7101", "4202"}),
+    "array-state-restart": (0, ["1 40 2", "12 80 4", "125 120 9"]),
     "receive-frames": (0, ["all kept their locals"]),
     "recursion-limit": (0, {"1 depth 300", "2 depth 300", "other 1"}),
     "await-steps": (0, {"1: 99", "2: 99", "3: 99", "4: 99", "5: 99", "6: 100", "7: 100", "printing is not an await"}),
@@ -59,6 +68,11 @@ EXPECTED = {
     "class-mail-reply": (0, {"answer 49", "asker has ended", "answer 81"}),
     "class-mail-containers": (0, ["-12 2b;falsefalse", "494500 3truetrue"]),
     "saved-owned-values": (0, ["1lent3lent:11high14,-1,3,3", "no 1 -1é1", "2lent3lent:12high24,-1,3,3", "ok 2 10é2"]),
+    "saved-errors": (0, {"1Errorfirsttrue", "2Errorfalse", "Error plain 1 -79é12true", "err no é1", "caught 1",
+                         "Error plain 2 -158é22true", "ok 2", "caught 2"}),
+    "saved-errors-off-gc-heap": (0, {"1", "2", "3", "4"}),
+    "saved-interfaces": (0, {"plain 12fixed71", "truefixed", "é2 24sub2141", "truesub2"}),
+    "saved-interfaces-off-gc-heap": (0, {"1", "2", "3", "4"}),
     "saved-large-array": (0, ["604999450000", "after"]),
     "saved-owned-off-gc-heap": (0, {str(n * 12500) for n in range(1, 5)}),
     "queued-class-off-gc-heap": (0, ["seen 400"]),
@@ -102,6 +116,9 @@ return 71;
 """
 STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
+    "array-state-escape": "STATE", "array-state-grown-in-loop": "BORROW", "array-state-migration": "STATE",
+    "array-state-moved-out": "OWNERSHIP", "array-state-replaced-in-loop": "BORROW", "array-state-text": "STATE",
+    "array-state-text-rows": "STATE", "array-state-write-in-read": "BORROW",
     "class-mail-changed": "BORROW", "class-mail-assigned": "OWNERSHIP",
     "actor-message-mismatch": "TYPE", "actor-ref-state-access": "PRIVATE", "bare-receive-type": "",
     "critical-read-mutation": "OWNERSHIP", "critical-state-escape": "STATE", "critical-suspension": "STATE",
@@ -124,9 +141,13 @@ def main():
     parser.add_argument("--dotnet", default=os.environ.get("DOTNET", "dotnet"))
     parser.add_argument("--aot", metavar="RID", help="publish with Native AOT and run the native executable")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--only", default="", help="only programs with this text in their name")
     args = parser.parse_args()
     found = {kind: {path.stem for path in (PROGRAMS / kind).glob("*.atto")} for kind in ("pass", "reject")}
     assert found == {"pass": set(EXPECTED), "reject": set(REJECTED)}, "program list and expectations differ"
+    for table in (EXPECTED, REJECTED):
+        for name in [name for name in table if args.only not in name]:
+            del table[name]
     compiler = REPO / "compiler/Ores.Net.Compiler"
     subprocess.run([args.dotnet, "build", str(compiler), "-c", "Release", "-v", "q"], check=True)
 
@@ -175,10 +196,11 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(check, list(EXPECTED) * args.rounds))
         # A device that cannot be polled is still a place to write to.
-        with open(os.devnull, "wb") as sink:
-            result = subprocess.run(launch + ["text-state"], stdin=subprocess.DEVNULL, stdout=sink,
-                                    stderr=subprocess.PIPE, text=True, timeout=60)
-        assert result.returncode == 0, f"output to {os.devnull}: exit {result.returncode}\n{result.stderr}"
+        if "text-state" in EXPECTED:
+            with open(os.devnull, "wb") as sink:
+                result = subprocess.run(launch + ["text-state"], stdin=subprocess.DEVNULL, stdout=sink,
+                                        stderr=subprocess.PIPE, text=True, timeout=60)
+            assert result.returncode == 0, f"output to {os.devnull}: exit {result.returncode}\n{result.stderr}"
     print(f"ATTO_NET_MAIL_ACTORS_PASS mode={'nativeaot' if args.aot else 'coreclr'} programs={len(EXPECTED)} "
           f"rejected={len(REJECTED)} rounds={args.rounds}")
 

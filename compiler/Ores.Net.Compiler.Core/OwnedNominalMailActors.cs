@@ -12,6 +12,7 @@ public static partial class OresStructuredParser
         private static readonly NominalType SendAckType = new("$SendAck");
         private static readonly NominalType SendErrorType = new("$SendError");
         private readonly HashSet<string> mailActorKeys = new(StringComparer.Ordinal);
+        private bool HasActors => localActors.Count != 0 || httpActors.Count != 0 || mailActorKeys.Count != 0;
         private readonly Dictionary<string, (SourceScope Scope, int At)> forwardActors = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Dictionary<string, Method>> mailHelpers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Class> attachedStates = new(StringComparer.Ordinal);
@@ -28,6 +29,9 @@ public static partial class OresStructuredParser
         // loop, so the list is completed at the end of the function.
         private readonly List<(string Code, string Type, string Kind)[]> savedAwaits = [];
         private readonly HashSet<string> capturedLocals = new(StringComparer.Ordinal);
+
+        // Stands for an `await` until the locals to save around it are known.
+        private const char SavedAwaitMark = '\u0001';
 
         private string SavedAwait(string save, string arguments)
         {
@@ -98,9 +102,13 @@ public static partial class OresStructuredParser
             NominalType type = binding.Type;
             if (type.Scalar || IsMailActorReference(type)) return "";
             if (type.Enum) return EnumOf(type).Plain ? "Tag" : "Cells";
-            if (!Storable(type) || !binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
-            for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
-            if (!type.Option && !type.Result && !type.Array) return "Cells";
+            if (!Storable(type)) return null;
+            if (!type.Copy)
+            {
+                if (!binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
+                for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
+                if (type.Argument is null && classes.TryGetValue(type.Name, out Class? owner) && !owner.Interface) return "Cells";
+            }
             string code = TypeCode(type);
             if (!savedValues.TryGetValue(code, out var saved))
                 savedValues.Add(code, saved = (savedValues.Count, WriteCell(type, "value"), ReadCell(type)));
@@ -236,8 +244,11 @@ public static partial class OresStructuredParser
             bool mutable = Take("let");
             if (!mutable) Expect("val");
             NominalType type = ReadType();
-            if (!MailStateType(type))
-                throw Error("STATE", "actor state supports int, bool, String, enum, ActorRef and ActorTargets fields in this version");
+            bool array = StateArrayType(type);
+            if (!array && (type.Array || type.Inverted))
+                throw Error("STATE", "an array in actor state holds int, bool or a plain enum, or is an InvertedArray of such fields");
+            if (!array && !MailStateType(type))
+                throw Error("STATE", "actor state supports int, bool, String, enum, ActorRef, ActorTargets, Array and InvertedArray fields in this version");
             if (type.Targets && mutable) throw Error("STATE", "an ActorTargets field is val");
             string field = Name();
             string initial;
@@ -249,7 +260,9 @@ public static partial class OresStructuredParser
             else initial = "default!";
             Expect(";");
             if (state.Fields.Any(existing => existing.Name == field)) throw Error("DUPLICATE", "state field " + field);
-            state.Fields.Add(new Field(field, type, true, mutable, false, initial));
+            state.Fields.Add(new Field(field, type, true, mutable, array && mutable, initial));
+            if (type.Inverted) stateStores.Add(type.Argument!.Name);
+            else stateArrays |= array;
         }
 
         private bool IsMailActorReference(NominalType type) =>
@@ -342,6 +355,8 @@ public static partial class OresStructuredParser
                     if (state.Fields.Any(field => actor.Helpers.ContainsKey(field.Name)))
                         throw Error("DUPLICATE", "actor state field and method share a name");
                 }
+                foreach (Field field in actor.State?.Fields ?? [])
+                    if (field.Type.Inverted) RequireStateStore(field);
                 ValidateMailMigrations(actor);
                 SwitchScope(sourceByIdentity[actor.Unit], actor.Receive.BodyStart);
                 foreach (NominalType message in actor.Contracts.Keys)
@@ -360,6 +375,7 @@ public static partial class OresStructuredParser
         private Value ReadMailSpawn(LocalActor actor, bool awaitOperand)
         {
             if (inStateGuard) throw Error("EFFECT", "actor spawn cannot run under a state guard");
+            RequireNoOutput(actor);
             spawnArguments = true;
             string args = Arguments(actor.Init?.Parameters ?? []);
             var options = ReadSpawnOptions(stage: false);
@@ -403,6 +419,7 @@ public static partial class OresStructuredParser
             LocalActor actor = localActors[method!.ActorKey!];
             if (member == "handle_state") return StateGuard();
             if (actor.Helpers.TryGetValue(member, out Method? helper)) return CallLocalActorHelper(helper);
+            if (member == "send") return SendOutput();
             if (actor.State?.Fields.Find(field => field.Name == member) is { } sealedField)
             {
                 if (sealedField.Type.Targets) return Broadcast(actor, sealedField);
@@ -411,11 +428,47 @@ public static partial class OresStructuredParser
             throw Error("ACTOR", "unknown actor member " + member);
         }
 
+        // An output goes to the host that runs the actor, not to another actor.
+        private Value SendOutput()
+        {
+            if (inStateGuard) throw Error("EFFECT", "self.send cannot run under a state guard");
+            if (method!.ActorHook) throw Error("ACTOR", "self.send belongs to receive; a lifecycle hook has no output");
+            Expect("(");
+            Value output = Expression();
+            if (!output.Type.Scalar) throw Error("TYPE", "self.send supports int, bool and String in this version");
+            output = CheckArgument(output, output.Type, ParameterMode.Value);
+            Expect(")");
+            evaluatedEffects++;
+            return new Value(Void, Access.Value, $"SourceMailActorRef.Output({output.Code})");
+        }
+
+        // Only a host can take outputs, so a program must not start such an actor itself.
+        private void RequireNoOutput(LocalActor actor)
+        {
+            if (actor.Helpers.ContainsKey("send")) return;
+            foreach (Method member in actor.Helpers.Values.Append(actor.Receive))
+            {
+                List<Token> source = sourceByIdentity[member.Unit].Tokens;
+                for (int at = member.BodyStart; at + 3 < member.BodyEnd; at++)
+                    if (source[at].Text == "self" && source[at + 1].Text == "." && source[at + 2].Text == "send" && source[at + 3].Text == "(")
+                        throw Error("ACTOR", "nothing would take the output of self.send: only a host can run this actor, as a saved actor");
+            }
+        }
+
         // Plain assignments are accepted in actor code, as chapter 05 writes them.
         private bool AtPlainAssignment()
         {
             int cursor = index;
-            while (cursor + 2 < tokens.Count && tokens[cursor + 1].Text == ".") cursor += 2;
+            while (cursor + 2 < tokens.Count && tokens[cursor + 1].Text is "." or "[")
+            {
+                if (tokens[cursor + 1].Text == ".") { cursor += 2; continue; }
+                int open = 0;
+                do
+                {
+                    cursor++;
+                    open += tokens[cursor].Text == "[" ? 1 : tokens[cursor].Text == "]" ? -1 : 0;
+                } while (open != 0 && cursor + 2 < tokens.Count);
+            }
             return cursor + 2 < tokens.Count && (tokens[cursor + 1].Text is "=" or "<-" or "++" or "--" ||
                 tokens[cursor + 1].Text is "+" or "-" && tokens[cursor + 2].Text == "=");
         }
@@ -446,6 +499,7 @@ public static partial class OresStructuredParser
                 NominalType payload = ok ? outcome.Type.Argument! : option ? Void : outcome.Type.Error!;
                 string? binder = null;
                 if (Take("(")) { if (!Take("_")) binder = Name(); Expect(")"); }
+                if (binder is null && MustUse(payload) is { } unused) throw Error("THREAD", unused);
                 if (binder is not null && payload.Void) throw Error("MATCH", "this arm has no value to bind");
                 Expect("->"); Expect("{");
                 Line(indentation, $"{(variants.Count == 1 ? "if" : "else if")} ({result}.Is{(ok ? first : second)}())");
@@ -501,9 +555,15 @@ public static partial class OresStructuredParser
                         : $"get => {TypeCode(fieldType)}.Decode(ReadText({at})); set => WriteText({at}, value.Encode()); }}"));
                     continue;
                 }
+                if (StateArrayType(fieldType))
+                {
+                    Line(1, $"internal {TypeCode(fieldType)} {FieldIdentifier(state.Fields[at].Name)} {{ get => ({TypeCode(fieldType)})ReadArray({at}); set => WriteArray({at}, value); }}");
+                    continue;
+                }
                 string kind = fieldType.Targets ? "Targets" : fieldType == Int ? "Int" : fieldType == Bool ? "Bool" : fieldType == Text ? "Text" : "Actor";
                 Line(1, $"internal {TypeCode(fieldType)} {FieldIdentifier(state.Fields[at].Name)} {{ get => Read{kind}({at}); set => Write{kind}({at}, value); }}");
             }
+            EmitStateArrayCopies(state);
             Line(0, "}");
         }
 
@@ -511,6 +571,7 @@ public static partial class OresStructuredParser
 
         private static string FactoryIdentifier(string key) => "Factory_" + key;
         private static string ReserveIdentifier(string key) => "Reserve_" + key;
+        private static string StartIdentifier(string key) => "Start_" + key;
         private bool InMailActorInit => InMailActor && method!.ActorHook && localActors[method.ActorKey!].Init == method;
 
         // The state fields a hook assigns through `s.field = value`.
@@ -562,9 +623,13 @@ public static partial class OresStructuredParser
             string kind = $"ActorKind.{(actor.Isolated ? "Private" : "Shared")}";
             string identity = $"{kind}, \"{actor.Receive.Name["actor_".Length..^"_receive".Length]}\", {(actor.Serial ? "true" : "false")}";
             Line(1, $"internal static SourceMailActorRef {SpawnIdentifier(actor.Key)}({signature}bool supervised = false, int mailboxCapacity = 0) =>");
-            Line(2, $"SourceHttpEnvironment.SpawnMailActor({identity}, {FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), supervised, mailboxCapacity, {VersionIdentifier(actor.Key)});");
+            Line(2, $"SourceHttpEnvironment.SpawnMailActor({identity}, {FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), supervised, mailboxCapacity, {VersionIdentifier(actor.Key)}{InitialCode(actor, [.. formals.Select(formal => BindingIdentifier(formal.Name))])});");
             if (usesTargets)
-                Line(1, $"internal static SourceMailActorSlot {ReserveIdentifier(actor.Key)}() => SourceHttpEnvironment.ReserveMailActor({identity});");
+            {
+                Line(1, $"internal static void {StartIdentifier(actor.Key)}(SourceMailActorSlot slot{string.Concat(formals.Select(formal => $", {TypeCode(formal.Type)} {BindingIdentifier(formal.Name)}"))}) =>");
+                Line(2, $"slot.Spawn({FactoryIdentifier(actor.Key)}({arguments.TrimEnd(',', ' ')}), {VersionIdentifier(actor.Key)}{InitialCode(actor, [.. formals.Select(formal => BindingIdentifier(formal.Name))])});");
+                Line(1, $"internal static SourceMailActorSlot {ReserveIdentifier(actor.Key)}() => SourceHttpEnvironment.ReserveMailActor({identity}, {VersionIdentifier(actor.Key)});");
+            }
             Line(1, $"internal static Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> {FactoryIdentifier(actor.Key)}({signature.TrimEnd(',', ' ')}) =>");
             Line(2, $"{(asyncStart ? "async " : "")}context =>");
             Line(2, "{");
