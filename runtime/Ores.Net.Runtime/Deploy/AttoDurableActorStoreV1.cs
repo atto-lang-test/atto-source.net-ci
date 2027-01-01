@@ -114,16 +114,19 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
         lock (_gate) return Query($"SELECT 1 FROM durable_actors WHERE {Key}", At(a), _ => true).Count == 1;
     }
 
-    public bool Bootstrap(AttoDurableAddressV1 a, string schema, byte[] state) => Transaction(() => Change(
+    public bool Bootstrap(AttoDurableAddressV1 a, string schema, byte[] state) => Transaction(() =>
+            Change(
                 "INSERT OR IGNORE INTO durable_actors "
                 + "(tenant,workflow,run,node,format_version,schema_version,code_generation,state_version,state,state_sha256) "
-                + "VALUES (?1,?2,?3,?4,0,0,?5,0,?6,?7)", At(a, schema, Checked(state), Digest(state))) == 1);
+                + "VALUES (?1,?2,?3,?4,0,0,?5,0,?6,?7)",
+                At(a, schema, Checked(state), Digest(state))) == 1);
 
     public bool Enqueue(AttoDurableAddressV1 a, AttoDurableRecordV1 message) => Transaction(() => {
         var digest = Digest(Checked(message.Payload));
         if (Change(
                 "INSERT INTO durable_inbox (tenant,workflow,run,node,delivery_id,payload,payload_sha256) "
-                + "VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(tenant,workflow,run,node,delivery_id) DO NOTHING", At(a, message.Id, message.Payload, digest)) == 1) return true;
+                + "VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(tenant,workflow,run,node,delivery_id) DO NOTHING",
+                At(a, message.Id, message.Payload, digest)) == 1) return true;
         var first = Query($"SELECT payload_sha256 FROM durable_inbox WHERE {Key} AND delivery_id=?5",
             At(a, message.Id), row => row.Text(0));
         return first is [var known] && known == digest ? false
@@ -161,7 +164,8 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
         foreach (var output in outputs)
             Change(
                 "INSERT INTO durable_outbox (tenant,workflow,run,node,intent_id,idempotency_key,payload) "
-                + "VALUES (?1,?2,?3,?4,?5,?5,?6)", At(a, output.Id, Checked(output.Payload)));
+                + "VALUES (?1,?2,?3,?4,?5,?5,?6)",
+                At(a, output.Id, Checked(output.Payload)));
         return true;
     });
 

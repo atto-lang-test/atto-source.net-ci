@@ -189,12 +189,13 @@ internal static class AttoDurableKeyedActorsChecks
         var stuck = Task.Run(() => h.Table.DispatchNext(0));
         Require(entered.Wait(30_000), "running");
         Volatile.Write(ref hang.Value, false);
-        Equal(Durable.Ok, h.Table.Tell("k", "m2", 2), "accepted while a message runs");
         Equal(Durable.Busy, h.Table.DispatchNext(0).Status, "one message at a time");
         Equal(new(Durable.Busy, 1), h.Table.Move(0, "b", 1), "a move waits, and gives up");
         Equal(new(Durable.Ok, 2), h.Table.TakeOver(0, "b", 1), "a takeover does not wait");
-        h.Table.DispatchNext(0);
-        h.Table.DispatchNext(0); // both on the new owner, while the old one is still in its handler
+        // On the new owner, while the old one is still in its handler.
+        Equal(new(Durable.Ok, "k"), h.Table.DispatchNext(0), "the message runs again");
+        Equal(Durable.Ok, h.Table.Tell("k", "m2", 2), "a new message");
+        Equal(new(Durable.Ok, "k"), h.Table.DispatchNext(0), "runs too");
         release.Set();
         Equal(new(Durable.StaleEpoch, "k"), stuck.GetAwaiter().GetResult(), "the old owner's turn is void");
         Require(h.Of("k").SequenceEqual(Replies(("m1", 1), ("m2", 2))), string.Join(' ', h.Of("k")));
