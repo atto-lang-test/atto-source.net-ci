@@ -90,7 +90,7 @@ internal static class OwnedNominalTcpSourceTests
             """, "NET_NOMINAL_OWNERSHIP");
         // Reading or writing changes the socket, so the parameter needs `mut`
         // (atto-spec decisions/2027-01-01-socket-reads-need-mut.md).
-        foreach ((string type, string body) in new[]
+        foreach ((string type, string operation) in new[]
         {
             ("NioConnection", "val value = await socket.read_owned_bytes_async(16);\n    value.close();"),
             ("NioConnection", "await socket.write_owned_bytes_async(Bytes.from_list([1]));"),
@@ -99,7 +99,7 @@ internal static class OwnedNominalTcpSourceTests
         })
         {
             string Function(string mode) =>
-                $"susp fnc use_socket({mode}{type} socket) -> int {{\n    {body}\n    return 0;\n}}\n" +
+                $"susp fnc use_socket({mode}{type} socket) -> int {{\n    {operation}\n    return 0;\n}}\n" +
                 "pub fnc main() -> int { return 0; }";
             OresStructuredParser.EmitOwnedNominalCSharp(Function("mut "));
             Reject(Function(""), "operation requires a writable referent");
