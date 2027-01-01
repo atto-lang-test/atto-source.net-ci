@@ -10,7 +10,7 @@ chapter 27.
 
 - It keeps its address, mailbox, message order, state and supervisor.
 - The switch happens between two messages. Messages that were already queued run
-  on the new code.
+  on the new code, unless it cannot read them (see "Other messages").
 - A suspended receive finishes on the code it began with. New messages wait
   until then. The native runtime lets them run on the new code if the state
   fields are the same; this one always waits.
@@ -23,16 +23,43 @@ chapter 27.
 `UpgradeAsync` answers `Refused` with every reason, and the actor stays as it
 was, unless both versions have:
 
-- the same message types, down to the field and enum variant names;
+- messages that can be written down for another program: numbers, `String`,
+  enums, and classes of these;
 - the same `init` parameters, because a restart uses the first arguments again;
 - the same choice of `serial`;
 - a way from the old state fields to the new ones.
 
 | Code | Meaning |
 | --- | --- |
-| `E_UPGRADE_SEAM_INCOMPATIBLE` | other messages, `init` parameters or actor kind |
+| `E_UPGRADE_SEAM_INCOMPATIBLE` | other `init` parameters or actor kind, or messages that cannot be compared |
 | `E_UPGRADE_MIGRATE_MISSING` | a field was removed, renamed or retyped, and no block fits |
 | `E_UPGRADE_FIELD_UNSOURCED` | a new field has no literal, or a start hook replaces it |
+
+## Other messages
+
+Both versions can read a message if its type is the same, by its full
+definition. For an enum message only the variant that was sent counts: if the
+other version has a variant with the same name and payload, in an enum of the
+same name, it is the same message. Its position does not matter. So variants
+can be added, removed and moved.
+
+Every accepted message is handled. If the new code cannot read a queued message,
+the actor stays on the old code up to and including the last such message. Then
+it switches, and the messages behind it run on the new code. The time for this
+is part of `drain`. If it runs out, the answer is `DrainTimeout` and the actor
+keeps its old code and all its mail.
+
+A send is checked when it is made:
+
+| The message can be read by | `send` returns |
+| --- | --- |
+| the code it runs and the code it is switching to | `Ok` |
+| not the code it is switching to | `Err`, `CLOSED` |
+| only the code it is switching to | `Err`, `FULL`: try again after the switch |
+
+If an actor changes its messages, upgrade the actors that send to it as well.
+Until then their sends can be refused. A program that ignores the result of
+`send` loses those messages.
 
 ## Other state fields
 
@@ -81,7 +108,7 @@ define enum Height { Flat, Peak { size: int, rest: int } }
 The actor drains, the block builds the new state from a copy, and code and state
 change together. If the block fails, for example on an overflow, the answer is
 `MigrationFailed` and the actor continues on its old code and state. If the
-suspended receives take longer than the given time, it is `DrainTimeout`, and
+suspended receives and old mail take longer than the given time, it is `DrainTimeout`, and
 nothing changed either. The host can try again.
 
 ## Using it
@@ -96,6 +123,7 @@ SourceActorUpgradeResult result = await actors.UpgradeAsync(
     store.Id, next["Store"], store.Generation, drain: TimeSpan.FromSeconds(30));
 ```
 
+- `store.Queued` is the number of accepted messages that no receive has begun.
 - `store.Generation` is what the host last saw. If the actor changed since, the
   answer is `StaleGeneration`.
 - `ProgramActors.Versions` has the program's own versions, to go back to.
@@ -116,4 +144,4 @@ SourceActorUpgradeResult result = await actors.UpgradeAsync(
 - HTTP actors cannot be upgraded or have blocks.
 
 `ci/test-general-actor-upgrade.sh` compiles the versions and switches live
-actors between them. Two of its programs are the ones atto-source.llvm uses.
+actors between them. Three of its programs are the ones atto-source.llvm uses.
