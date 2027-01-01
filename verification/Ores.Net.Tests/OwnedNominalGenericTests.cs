@@ -136,9 +136,9 @@ internal static class OwnedNominalGenericTests
         Emit(Functions + Entry("val int by = 3; return apply(|x| -> x * by, 2) + apply(|x: int| -> x, 1) + apply(|int x| : int -> { return x; }, 1);"));
         Emit(Entry("val f = || -> 7; val g = |int a, int b| -> a + b; return f() + g(1, 2);"));
         Reject(Entry("val f = |x| -> x; return 0;"), "TYPE");
-        // A lambda copies a variable that it only reads. It cannot keep an object.
+        // A lambda copies a variable that it only reads. A lent lambda uses an object of its function.
         Has(Functions + Entry("let int by = 3; val (fnc(int) => int) f = |x| -> x * by; set by <- 4; return apply(f, 2);"), "Func<long, Func<long, long>>");
-        Reject(Functions + Entry("val Array<int> a = [1]; return apply(|x| -> x + a.size, 2);"), "CAPTURE");
+        Emit(Functions + Entry("val Array<int> a = [1]; return apply(|x| -> x + a.size, 2) + a.size;"));
         Reject("define class C as let int n = 1; pub make(): (fnc() => int) { return || -> self.n; } end" + Entry("return 0;"), "RECEIVER");
         Reject(Functions + Entry("return apply(|int x| -> x > 1, 2);"), "TYPE");
         Emit("fnc first(fnc(int, int) => (int, int) f): int { val (a, b) = f(1, 2); return a; }" + Entry("return first(|int a, int b| : (int, int) -> (b, a));"));
@@ -166,16 +166,16 @@ internal static class OwnedNominalGenericTests
         Reject(Entry("val f = |int n| : int -> { if n < 0 do return 1; fi }; return 0;"), "RETURN");
         Reject(Entry("for (let int i = 0; i < 2; i++) do val f = || : void -> { break; }; f(); done return 1;"), "FLOW");
         // Only one task may hold a function, because it may change what it keeps.
-        const string run = "define class Box as pub val (fnc(int) => int) f; pub constructor((fnc(int) => int) f) { self.f = f; } end\n" +
+        const string run = "define class Box as pub val (fnc(int) => int) f; pub constructor(rebind (fnc(int) => int) f) { self.f = take! f; } end\n" +
             "fnc inc(int x): int { return x + 1; }\nsusp fnc run((fnc(int) => int) f): int { await process.sleep_async(1); return f(1); }\n" +
             "susp fnc open(take! Box b): int { await process.sleep_async(1); return b.f(1); }\npub susp fnc main(): int { val g = inc; ";
         Emit(run + "return await run(g); }");
         Emit(run + "val t = task<int> { let int k = 1; val h = || : int -> { set k <- k + 1; return k; }; return h(); }; return await t; }");
         Reject(run + "val Future<int> a = run(g); return await a; }", "BORROW");
-        Reject(run + "val Future<int> a = open(new Box(g)); return await a; }", "BORROW");
+        Reject(run + "val Future<int> a = open(new Box(take! g)); return await a; }", "BORROW");
         Reject(run + "val t = task<int> { return g(1); }; return await t; }", "FUNCTION");
         Reject(run + "val t = task<Box> { return new Box(inc); }; val b = await t; return 1; }", "FUNCTION");
-        Reject(run + "val ch = Channel<Box>.bounded(1); writech ch, new Box(g); return 1; }", "FUNCTION");
+        Reject(run + "val ch = Channel<Box>.bounded(1); writech ch, new Box(take! g); return 1; }", "FUNCTION");
         Reject(run + "let int k = 1; val t = task<int> { val h = || : int -> { set k <- k + 1; return k; }; return h(); }; return await t; }", "OWNERSHIP");
     }
 
