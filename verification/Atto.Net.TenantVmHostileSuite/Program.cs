@@ -111,6 +111,7 @@ internal sealed class Suite
         Throws<InvalidOperationException>("a second core", () => new TenantVMHost(corePath + "2", 1, 1));
 
         CheckCoreScheduling(corePath);
+        CheckPredictorFlush(corePath);
 
         // Disposing a tenant ends it, also while an actor is still held and its name can be used again.
         TenantVM vm = _host.Open("disposed", _guest, TimeSpan.FromSeconds(60));
@@ -168,6 +169,41 @@ internal sealed class Suite
         using TenantVM vm = host.Open("alone", _guest, TimeSpan.FromSeconds(5));
         using TenantActor actor = vm.Spawn(0);
         if (Turn(actor, 0, 5, 0, out long reply) != TenantVMStatus.Ok || reply != 5) Fail("no turn on a host that schedules cores");
+    }
+
+    // As for core scheduling.
+    private void CheckPredictorFlush(string corePath)
+    {
+        if (_host.Predictors != Predictors.NotAsked) Fail("the host flushed predictors without being asked");
+        Throws<ArgumentOutOfRangeException>("an unknown flush mode", () => new TenantVMHost(corePath, 1, 1, predictorFlush: (PredictorFlush)3));
+        Predictors predictors;
+        using (var host = new TenantVMHost(corePath, 1, 1, predictorFlush: PredictorFlush.IfPossible))
+        {
+            predictors = host.Predictors;
+            Console.WriteLine($"  branch predictors: {predictors}");
+            using TenantVM vm = host.Open("forgotten", _guest, TimeSpan.FromSeconds(5));
+            using TenantActor actor = vm.Spawn(0);
+            if (Turn(actor, 0, 5, 0, out long reply) != TenantVMStatus.Ok || reply != 5) Fail("no turn on a host that may flush predictors");
+        }
+        if (predictors == Predictors.Unavailable)
+        {
+            Throws<InvalidOperationException>("required predictor flush", () => new TenantVMHost(corePath, 1, 1, predictorFlush: PredictorFlush.Required));
+            return;
+        }
+        for (int i = 0; ; i++) // the core of the host above is free again some time later
+        {
+            try
+            {
+                using var required = new TenantVMHost(corePath, 1, 1, predictorFlush: PredictorFlush.Required);
+                if (predictors != Predictors.Flushed || required.Predictors != Predictors.Flushed)
+                    Fail($"predictor flush: {predictors} if possible, {required.Predictors} if required");
+                return;
+            }
+            catch (InvalidOperationException) when (i < 50)
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 
     // That each limit and each number lands in the property with its name. What the limits do is tested in the core.
