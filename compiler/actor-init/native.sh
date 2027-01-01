@@ -27,3 +27,9 @@ for mutation in 's/step = step;//' 's/step = step;/other = step;/' 's/step = ste
   grep 'E_INIT_' "$tmp/error"
   test ! -e "$tmp/Bad.cs"
 done
+for direct in 's/self.handle_state(critical-write |s| -> { s.count = \(.*\); });/self.count = \1;/' 's/self.handle_state(critical-read |s| -> s.count)/self.count/'; do
+  sed "$direct" "$snapshot" >"$tmp/input.atto"
+  if dotnet "$compiler" emit-actor-csharp "$tmp/input.atto" --out "$tmp/Bad.cs" >"$tmp/error" 2>&1; then exit 1; fi
+  grep 'E_SEALED' "$tmp/error"
+  test ! -e "$tmp/Bad.cs"
+done

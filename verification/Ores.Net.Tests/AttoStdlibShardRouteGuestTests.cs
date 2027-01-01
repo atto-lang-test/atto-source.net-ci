@@ -14,7 +14,7 @@ using Ores.Net.Compiler;
 /// </summary>
 internal static class AttoStdlibShardRouteGuestTests
 {
-    private const string ModuleSha256 = "a3c844321de3071292576f927db1c680f0e3287e9b2eed183e3490f3cc68e8f9";
+    private const string ModuleSha256 = "1d2ed40845a92754f23946cf031404d60084946f108042758368cc660a5eff73";
     private const string VectorsSha256 = "f67062a5c35f230aae42750acfcf5f264fec131d8fd160b05bab2a7ae9e926fd";
 
     private sealed record Case(string Digest, long Count, long Index)
@@ -148,7 +148,7 @@ internal static class AttoStdlibShardRouteGuestTests
             Require(accepts(owner, table) == expected, $"placement {owner}/{table}");
 
         // Control: a module that drops one digest bit per word must miss a vector.
-        var broken = module.Replace("(w / 256) & 255", "(w / 256) & 127");
+        var broken = module.Replace("Integer.div_trunc(w, 256) & 255", "Integer.div_trunc(w, 256) & 127");
         using var control = new Guest(broken);
         Require(broken != module && FirstMismatch(control.Bind<Index>("shard_index_v1"), vectors) != 0, "a broken module must be detected");
         Console.WriteLine("PASS AttoStdlibShardRouteGuestTests vectors=156 random=500 execution=CLR_JIT");

@@ -33,7 +33,18 @@ public static partial class OresParser
         string mail = Peek();
         if (mail is not ("mail" or "event"))
             throw new FormatException("E_DURABLE_COUNTER_ACTOR_ABI: unsupported mail parameter");
-        Expect(mail,")","->","void","{","self",".",field,"=","self",".",field,"+",mail,".","value",";","}","end","");
+        Expect(mail,")","->","void","{");
+        // One guarded update: self.handle_state(critical-write |s| -> { s.f = s.f + mail.value; });
+        RefuseDirectState(tokens,"Counter",field);
+        if (Peek() == "self") Expect("self",".");
+        Expect("handle_state","(","critical","-","write","|");
+        string guard = Peek();
+        if (guard.Length == 0 || !(char.IsAsciiLetter(guard[0]) || guard[0] == '_') ||
+            guard == mail || guard == field || guard is "self" or "handle_state" or "critical" or "write" or "read" or "value")
+            throw new FormatException("E_DURABLE_COUNTER_ACTOR_ABI: unsupported guard name");
+        Expect(guard,"|");
+        if (Peek() == "->") i++; else Expect("-",">");
+        Expect("{",guard,".",field,"=",guard,".",field,"+",mail,".","value",";","}",")",";","}","end","");
         if (i != tokens.Count) throw new FormatException("E_DURABLE_COUNTER_ACTOR_ABI: trailing source");
 
         static ulong Fnv(IEnumerable<byte> bytes)
