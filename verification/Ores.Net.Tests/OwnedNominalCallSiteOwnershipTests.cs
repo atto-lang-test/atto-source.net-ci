@@ -294,9 +294,11 @@ internal static class OwnedNominalCallSiteOwnershipTests
             foreach (string use in new[]
             {
                 "val b = take! a; keep(a);", "keep(take! a); keep(take! a);", "if true do keep(take! a); fi keep(a);",
-                "let int i = 0; while i < 2 do keep(take! a); i = i + 1; end",
             })
                 Reject(Body(type, value, use), "MOVED");
+            string loop = "let int i = 0; while i < 2 do keep(take! a);{0} set i++; done";
+            Reject(Body(type, value, string.Format(loop, "")), "OWNERSHIP", "repeating loop");
+            Emit(Body(type, value, string.Format(loop, $" a = {value};")));
         }
     }
 
