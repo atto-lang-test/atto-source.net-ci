@@ -4,7 +4,11 @@ namespace Ores.Net.Runtime.Http;
 
 /// <summary>A state field: its name, its type with the full definition of an
 /// enum, and whether an upgraded actor may start it from its literal.</summary>
-public sealed record SourceActorField(string Name, string Type, bool Starts = false);
+public sealed record SourceActorField(string Name, string Type, bool Starts = false)
+{
+    /// <summary>A <c>val</c> field. An upgrade does not compare this, but the identity of saved state has it.</summary>
+    public bool Fixed { get; init; }
+}
 
 /// <summary>What an upgrade compares of one version of a general actor.</summary>
 /// <param name="Initial">The types of the <c>init</c> parameters.</param>

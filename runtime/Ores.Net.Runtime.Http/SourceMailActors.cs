@@ -124,7 +124,7 @@ public sealed class SourceMailActorRef
 {
     internal const int DataCapacity = 512, MaximumLiveReceives = 64, MaximumRestarts = 3;
     private static readonly long RestartWindow = 10 * System.Diagnostics.Stopwatch.Frequency;
-    private enum Token : byte { Start, Int, Bool, Object, Resume, Pump, Stop, Upgrade }
+    private enum Token : byte { Start, Int, Bool, Object, Resume, Pump, Stop, Upgrade, Snapshot }
 
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
@@ -181,6 +181,13 @@ public sealed class SourceMailActorRef
     private long _generation;
     private PendingUpgrade? _upgrade;
     private bool _upgradePosted;
+
+    // Set for an actor whose state a host saves. It handles one message at a
+    // time, and a failure ends it: the host starts it again from storage.
+    private bool _durable;
+    private Action<SourceMailActorRef>? _onEnd; // just before GetDone() completes
+    private TaskCompletionSource<(object?[] State, IReadOnlyList<object> Outputs)>? _result;
+    private List<object>? _outputs; // turn-confined, null outside a receive
 
     private sealed class PendingUpgrade(SourceActorVersion version)
     {
@@ -342,6 +349,79 @@ public sealed class SourceMailActorRef
             if (!_ended) PostStopLocked();
         }
     }
+
+    /// <summary>An actor whose state a host saves. Its code has to be given by <paramref name="factory"/>.</summary>
+    internal static SourceMailActorRef SpawnDurable(ActorRuntime runtime, HostContinuationScheduler scheduler, SourceActorVersion version,
+        Action<string> report, Func<Func<Task>, Task> enter, Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory,
+        Action<SourceMailActorRef> ended)
+    {
+        var actor = new SourceMailActorRef(runtime, version.Name, 1, 1, new(), report, enter, factory, version) { _durable = true, _onEnd = ended };
+        actor._actor = runtime.Spawn(version.Kind, actor.Dispatch);
+        Task retirement = runtime.ObserveTermination(actor._actor);
+        _ = scheduler.Run(() => actor.ObserveRetirementAsync(retirement));
+        runtime.PostHostMessage(actor._actor, [(byte)Token.Start]);
+        return actor;
+    }
+
+    /// <summary>Handles one message. The result is the state and the outputs
+    /// after it, and nothing else may be asked of the actor before that.</summary>
+    internal Task<(object?[] State, IReadOnlyList<object> Outputs)> RunDurableAsync(object message) => Expect(() =>
+    {
+        if (Admit(message).Error is { } refused) throw new InvalidOperationException(refused.Message);
+    });
+
+    /// <summary>The state between two messages.</summary>
+    internal async Task<object?[]> SnapshotAsync() =>
+        (await Expect(() => _runtime.PostHostMessage(_actor, [(byte)Token.Snapshot])).ConfigureAwait(false)).State;
+
+    private Task<(object?[] State, IReadOnlyList<object> Outputs)> Expect(Action ask)
+    {
+        var result = new TaskCompletionSource<(object?[], IReadOnlyList<object>)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+        {
+            if (_ended) throw new InvalidOperationException("Actor " + _name + " has ended");
+            _result = result;
+        }
+        ask();
+        return result.Task;
+    }
+
+    private void StageResult(ActorContext context)
+    {
+        object?[] state = _behavior!.State?.ExportCommitted(context) ?? [];
+        IReadOnlyList<object> outputs = _outputs ?? [];
+        _outputs = null;
+        TaskCompletionSource<(object?[], IReadOnlyList<object>)>? result;
+        lock (_gate) (result, _result) = (_result, null);
+        context.StageHostReply(() => result?.TrySetResult((state, outputs)),
+            () => result?.TrySetException(new InvalidOperationException("Actor " + _name + " did not finish its turn")));
+    }
+
+    /// <summary>Ends the actor at once: what it still does is not wanted, and
+    /// tear_down does not run, because its key lives on in storage.</summary>
+    internal void Abandon()
+    {
+        lock (_gate)
+        {
+            if (_ended) return;
+            _ended = _stopping = true;
+            _result?.TrySetException(new OperationCanceledException("Actor " + _name + " was abandoned"));
+            _result = null;
+        }
+        _ending.Cancel();
+        try { _runtime.Stop(_actor); } catch (InvalidOperationException) { } // it has ended meanwhile
+    }
+
+    /// <summary>What <c>self.send</c> does. The host gets the outputs of a receive once they are saved.</summary>
+    public static void Output(object value)
+    {
+        if (Running?._outputs is not { } outputs)
+            throw new InvalidOperationException("self.send works only while a saved actor handles a message");
+        if (outputs.Count == MaximumOutputs) throw new InvalidOperationException("one message has more than " + MaximumOutputs + " outputs");
+        outputs.Add(value);
+    }
+
+    private const int MaximumOutputs = 4096;
 
     public Task GetReady() => _ready.Task;
     public Task GetDone() => _done.Task;
@@ -507,6 +587,7 @@ public sealed class SourceMailActorRef
             case Token.Start: Start(context); return;
             case Token.Pump: Pump(context); return;
             case Token.Upgrade: Upgrade(context); return;
+            case Token.Snapshot: StageResult(context); return;
             case Token.Stop:
                 _stopRequested = true;
                 if (_exclusive is null) BeginTearDown(context);
@@ -765,6 +846,7 @@ public sealed class SourceMailActorRef
         var mail = new SourceMail(context, sequence, payload, this);
         var frame = new Frame(this, mail, null);
         _live.Add(frame);
+        if (_durable) _outputs = [];
         SourceMailActorBehavior behavior = _behavior!;
         Begin(context, frame, () => { mail.EndWait(); return behavior.RunReceive(mail); });
     }
@@ -806,6 +888,7 @@ public sealed class SourceMailActorRef
             {
                 _live.Remove(frame);
                 _version?.Tally?.Complete();
+                if (_durable) StageResult(context);
                 Settle(1);
             }
         }
@@ -871,6 +954,16 @@ public sealed class SourceMailActorRef
     {
         DiscardOutbox();
         _version?.Tally?.Fail();
+        if (_durable)
+        {
+            lock (_gate)
+            {
+                _result?.TrySetException(failure);
+                _result = null;
+            }
+            End(context);
+            return;
+        }
         Interlocked.Increment(ref _faults);
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         while (_failures.TryPeek(out long oldest) && now - oldest > RestartWindow) _failures.Dequeue();
@@ -944,10 +1037,13 @@ public sealed class SourceMailActorRef
             _ended = _stopping = true;
             FreeObjectsLocked();
             EndUpgradeLocked();
+            _result?.TrySetException(fault ?? new InvalidOperationException("Actor " + _name + " ended"));
+            _result = null;
         }
         if (abandoned != 0) _quiescence.Release(abandoned);
         DiscardOutbox();
         fault ??= _failure;
+        _onEnd?.Invoke(this);
         _ready.TrySetException(fault ?? new InvalidOperationException("Actor " + _name + " ended before it was ready"));
         _ = _ready.Task.Exception;
         if (fault is null) _done.TrySetResult();

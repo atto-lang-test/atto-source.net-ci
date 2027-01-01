@@ -30,11 +30,8 @@ public sealed class AttoDurableDeployTargetV1(AttoDurableKeyedActorsV1 table, IR
     Func<string, string, Task<ActorCodeGenerationV1>> load,
     Func<ActorCodeGenerationV1, IReadOnlyList<AttoShardNodeV1>> open, Action<AttoShardNodeV1> close) : IAttoDeployTargetV1
 {
-    /// <summary>For all shards that one step finds busy, together.</summary>
-    internal const int WaitMilliseconds = 20;
     private const int ConvertPerTick = 8, RetryMilliseconds = 30_000;
 
-    internal static TimeSpan Left(long until) => TimeSpan.FromMilliseconds(Math.Max(0, until - Environment.TickCount64));
 
     private sealed class Version(ActorCodeGenerationV1? code)
     {
@@ -160,11 +157,10 @@ public sealed class AttoDurableDeployTargetV1(AttoDurableKeyedActorsV1 table, IR
     {
         var share = Share(_routing.TrafficBps);
         var (all, returned) = (true, false);
-        var until = Environment.TickCount64 + WaitMilliseconds;
         for (var shard = 0; shard < table.ShardCount; shard++) {
             if (InPlace(shard, share)) continue;
             var (to, epoch) = ((shard < share ? _candidate! : Stable).Nodes, table.Placement(shard).Epoch);
-            if (shard < share) all &= table.Move(shard, to[shard % to.Length].Name, epoch, Left(until)).Status == AttoDurableStatusV1.Ok;
+            if (shard < share) all &= table.Move(shard, to[shard % to.Length].Name, epoch).Status == AttoDurableStatusV1.Ok;
             else {
                 all &= table.TakeOver(shard, to[shard % to.Length].Name, epoch).Status == AttoDurableStatusV1.Ok;
                 returned = true;
@@ -262,7 +258,7 @@ public sealed class AttoDurableDeployTargetV1(AttoDurableKeyedActorsV1 table, IR
         if (_converting) {
             // Converting needs all shards on one version. During a later rollout it waits.
             if (_routing.TrafficBps != 0) return;
-            _convertedTo = table.ConvertIdle(_convertedTo, ConvertPerTick, TimeSpan.Zero).Last;
+            _convertedTo = table.ConvertIdle(_convertedTo, ConvertPerTick).Last;
             if (_convertedTo is not null) return;
         }
         foreach (var node in _leaving.ToArray()) {
