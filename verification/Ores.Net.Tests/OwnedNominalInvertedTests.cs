@@ -218,7 +218,7 @@ internal static class OwnedNominalInvertedTests
         Reject(S + "impl S as pub fnc f(): int { return 1; } end" + Nothing, "IMPL");
         Reject(S + "impl S as pub mtd (self: S) f(): int { return 1; } end" + Nothing, "IMPL");
         Reject(S + "define interface I as f(): int; end impl S implements I as pub mtd f(): int { return 1; } end" + Nothing, "IMPL");
-        Reject(S + "impl S as mtd f(): int { return 1; } end impl S as mtd f(): int { return 2; } end" + Nothing, "OVERLOAD");
+        Reject(S + "impl S as mtd f(): int { return 1; } end impl S as mtd f(): int { return 2; } end" + Nothing, "DUPLICATE");
         Reject(S + "impl S as mtd f(): int { return 1; } end pub fnc main(): int { val s = S{x: 1}; return s.f(); }", "VISIBILITY");
         Reject("impl Unknown as mtd f(): int { return 1; } end" + Nothing, "IMPL");
         Reject("define actor A as receive(ActorMail<int> mail): void { return; } end impl A as mtd f(): void { return; } end" + Nothing, "IMPL");
