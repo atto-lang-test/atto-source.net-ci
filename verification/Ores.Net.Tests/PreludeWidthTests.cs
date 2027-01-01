@@ -43,6 +43,29 @@ internal static class PreludeWidthTests
             Deny($"{Keep}fnc main(): int {{ val int {name} = 42; return keep(42); }}", expected);
         }
 
+        // Actor and task sources give the same program for every spelling.
+        string Counter(string t) => $$"""
+            define isolated actor Counter as
+                state { count: {{t}} = 0; }
+                pub add({{t}} amount): {{t}} using state.read, state.write {
+                    return self.handle_state(critical-write |s| -> {
+                        s.count = s.count + amount;
+                        return s.count;
+                    });
+                }
+            end
+            """;
+        string Actor(string t) => ActorIncrementSourceEmitter.EmitCSharp(
+            OresParser.InspectSynchronousActorIncrement(Counter(t)));
+        IReadOnlyList<IrInstruction> Task(string t) => TaskI64Source.Check(
+            $"pub susp fnc main():{t} {{val Future<{t}> f = task<{t}> {{ ^ 6 * 7; }}; return await f;}}")
+            .Producer.Instructions;
+        foreach (var t in Same)
+        {
+            if (Actor(t) != Actor("int")) throw new Exception("Actor source differs for " + t);
+            if (!Task(t).SequenceEqual(Task("int"))) throw new Exception("Task source differs for " + t);
+        }
+
         // Verified refinements read the same names.
         foreach (var t in Same)
             Check($"type Small = {t} where self >= 1 and self <= 42; fnc twice(Small n) -> {t} {{ return n + n; }} pub fnc main() -> {t} {{ return twice(21); }}");
