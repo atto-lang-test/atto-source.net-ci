@@ -3053,8 +3053,8 @@ public static partial class OresStructuredParser
                     RecordExceptionalMove(binding);
                     return new Value(operand.Type, Access.Owned, move, Writable: true, ExplicitOwnershipTransfer: true);
                 }
-                // A string is a value, so taking one only ends the use of the name.
-                if (operand.Type == Text && operand.Path.Length == 0 && binding is not null)
+                // An int, a string or an enum of plain data is a value, so taking one only ends the use of the name.
+                if (operand.Type.Copy && operand.Path.Length == 0 && binding is not null)
                 {
                     EnsureReadable(operand);
                     binding.Live = false;
