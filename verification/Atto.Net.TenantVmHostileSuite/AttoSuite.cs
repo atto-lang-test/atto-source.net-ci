@@ -85,7 +85,12 @@ internal sealed class AttoSuite(TenantVMHost host)
         bool ok = true;
         for (int i = 0; i < got.Length; ++i) ok &= Check($"{c.Name}: answer {i + 1}", got[i], c.Answers[i]);
         vm.BeginShutdown();
-        return ok & Check($"{c.Name}: the end", vm.WaitClosed().ToString(), c.End);
+        ok &= Check($"{c.Name}: the end", vm.WaitClosed().ToString(), c.End);
+        TenantUsage usage = vm.Usage;
+        // An actor that no case asks about can have restarted too.
+        bool counted = usage.ActorRestarts >= (ulong)c.Answers.Count(answer => answer == "ActorRestarted")
+            && usage.ActorsTerminated == (c.Answers.Contains("ActorTerminated") ? 1u : 0u) && usage.LiveActors == 0;
+        return ok & Check($"{c.Name}: the usage", counted ? "right" : usage.ToString(), "right");
     }
 
     private int RunAll(string folder, string casesPath)

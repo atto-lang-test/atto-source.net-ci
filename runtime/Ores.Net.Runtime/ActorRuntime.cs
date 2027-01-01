@@ -110,6 +110,7 @@ public sealed class ActorContext
 {
     private readonly ActorArena _arena;
     private readonly ActorArenaTurn _turn;
+    private readonly ActorRuntime _issuer;
     private readonly ActorExecutionStack _stack;
     private readonly object _guestFrameGate = new();
     private readonly List<ActorStackFrameHandle> _guestFrames = new();
@@ -123,11 +124,12 @@ public sealed class ActorContext
 
     internal int IoInputRecordsRead => _ioInputRecordsRead;
 
-    internal ActorContext(ActorRef self, ActorKind kind,
+    internal ActorContext(ActorRuntime issuer, ActorRef self, ActorKind kind,
         ActorArena arena, ActorArenaTurn turn,
         ActorExecutionContext execution, ActorIoEnvelope io,
         ActorNativeQuicResources nativeQuic)
     {
+        _issuer = issuer;
         Self = self;
         Kind = kind;
         _arena = arena;
@@ -243,6 +245,17 @@ public sealed class ActorContext
         _commitHostReply = null;
         _discardHostReply = null;
         discard?.Invoke();
+    }
+
+    // The issuer is runtime-minted, never recovered from numeric ActorRef IDs.
+    // A retained context or context from another runtime cannot authenticate
+    // an application-domain singleton lookup outside its physical actor turn.
+    internal void ValidateIssuedBy(ActorRuntime expected)
+    {
+        if (!ReferenceEquals(_issuer, expected))
+            throw new InvalidOperationException(
+                "ORES-SINGLETON-FOREIGN-RUNTIME: actor context belongs to another runtime");
+        ValidateActiveTurn();
     }
 
     public ActorArenaHandle AllocatePersistent(int bytes, int alignment = 8) =>
@@ -501,6 +514,16 @@ public sealed class ActorRuntime : IDisposable, IAsyncDisposable
                 "; use a turn-scoped actor capability instead");
     }
 
+    // Host-bootstrap identity is minted once by each originating runtime,
+    // and flows only through the host's ExecutionContext. A captured runtime
+    // reference is insufficient to mint a singleton host controller.
+    // Weak locator: ambient host contexts must not root retired runtimes.
+    private sealed record SingletonHostBootstrap(
+        WeakReference<ActorRuntime> Runtime, object Issuer,
+        SingletonHostBootstrap? Previous);
+    private static readonly AsyncLocal<SingletonHostBootstrap?> s_hostBootstraps = new();
+    private readonly object _singletonBootstrapIssuer = new();
+
     private readonly object _gate = new();
     // A second Dispose caller must wait for worker joining and reclamation,
     // not merely observe the _closed admission flag and return prematurely.
@@ -591,8 +614,26 @@ public sealed class ActorRuntime : IDisposable, IAsyncDisposable
         }
     }
 
+    // Rebuild immutable ambient nodes instead of editing nodes that may have
+    // been copied to other host ExecutionContexts. Discard stale identities.
+    private static SingletonHostBootstrap? PruneSingletonHostBootstraps(
+        SingletonHostBootstrap? head)
+    {
+        var live = new List<SingletonHostBootstrap>();
+        for (var scope = head; scope is not null; scope = scope.Previous)
+            if (scope.Runtime.TryGetTarget(out ActorRuntime? runtime) &&
+                !Volatile.Read(ref runtime._closed))
+                live.Add(scope);
+
+        SingletonHostBootstrap? result = null;
+        for (int i = live.Count - 1; i >= 0; i--)
+            result = new SingletonHostBootstrap(live[i].Runtime, live[i].Issuer, result);
+        return result;
+    }
+
     public ActorRuntime(ActorRuntimeOptions? options = null)
     {
+        ValidateSingletonHostControl();
         options ??= new ActorRuntimeOptions();
         options.Validate();
         _options = options;
@@ -606,6 +647,46 @@ public sealed class ActorRuntime : IDisposable, IAsyncDisposable
             // Shared ActorGroup admission quota is 64 per actor, matching
             // the Java/Graal bounded cooperation contract.
             maxSubscriptionsPerActor: 64);
+        // Publish only after successful runtime admission. A child task
+        // started with SuppressFlow cannot borrow the issuer for THIS runtime.
+        s_hostBootstraps.Value = new SingletonHostBootstrap(
+            new WeakReference<ActorRuntime>(this), _singletonBootstrapIssuer,
+            PruneSingletonHostBootstraps(s_hostBootstraps.Value));
+    }
+
+    /// <summary>
+    /// Host bootstrap issuance for an explicitly scoped stage-0 singleton
+    /// registry. This does not expose the issuer secret or permit any actor
+    /// to create a controller for an already-existing ActorRuntime.
+    /// </summary>
+    public SingletonDomainHostControlStage0<T> CreateSingletonDomainHostControlStage0<T>(
+        int maxDeclarations = 64, int maxGrantsPerDeclaration = 256,
+        int maxPendingWaiters = 128, int maxActiveInitializers = 1024,
+        int maxDependencies = 4096)
+    {
+        ValidateSingletonHostControl();
+        bool issued = false;
+        for (var scope = s_hostBootstraps.Value; scope is not null;
+            scope = scope.Previous)
+        {
+            if (scope.Runtime.TryGetTarget(out ActorRuntime? boundRuntime) &&
+                ReferenceEquals(boundRuntime, this) &&
+                ReferenceEquals(scope.Issuer, _singletonBootstrapIssuer))
+            {
+                issued = true;
+                break;
+            }
+        }
+        if (!issued)
+            throw new InvalidOperationException(
+                "ORES-SINGLETON-HOST-ISSUANCE-DENIED: no issuer for owning runtime");
+        lock (_gate)
+        {
+            EnsureOpenLocked();
+            return new SingletonDomainHostControlStage0<T>(this,
+                maxDeclarations, maxGrantsPerDeclaration, maxPendingWaiters,
+                maxActiveInitializers, maxDependencies);
+        }
     }
 
     public ActorPubSub PubSub => _pubSub;
@@ -1146,6 +1227,28 @@ public sealed class ActorRuntime : IDisposable, IAsyncDisposable
         }
     }
 
+    // Neither a physical actor carrier nor an actor-spawned async task may
+    // administer a singleton domain. This is a *negative* check, not the
+    // authority to administer: the host control plane additionally requires
+    // a private issuer credential in the current ExecutionContext.
+    internal static void ValidateSingletonHostControl()
+    {
+        if (s_currentRuntime is not null || s_actorOrigin.Value)
+            throw new InvalidOperationException(
+                "ORES-SINGLETON-HOST-ONLY: registry administration denied from actor execution");
+    }
+
+    internal void ValidateSingletonGrantActor(ActorRef actor)
+    {
+        ActorCell cell = Lookup(actor);
+        lock (cell.Gate)
+        {
+            if (cell.Stopping || !cell.Mailbox.Authorizes(actor))
+                throw new InvalidOperationException(
+                    "ORES-SINGLETON-STALE-ACTOR: grant recipient is stopped or stale");
+        }
+    }
+
     // Statically bound capability-provider dispatch. This is the existing
     // bounded mailbox admission, not a socket send or asynchronous offload.
     internal void PostHostMessage(ActorRef actor, ReadOnlySpan<byte> payload = default) =>
@@ -1402,7 +1505,7 @@ public sealed class ActorRuntime : IDisposable, IAsyncDisposable
                             cell.Reference, ++cell.NextExecutionSequence, cell.FrameStorage);
                         execution.Stack.Begin(turn);
                         context = new ActorContext(
-                            cell.Reference, cell.Kind, cell.Arena, turn, execution,
+                            this, cell.Reference, cell.Kind, cell.Arena, turn, execution,
                             cell.Io, cell.NativeQuic);
                         s_currentTurn = context;
                         try
@@ -1535,8 +1638,8 @@ public sealed class ActorRuntime : IDisposable, IAsyncDisposable
             }
             finally
             {
-                // Even a failure during dispatch-token teardown must not
-                // poison a reusable carrier's thread-static runtime identity.
+                // Unwind both the physical carrier and flowed child-task
+                // provenance, even when dispatch or finalization faults.
                 s_currentRuntime = previous;
                 s_actorOrigin.Value = previousOrigin;
             }

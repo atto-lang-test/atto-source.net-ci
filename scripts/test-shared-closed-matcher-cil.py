@@ -13,7 +13,7 @@ def run(*args,expected=0):
 def main():
     import re
     raw=(ROOT/"contracts/closed-matcher-i64-v1.json").read_bytes()
-    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()=="883ba9c7a2935a579e54abc835ee59619c1bae09"
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()=="43d74fb1bd6397cee379c6bae468cbde01e968db"
     cases=json.loads(raw)["cases"]
     assert len(cases)==len({c["id"] for c in cases})==11
     GUEST.parent.mkdir(exist_ok=True)
