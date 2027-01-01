@@ -60,6 +60,13 @@ internal static class AttoDurableKeyedActorsChecks
             Commits++;
             Fail(ref AfterCommit, "connection lost");
         }
+        public IReadOnlyList<string> SavedByOthers(string t, string d, string a, string schema, string after, int limit) =>
+            real.SavedByOthers(t, d, a, schema, after, limit);
+        public void Convert(AttoDurableAddressV1 a, long epoch, AttoDurableSnapshotV1 next, string from)
+        {
+            Fail(ref BeforeCommit, "disk full");
+            real.Convert(a, epoch, next, from);
+        }
         public IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string t, string d, string a) => real.SavedStates(t, d, a);
         public IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string t, string d, string a) => real.WaitingMessages(t, d, a);
         public void Acknowledge(AttoDurableAddressV1 a, long epoch, string outputId)
@@ -81,7 +88,7 @@ internal static class AttoDurableKeyedActorsChecks
         public Action<string, string>? OnOutput;
 
         public Host(string file, ActorCodeGenerationV1? code = null, int shards = 4, TimeSpan? deadline = null,
-            ActorCodeGenerationV1? newer = null)
+            ActorCodeGenerationV1? newer = null, ActorCodeGenerationV1? codeOfB = null)
         {
             _shards = shards;
             _sqlite = new(file);
@@ -91,7 +98,8 @@ internal static class AttoDurableKeyedActorsChecks
                 var isolate = host.CreateIsolate(name, maxActors: 64);
                 host.Start(isolate);
                 _nodes.Add((host, isolate));
-                return new AttoShardNodeV1(name, host, host.CreateTrustedScheduler(), isolate, code ?? Counter);
+                return new AttoShardNodeV1(name, host, host.CreateTrustedScheduler(), isolate,
+                    (name == "b" ? codeOfB : null) ?? code ?? Counter);
             }).ToArray(), (key, id, value) => {
                 lock (Out) Out.Add((key, $"{id}={value}"));
                 OnOutput?.Invoke(key, id);
@@ -325,7 +333,8 @@ internal static class AttoDurableKeyedActorsChecks
         Refused<ArgumentException>(() => Open("Counter"), "no nodes");
         Refused<ArgumentException>(() => Open("Other", Node("a", Counter)), "other type");
         Refused<ArgumentException>(() => Open("Counter", Node("a", Counter), Node("a", Counter)), "duplicate node");
-        Refused<ArgumentException>(() => Open("Counter", Node("a", Counter), Node("b", Counter_M2.Generation)), "unequal code");
+        Refused<ArgumentException>(() => Open("Counter", Node("a", Counter), Node("b", Counter_M3.Generation)), "a version without a way back");
+        Refused<ArgumentException>(() => Open("Counter", Node("a", Counter), Node("b", OtherMail(Counter))), "other messages");
     }
 
     /// <summary>Send the messages, named after their position in the key's life, and check the last reply or the reason it stopped.</summary>
@@ -398,6 +407,97 @@ internal static class AttoDurableKeyedActorsChecks
         }
     }
 
+    private static ActorCodeGenerationV1 OtherMail(ActorCodeGenerationV1 code) =>
+        code with { ImageId = code.ImageId + "-no-mail", ProtocolCanonical = code.ProtocolCanonical.Replace("|on_message(int)", "|on_message()") };
+
+    private static void AVersionIsTriedOnOneShardAndTakenBack()
+    {
+        var file = NewFile();
+        using (var h = new Host(file, codeOfB: Counter_M2.Generation, shards: 8)) {
+            for (var shard = 0; shard < 8; shard++) Equal("a", h.Table.Placement(shard).Owner, "starts on the first version");
+            var tried = h.Table.ShardOf("k");
+            string Find(string prefix, bool same) =>
+                Enumerable.Range(0, 1000).Select(i => prefix + i).First(key => h.Table.ShardOf(key) == tried == same);
+            var (quiet, other, fresh) = (Find("q", true), Find("o", false), Find("n", true));
+            void Tell(string key, string id, long add, string last)
+            {
+                h.Table.Tell(key, id, add);
+                h.RunAll();
+                var end = h.Table.KeyStatus(key).Reason;
+                Equal(last, end == "" ? h.Of(key)[^1] : end, key);
+            }
+            foreach (var key in new[] { "k", quiet, other }) Tell(key, "m1", 4, "m1/0=4017");
+            Equal(new(Durable.Ok, 2), h.Table.Move(tried, "b", 1), "to the new version");
+            Tell("k", "m2", 2, "m2/0=6024");     // v2: the average of the state before is 4
+            Tell(other, "m2", 2, "m2/0=6027");   // v1: scratch is 7
+            h.Table.Tell(fresh, "m1", 1);        // starts as v2's
+            h.RunAll();
+            Refused<InvalidOperationException>(() => h.Table.ConvertIdle(null, 8), "converting for two versions");
+            Equal(new(Durable.Ok, 3), h.Table.Move(tried, "a", 2), "and back");
+            Tell("k", "m3", 1, "m3/0=7035");     // v2's downgrade block sets scratch to 5
+            Tell(quiet, "m2", 1, "m2/0=5027");   // never ran on v2
+            Tell(fresh, "m2", 1, "m2/0=2025");
+        }
+        Run(file, Counter, "k", 4, "m4/0=8045", 1); // all of it is v1's again
+    }
+
+    private static void KeysWithoutMessagesAreConverted()
+    {
+        static (int, string) ConvertAll(Host h)
+        {
+            var (converted, stopped) = (0, new List<string>());
+            string? after = null;
+            do {
+                var step = h.Table.ConvertIdle(after, 2);
+                converted += step.Converted;
+                stopped.AddRange(step.Stopped);
+                after = step.Last;
+            } while (after is not null);
+            return (converted, string.Join(' ', stopped));
+        }
+        var file = NewFile();
+        var (v1, v2) = (Counter, Counter_M2.Generation);
+        using (var h = new Host(file)) {
+            for (var i = 0; i < 5; i++) h.Table.Tell("k" + i, "m1", 4);
+            h.Table.Tell("unlucky", "m1", 13);
+            h.RunAll();
+            Equal((0, ""), ConvertAll(h), "all of this version");
+        }
+        using (var h = new Host(file, v2)) {
+            h.Store.BeforeCommit = true;
+            var failed = h.Table.ConvertIdle(null, 1);
+            Require(failed is { Last: "k0", Converted: 0, Stopped: ["k0"] }, failed.ToString());
+            Equal(0, h.Actors(), "the actor is retired");
+            h.Table.Resume("k0", Resume.Retry);
+            h.Table.Tell("k3", "m2", 2); // stored, not run: converted first, then run
+            h.Table.Tell("k4", "m2", 2);
+            while (h.Of("k4").Length == 0) h.Table.DispatchNext(h.Table.ShardOf("k4")); // converted by its message
+            var before = h.Of("k3").Length; // it may share the shard
+            Equal((5 - before, ""), ConvertAll(h), "the others");
+            Equal((0, ""), ConvertAll(h), "nothing left");
+            Equal(Key.Idle, h.Table.KeyStatus("k1").State, "idle");
+            h.Table.Tell("k1", "m2", 2);
+            h.RunAll();
+            foreach (var key in new[] { "k1", "k3", "k4" }) Require(h.Of(key).SequenceEqual(["m2/0=6024"]), key + ": " + string.Join(' ', h.Of(key)));
+        }
+        using (var store = new AttoSqliteActorStoreV1(file)) {
+            var all = AttoDurableKeyedActorsV1.Check(store, "tenant", "test", "Counter", v2);
+            Require(all is { States: [{ Actors: 6 }] }, "one version left");
+        }
+        Run(file, v1, v2, "k2", 2, "m2/0=6025", 2);
+
+        file = NewFile();
+        Run(file, v1, "fine", 1, "m1/0=4017", 4);
+        Run(file, v1, "unlucky", 1, "m1/0=13017", 13);
+        using (var h = new Host(file, Counter_M3.Generation)) { // its block divides by total - 13
+            Equal((1, "unlucky"), ConvertAll(h), "one cannot be converted");
+            Require(h.Table.KeyStatus("unlucky").Reason.Contains("the migration block failed"), h.Table.KeyStatus("unlucky").Reason);
+            Equal((0, "unlucky"), ConvertAll(h), "still not");
+            Equal(0, h.Actors(), "none left behind");
+        }
+        Run(file, v1, "unlucky", 2, "m2/0=14027", 1); // its data did not change
+    }
+
     private static void AVersionIsCheckedAgainstStorageBeforeItRuns()
     {
         var file = NewFile();
@@ -409,7 +509,7 @@ internal static class AttoDurableKeyedActorsChecks
         }
         Require(Check(v1) is { Ok: true, States: [], Messages: [] }, "nothing stored");
         var noBlocks = v2 with { UpgradesFrom = null };
-        var noMail = v1 with { ProtocolCanonical = v1.ProtocolCanonical.Replace("|on_message(int)", "|on_message()") };
+        var noMail = OtherMail(v1);
         using (var h = new Host(file)) {
             foreach (var key in new[] { "a", "b", "c" }) h.Table.Tell(key, "m1", 1);
             h.RunAll();
@@ -449,7 +549,7 @@ internal static class AttoDurableKeyedActorsChecks
     {
         var file = NewFile();
         using (var h = new Host(file)) { h.Table.Tell("k", "m1", 5); }
-        var noMail = Counter with { ProtocolCanonical = Counter.ProtocolCanonical.Replace("|on_message(int)", "|on_message()") };
+        var noMail = OtherMail(Counter);
         using (var h = new Host(file, noMail)) {
             h.Table.Resume("k", Resume.Retry);
             Require(h.RunAll().Failure?.Message.Contains("carries a value") == true, "stopped");
@@ -521,7 +621,8 @@ internal static class AttoDurableKeyedActorsChecks
     /// <summary>
     /// The owning process is killed at random moments. Afterwards every message
     /// was applied once, in order: the replies, without repeats, are the model's.
-    /// Every second restart switches to the other version, so some kills hit a conversion.
+    /// Restarts go through the old version, both at once and the new one, and
+    /// shards move all the time, so some kills hit a conversion.
     /// </summary>
     private static void KilledAtRandomMomentsNoMessageIsLostOrAppliedTwice(int kills, int seed)
     {
@@ -532,7 +633,7 @@ internal static class AttoDurableKeyedActorsChecks
         for (var run = 0; ; run++) {
             Require(run < kills + 1, "the child finishes, seed " + seed);
             var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardOutput = true };
-            foreach (var argument in new[] { ChildFlag, file, log, messages.ToString(), (run % 4 > 1).ToString() }) start.ArgumentList.Add(argument);
+            foreach (var argument in new[] { ChildFlag, file, log, messages.ToString(), new[] { "old", "both", "new", "both" }[run % 4] }) start.ArgumentList.Add(argument);
             using var child = Process.Start(start)!;
             if (killed < kills) {
                 Equal("ready", child.StandardOutput.ReadLine(), "child starts");
@@ -553,7 +654,7 @@ internal static class AttoDurableKeyedActorsChecks
     }
 
     /// <summary>The process that gets killed.</summary>
-    public static void Child(string file, string log, int messages, bool upgraded)
+    public static void Child(string file, string log, int messages, string versions)
     {
         // Both versions answer with what they share, so that the replies do not depend on the kills.
         static ActorCodeGenerationV1 Plain(ActorCodeGenerationV1 code, int total, int count) => code with {
@@ -566,13 +667,17 @@ internal static class AttoDurableKeyedActorsChecks
         var later = Plain(Counter_M2.Generation, 1, 2);
         using var writer = new StreamWriter(new FileStream(log, FileMode.Append, FileAccess.Write, FileShare.Read)) { AutoFlush = true };
         writer.Write("\n");
-        using var h = new Host(file, upgraded ? later : Plain(Counter, 0, 1), newer: later);
+        var earlier = Plain(Counter, 0, 1);
+        using var h = new Host(file, versions == "new" ? later : earlier, newer: later, codeOfB: versions == "old" ? earlier : later);
         h.OnOutput = (key, id) => writer.Write($"{key} {h.Out[^1].Output};\n");
         Console.WriteLine("ready");
+        if (versions == "new") h.Table.ConvertIdle(null, 8);
         foreach (var key in new[] { "x", "y" }) h.Table.Resume(key, Resume.Retry);
         for (var n = 1; n <= messages; n++) {
             foreach (var key in new[] { "x", "y" }) h.Table.Tell(key, "m" + n, n);
-            if (n % 3 == 0) h.RunAll();
+            if (n % 3 != 0) continue;
+            h.RunAll();
+            h.Table.Move(n % 4, h.Other(n % 4), h.Table.Placement(n % 4).Epoch);
         }
         h.RunAll();
     }
@@ -595,6 +700,8 @@ internal static class AttoDurableKeyedActorsChecks
             AFailureDuringTheConversionIsNotHalfDone();
             AVersionIsCheckedAgainstStorageBeforeItRuns();
             AMessageWithAValueIsNotRunWithoutIt();
+            AVersionIsTriedOnOneShardAndTakenBack();
+            KeysWithoutMessagesAreConverted();
             SavedStateIsTheSameAsJavas();
             NothingIsLostRepeatedOrReorderedWhileShardsMove();
             if (kills > 0) KilledAtRandomMomentsNoMessageIsLostOrAppliedTwice(kills, seed);

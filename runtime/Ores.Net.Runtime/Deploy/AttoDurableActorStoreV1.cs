@@ -51,6 +51,10 @@ public interface IAttoDurableActorStoreV1
     IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string tenant, string domain, string actorType);
     /// <summary>The unconsumed messages of one actor type, by first payload byte. Only reads.</summary>
     IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string tenant, string domain, string actorType);
+    /// <summary>Up to <paramref name="limit"/> keys after <paramref name="after"/>, in order, saved with another schema. Only reads.</summary>
+    IReadOnlyList<string> SavedByOthers(string tenant, string domain, string actorType, string schema, string after, int limit);
+    /// <summary>Replace the state by the same state in another schema, without consuming a message. Otherwise like Commit.</summary>
+    void Convert(AttoDurableAddressV1 address, long epoch, AttoDurableSnapshotV1 next, string convertedFrom);
 }
 
 /// <summary>
@@ -171,10 +175,7 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
         if (Inbox(a, 1) is not [var oldest] || oldest.Id != consumed)
             throw new InvalidOperationException("not the oldest pending delivery: " + consumed);
         Change($"UPDATE durable_inbox SET consumed=1, payload=x'' WHERE {Key} AND delivery_id=?5", At(a, consumed));
-        if (Change($"UPDATE durable_actors SET state_version=?5, state=?6, state_sha256=?7, code_generation=?8 "
-            + $"WHERE {Key} AND state_version=?5-1 AND code_generation=?9",
-            At(a, next.Version, Checked(next.State), Digest(next.State), next.Schema, convertedFrom ?? next.Schema)) != 1)
-            throw new InvalidOperationException("the saved state is not the one this turn began with");
+        Replace(a, next, convertedFrom ?? next.Schema);
         foreach (var output in outputs)
             Change(
                 "INSERT INTO durable_outbox (tenant,workflow,run,node,intent_id,idempotency_key,payload) "
@@ -209,6 +210,28 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
                 [tenant, domain, actorType], row => new AttoDurableWaitingMessagesV1(row.Int(0), row.Blob(1)));
     }
 
+    private void Replace(AttoDurableAddressV1 a, AttoDurableSnapshotV1 next, string savedSchema)
+    {
+        if (Change("UPDATE durable_actors SET state_version=?5, state=?6, state_sha256=?7, code_generation=?8 "
+            + $"WHERE {Key} AND state_version=?5-1 AND code_generation=?9",
+            At(a, next.Version, Checked(next.State), Digest(next.State), next.Schema, savedSchema)) != 1)
+            throw new InvalidOperationException("the saved state is not the one that was read");
+    }
+
+    public void Convert(AttoDurableAddressV1 a, long epoch, AttoDurableSnapshotV1 next, string convertedFrom) => Transaction(() => {
+        RequireOwner(a, epoch);
+        Replace(a, next, convertedFrom);
+        return true;
+    });
+
+    public IReadOnlyList<string> SavedByOthers(string tenant, string domain, string actorType, string schema, string after, int limit)
+    {
+        lock (_gate)
+            return Query("SELECT node FROM durable_actors WHERE tenant=?1 AND workflow=?2 AND run=?3 AND node>?4 "
+                + "AND code_generation<>?5 ORDER BY node LIMIT ?6",
+                [tenant, domain, actorType, after, schema, (long)limit], row => row.Text(0));
+    }
+
     private void RequireOwner(AttoDurableAddressV1 a, long epoch)
     {
         if (Query($"SELECT 1 FROM durable_actors WHERE {Key} AND epoch=?5 AND active=1", At(a, epoch), _ => true).Count != 1)
@@ -221,7 +244,7 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
     private static byte[] Checked(byte[] bytes) => bytes.Length <= MaxPayloadBytes ? bytes
         : throw new ArgumentException("durable actor payload exceeds 16 MiB");
 
-    private static string Digest(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+    private static string Digest(byte[] bytes) => System.Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     private T Transaction<T>(Func<T> operation)
     {
