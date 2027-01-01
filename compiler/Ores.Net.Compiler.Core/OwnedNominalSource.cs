@@ -471,8 +471,8 @@ public static partial class OresStructuredParser
             string name = QualifierOrName();
             if (!Take(".")) return currentScope.Canonical(name);
             if (!currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) ||
-                imported.Import.Kind != "module")
-                throw Error("IMPORT", "qualified nominal name requires a declared module import");
+                !imported.Import.Qualifies)
+                throw Error("IMPORT", "a qualified type needs an import of its module or namespace");
             return sourceByIdentity[imported.TargetIdentity].Canonical(Name());
         }
 
@@ -904,7 +904,7 @@ public static partial class OresStructuredParser
                 if (at > declaration.BodyStart && scope.Tokens[at - 1].Text == ".")
                 {
                     string receiver = at >= 2 ? scope.Tokens[at - 2].Text : "";
-                    if (scope.Imports.TryGetValue(receiver, out var imported) && imported.Import.Kind == "module")
+                    if (scope.Imports.TryGetValue(receiver, out var imported) && imported.Import.Qualifies)
                     {
                         SourceScope target = sourceByIdentity[imported.TargetIdentity];
                         if (functions.TryGetValue(target.Canonical(symbol), out Method? importedFunction))
@@ -1110,6 +1110,11 @@ public static partial class OresStructuredParser
                     {
                         if (target.ModuleName != exported || import.Package && !target.PublicModule)
                             throw Error("IMPORT", "import does not select the declared public module " + exported);
+                    }
+                    else if (import.Kind == "namespace")
+                    {
+                        if (target.ModuleName is { } inner)
+                            throw Error("IMPORT", $"{import.Specifier} declares module {inner}; write `import module {inner}`");
                     }
                     else if (import.Kind == "fnc")
                     {
@@ -3080,7 +3085,7 @@ public static partial class OresStructuredParser
                 }
                 SourceScope targetScope = sourceByIdentity[imported.TargetIdentity];
                 string member = imported.Import.ExportedName ?? imported.Import.Name;
-                if (imported.Import.Kind == "module")
+                if (imported.Import.Qualifies)
                 {
                     Expect(".");
                     member = Name();

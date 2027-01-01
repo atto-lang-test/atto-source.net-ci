@@ -10,6 +10,9 @@ internal sealed record SourceImport(string Kind, string Name, string Specifier, 
     string? ExportedName = null, bool Package = false)
 {
     internal string Binding => Name;
+
+    /// <summary>The name stands for a file, whose public declarations follow it: `name.member`.</summary>
+    internal bool Qualifies => Kind is "module" or "namespace";
 }
 internal sealed record StructuredLinkedUnit(StructuredProgram Program, string? ModuleName,
     IReadOnlyDictionary<string, StructuredFunction> Exports);

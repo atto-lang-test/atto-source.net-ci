@@ -1767,6 +1767,12 @@ public static partial class OresStructuredParser
                     _ = ContextualImportPath.Normalize(logical, currentNamespace);
                     throw Error("E_UNSUPPORTED: contextual import requires authenticated package-export graph");
                 }
+                if (allowNominalNamedNamespace && TryReadFileNamespace(offset) is { } view)
+                {
+                    if (imports.Count >= 64) throw Error("Import declaration budget exceeded");
+                    imports.Add(view);
+                    continue;
+                }
                 // Closed compiler-owned namespace-first aliases only. Emit the
                 // identical import record used by the existing authenticated
                 // Core wildcard lane, never a caller-supplied path.
@@ -1872,6 +1878,27 @@ public static partial class OresStructuredParser
             }
             RejectUnlinkedAliases();
             return imports.AsReadOnly();
+        }
+
+        // `import namespace x [as y] from "./x.atto"`. `ns` and no keyword mean the same
+        // (atto-spec language/static-imports-v2.md). Every other source keeps its own reader.
+        private SourceImport? TryReadFileNamespace(int offset)
+        {
+            string Text(int at) => at < tokens.Count ? tokens[at].Text : "";
+            int at = index, source;
+            if (Text(at) is "namespace" or "ns" && Text(at + 1) is not ("from" or "as")) at++;
+            else if (Text(at) is "fnc" or "module" or "*") return null;
+            source = Text(at + 1) == "as" ? at + 4 : at + 2;
+            string path = Text(source);
+            if (Text(source - 1) != "from" || path.Length < 4 || path[0] is not ('"' or '\'') || path[^1] != path[0] ||
+                path.Contains('\\') || !(path[1] == '+' || path[1] == '.' && (path.StartsWith(path[0] + "./") || path.StartsWith(path[0] + "../"))))
+                return null;
+            index = at;
+            string selected = Name(), alias = Take("as") ? Name() : selected;
+            UnsafeStdlibImportAdmission.RequireGuestSafe(path[1..^1]);
+            index = source + 1;
+            Expect(";");
+            return new SourceImport("namespace", alias, path[1..^1], offset, selected);
         }
 
         // A bounded declaration batch is normalized before any source module
