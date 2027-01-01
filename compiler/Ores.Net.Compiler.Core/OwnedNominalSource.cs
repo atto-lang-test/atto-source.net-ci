@@ -217,6 +217,8 @@ public static partial class OresStructuredParser
             internal bool Interface { get; } = interfaceType;
             internal bool ActorState { get; } = actorState;
             internal bool NativeState { get; init; }
+            /// <summary>What a migration block reads: the stored values of one version's fields.</summary>
+            internal bool StoredState { get; init; }
             internal List<Field> Fields { get; } = [];
             internal List<Method> Constructors { get; } = [];
             internal List<NominalType> Interfaces { get; } = [];
@@ -1276,6 +1278,7 @@ public static partial class OresStructuredParser
             }
             if (usesHttp) EmitActorBindings();
             Line(0, "}");
+            EmitMailVersions();
             EmitClasses();
             EmitFixedTuples();
             EmitSavedFrames();
@@ -1480,6 +1483,7 @@ public static partial class OresStructuredParser
         private void EmitClass(Class owner)
         {
             if (owner.NativeState) { EmitMailState(owner); return; }
+            if (owner.StoredState) { EmitStoredState(owner); return; }
             if (owner.Interface)
             {
                 string parents = owner.Interfaces.Count == 0 ? "" : " : " + string.Join(", ", owner.Interfaces.Select(TypeCode));
@@ -2581,7 +2585,7 @@ public static partial class OresStructuredParser
                 evaluatedEffects++;
                 return AtEarlyReturn() ? Postfix(EarlyReturn(awaited, effects)) : awaited;
             }
-            if (Take("!"))
+            if (Take("!") || Current.Text == "not" && Take("not"))
             {
                 Value operand = Prefix();
                 RequireType(operand, Bool);
@@ -2719,6 +2723,12 @@ public static partial class OresStructuredParser
                 return TaggedConstructor();
             if (Take("spawn")) return ReadLocalSpawn(awaitOperand);
             if (Take("match")) return ReadMatchExpression();
+            if (Take("if")) return ReadConditionalValue();
+            if (Current.Text is "ifnot" or "unless" && tokens[index + 1].Text is not ("." or "," or ")" or ";"))
+            {
+                index++;
+                return ReadConditionalValue(negated: true);
+            }
             if (Current.Text is "ActorTargets" or "ActorSlot" && TryReadTargetType(out NominalType targetType)) return TargetFactory(targetType);
             if (Take("emit"))
             {
