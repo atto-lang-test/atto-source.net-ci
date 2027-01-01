@@ -258,7 +258,7 @@ if (explicitLanguageVersion.HasValue &&
 
 // The bootstrap CLR capability is a deliberate compiler invocation grant,
 // not an authority inferred from host type names or environment variables.
-// It is valid only for scalar check/compile, never module/structured/facts paths.
+// Valid for scalar or explicit structured check/compile, never module/facts paths.
 bool mathI64Granted = args.Length >= 4 &&
     args[^2] == "--capability" && args[^1] == "interop.dotnet.math-i64";
 if (mathI64Granted) args = args[..^2];
@@ -337,7 +337,8 @@ bool nominalModuleCommand = args.Length >= 1 && args[0] == "emit-owned-nominal-m
 bool moduleCommand = args.Length >= 1 && args[0] is "check-modules" or "compile-modules" or "emit-owned-nominal-modules-csharp" or "check-owned-nominal-modules";
 if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValue ||
         (!validCheck && !validCompile) || !string.Equals(Path.GetExtension(args[1]), ".atto", StringComparison.OrdinalIgnoreCase))) ||
-    (mathI64Granted && !validCheck && !validCompile) ||
+    (mathI64Granted && !validCheck && !validCompile && !validStructuredCheck &&
+        !(validStructuredCompile && args[0] == "compile-structured")) ||
     (!validEmitActorImage && !validEmitActorGeneration && !validScalarClassCompile && !validOwnedUnwind && !validCheck && !validAsyncRun && !validEnumCheck && !validEnumCompile && !validDeclaredReceiveSyntax && !validCompile && !validStrictCompile && !validStructuredCheck && !validStructuredCompile &&
      !validStaticFacts && !validTaskCheck && !validTaskCompile && !validChannelTaskCheck && !validChannelTaskCompile &&
      !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !validActorUpgradeCheck && !moduleCommand))
@@ -777,7 +778,7 @@ try
         ? OresParser.TryLowerVerifiedRefinementModule(source) : null;
     var verifiedCfg = verifiedRefinement ??
         (validStructuredCheck || validStructuredCompile
-            ? (args[0] == "compile-projected-wrapper-v1" ? OresStructuredCfgLowering.LowerProjectedWrapperModule(source).Module : OresStructuredCfgLowering.LowerModule(source))
+            ? (args[0] == "compile-projected-wrapper-v1" ? OresStructuredCfgLowering.LowerProjectedWrapperModule(source).Module : OresStructuredCfgLowering.LowerModule(source, dotnetPolicy))
             : normalStructuredEntry ? OresStructuredCfgLowering.TryLowerProductionModule(source, deferredStdoutGranted) : null);
     if (verifiedCfg is not null)
     {

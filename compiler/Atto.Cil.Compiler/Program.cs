@@ -3619,11 +3619,12 @@ internal static class Program
             Console.Error.WriteLine("usage: atto-cil input.atto output.dll [--allow-stdio] | atto-cil --typed-scalar-v1 input.atto output.dll");
             return 64;
         }
+        string source = "";
         try
         {
             if (new FileInfo(args[0]).Length > 65536)
                 throw new CompilerError("E_LIMIT", "64 KiB source limit");
-            string source = File.ReadAllText(args[0], new UTF8Encoding(false, true));
+            source = File.ReadAllText(args[0], new UTF8Encoding(false, true));
             // Actor state attachments have a checked target grammar but no
             // verified CIL state layout, startup guard or actor mailbox ABI.
             // Refuse before any generated guest bytes are written.
@@ -3638,7 +3639,12 @@ internal static class Program
             Console.WriteLine($"ATTO_DIRECT_CIL_PASS functions={fns.Count}");
             return 0;
         }
-        catch (CompilerError e) { Console.Error.WriteLine($"{e.Code}: {e.Message}"); return 2; }
+        catch (CompilerError refusal)
+        {
+            var e = UnsupportedFeature.Explain(refusal, source);
+            Console.Error.WriteLine($"{e.Code}: {e.Message}");
+            return 2;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException)
         { Console.Error.WriteLine($"E_IO: {e.Message}"); return 3; }
     }
