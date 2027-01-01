@@ -1,12 +1,19 @@
 using Ores.Net.Compiler;
 
-/// <summary>Error classes, `T: Eq`, and type arguments that a call leaves out.</summary>
+/// <summary>Error classes and catch clauses, `T: Eq`, and type arguments that a call leaves out.</summary>
 internal static class OwnedNominalErrorClassTests
 {
     private const string Errors = """
         define class NotFound extends Error as
         end
         define class NoUser extends NotFound as
+        end
+        define class Status extends Error as
+          pub val int status;
+          val bool retry = true;
+        end
+        define class Http extends Status as
+          pub val String url;
         end
         define class Box<T> as
           pub val T value;
@@ -47,15 +54,42 @@ internal static class OwnedNominalErrorClassTests
     internal static void Run()
     {
         // An error class is an Error with its own name.
-        Has("throw! new NotFound(\"gone\");", "GuestResults.CreateError(\"gone\", \"NotFound\")");
-        Has("let NoUser e = new NoUser(\"who\"); let Error base = take! e; return base.message.length + base.name.length;", "\"NoUser\"");
+        Has("throw! new NotFound(\"gone\");", "new Error_u0_NotFound(\"gone\")");
+        Has("let NoUser e = new NoUser(\"who\"); let Error base = take! e; return base.message.length + base.name.length;", "class Error_u0_NoUser : Error_u0_NotFound", "\"NoUser\"");
         Has("let NoUser e = new NoUser(\"who\"); let NotFound base = take! e; return 0;");
         Reject("let NotFound e = new Error(\"x\"); return 0;", "TYPE");
         Reject("let NoUser e = new NotFound(\"x\"); return 0;", "TYPE");
         Reject("throw! new Box<int>(1);", "TYPE");
         RejectSource("define class Plain as end define class Odd extends Plain as end " + Entry("return 0;"), "CLASS");
         RejectSource("define class A extends B as end define class B extends A as end " + Entry("return 0;"), "CLASS");
-        RejectSource("define class More extends Error as pub val int code; end " + Entry("return 0;"), "CLASS");
+
+        // Fields: the message first, then what has no default, inherited ones first.
+        Has("throw! new NotFound();", "new Error_u0_NotFound(\"\")");
+        Has("let Http e = new Http(\"m\", 404, \"/a\"); return e.status + e.url.length + (e.retry ? 1 : 0);",
+            "new Error_u0_Http(\"m\", 404L, \"/a\")", "Field_status", "Field_url");
+        Reject("throw! new Http(\"m\", 404);", "CALL");
+        Reject("throw! new Status();", "CALL");
+        Reject("throw! new Status(404, \"m\");", "TYPE");
+        Reject("let Error e = new Status(\"m\", 1); return e.status;", "TYPE");
+        foreach (var (member, code) in new[]
+        {
+            ("pub val String message;", "DUPLICATE"), ("pub val int a; pub val int a;", "DUPLICATE"),
+            ("pub let int a;", "CLASS"), ("pub val Array<int> a;", "CLASS"), ("pub get(): int { return 1; }", "CLASS"),
+        })
+            RejectSource($"define class More extends Error as {member} end " + Entry("return 0;"), code);
+        RejectSource("define class A extends Error as val int n; end define class B extends A as val int n; end " + Entry("return 0;"), "DUPLICATE");
+
+        // Clauses are tried in order, and the error is a value of the type that its clause names.
+        Has("try { return one(); } catch (Status e) { return e.status; } catch (Error e) { return e.message.length; }",
+            "is Ores.Net.Runtime.GuestThrowSignal { Error: Error_u0_Status })", "GuestThrowSignal or OverflowException or DivideByZeroException)");
+        Has("try { return one(); } catch { return 2; }");
+        Has("try { return one(); } catch (Http e) { throw! e; }", "throw Ores.Net.Runtime.GuestResults.Throw(");
+        Reject("try { return one(); } catch (e) { return 2; } catch (Status s) { return 3; }", "CATCH");
+        Reject("try { return one(); } catch (Box<int> e) { return 2; }", "CATCH");
+        Reject("try { return one(); } catch (Error e) { return e.status; }", "TYPE");
+        Reject("try { return one(); } catch (Error e) { let Error a = take! e; return e.message.length; }", "MOVED");
+        // What one clause consumes is gone after the statement.
+        Reject("let Array<int> a = new Array<int>(); let int n = 0; try { n = one(); } catch (Status e) { n = keep(take! a); } catch { n = 1; } return a.size;", "MOVED");
         RejectSource("define class Twice extends Error as end define class Twice as end " + Entry("return 0;"), "DUPLICATE");
 
         // T: Eq is checked at each use.
