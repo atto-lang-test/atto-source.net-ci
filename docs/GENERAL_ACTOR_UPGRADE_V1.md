@@ -205,10 +205,9 @@ carts, and the same ones in every process. `--key-argument 1` is the first
 argument of `init`, an `int` or a `String`. Any other answers `INVALID_ARGUMENT`.
 The value is the one the actor was first started with. A reserved actor belongs
 to nobody until it is spawned; before that it changes only at 100 percent. The
-keys are those of atto-common-source, `contracts/v1/hot-deploy`, so LLVM programs
-choose the same customers for a version with the same SHA-256.
+keys are those of atto-common-source, `contracts/v1/hot-deploy`.
 
-### Limits of the time and of access
+### Time and access
 
 `Drain` is the time one actor gets to finish its suspended receives and old
 mail, 30 seconds by default. `Add` offers actors of another kind on the same
