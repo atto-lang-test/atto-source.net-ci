@@ -29,7 +29,7 @@ public sealed class SourceHttpEnvironment
     private readonly object _inputGate = new();
     private SourceLineInput? _stdin;
     private readonly List<IDisposable> _processResources = [];
-    private readonly Dictionary<(long Site, long Task), SourceSelectPlan> _staticSelections = [];
+    private readonly Dictionary<(long Site, long Task), SourceSelectCursor> _staticSelections = [];
     private readonly List<SourceLocalActorRef> _localActors = [];
     private readonly List<SourceStageActorRef> _stageActors = [];
     private readonly List<SourceMailActorRef> _mailActors = [];
@@ -492,16 +492,14 @@ public sealed class SourceHttpEnvironment
     private static SourceSelectPlan StaticSelection(long site, SourceSelectCase[] cases)
     {
         SourceHttpEnvironment environment = CurrentProcess();
+        // Only whose turn it is outlives one run of the select. Its endpoints can be
+        // others the next time, as in a function that is called for several channels.
         lock (environment._staticSelections)
         {
             var key = (site, TaskIdentity.Value);
-            if (!environment._staticSelections.TryGetValue(key, out SourceSelectPlan? plan))
-            {
-                plan = CreateSelectPlan(cases);
-                environment._staticSelections.Add(key, plan);
-            }
-            else if (!plan.Matches(cases)) throw new InvalidOperationException("Static selection endpoint identity changed");
-            return plan;
+            if (!environment._staticSelections.TryGetValue(key, out SourceSelectCursor? cursor))
+                environment._staticSelections.Add(key, cursor = new SourceSelectCursor());
+            return SourceSelectPlan.ForOneRun(cases, cursor);
         }
     }
 

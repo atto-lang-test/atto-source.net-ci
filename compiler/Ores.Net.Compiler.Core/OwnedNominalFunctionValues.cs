@@ -281,7 +281,9 @@ public static partial class OresStructuredParser
             if (type.Copy || type.Void || type.Function || type == BytesType || type == ErrorValue || type.Inverted) return true;
             seen ??= [];
             if (!seen.Add(type)) return true;
-            if (type.Shared || type.Array || type.Option) return StaysInManagedMemory(type.Argument!, seen);
+            // The scope of a task ends the task, not its Future.
+            if (type.Shared || type.Array || type.Option || type.Name == "Future" && !type.Argument!.Void) return StaysInManagedMemory(type.Argument!, seen);
+            if (type.Product) return type.Elements.All(element => StaysInManagedMemory(element, seen));
             if (type.Result) return StaysInManagedMemory(type.Argument!, seen) && StaysInManagedMemory(type.Error!, seen);
             return classes.TryGetValue(type.Name, out Class? declaration) && !declaration.ActorState && (declaration.Interface
                 ? classes.Values.Where(owner => !owner.Interface && Implements(new NominalType(owner.Name), type)).ToArray()
@@ -330,6 +332,8 @@ public static partial class OresStructuredParser
             Binding? priorSelf = selfBinding;
             StringBuilder priorOutput = output;
             int priorCapture = taskCaptureScope, priorFloor = loopBreakFloor;
+            bool priorFinally = inFinally;
+            inFinally = false;
             var priorStatement = (conditionalDepth, hoistedEffects, statementIndentation, statementStart);
             // The body runs later, so the loans around the lambda do not stop it from
             // waiting, and its waits do not end them. They still decide what it may use.
@@ -390,7 +394,7 @@ public static partial class OresStructuredParser
                     Expect("}");
                     result = method.Result == UnknownType ? Void : method.Result;
                     if (!returns && !result.Void) throw Error("RETURN", "the lambda can end without returning a value");
-                    code = "{\n" + (suspends && startsTasks && !ContainsFuture(result)
+                    code = "{\n" + (suspends && startsTasks && !ContainsFuture(result) && !frame.Objects.Any(kept => ContainsFuture(kept.Original.Type))
                         ? "await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();\n" : "") + output + "}";
                 }
                 else
@@ -408,6 +412,7 @@ public static partial class OresStructuredParser
                 output = priorOutput;
                 taskCaptureScope = priorCapture;
                 loopBreakFloor = priorFloor;
+                inFinally = priorFinally;
                 (conditionalDepth, hoistedEffects, statementIndentation, statementStart) = priorStatement;
                 if (frame is not null) lambdas.Remove(frame);
                 hiddenLoans = priorHidden;
@@ -418,6 +423,8 @@ public static partial class OresStructuredParser
                 }
             }
             NominalType function = FunctionType(result, types, suspends);
+            if (suspends && typeArguments is not null && types.Append(result).FirstOrDefault(type => !type.Void && !IsSendable(type)) is { } unsafeType)
+                throw Error("GENERIC", $"E_GENERIC_BOUND: a generic lambda that may wait needs Sendable values, and {DescribeType(unsafeType)} is not");
             code = $"(({FunctionTypeCode(function)})({(suspends ? "async " : "")}({string.Join(", ", binders)}) => {code}))";
             foreach (Binding taken in frame.Taken)
             {

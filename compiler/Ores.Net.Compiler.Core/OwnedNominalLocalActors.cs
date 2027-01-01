@@ -36,6 +36,12 @@ public static partial class OresStructuredParser
             return visited.Add(type.Name) && declaration.Fields.Any(field => ContainsFuture(field.Type, visited));
         }
 
+        // A function that returns a Future, or can store one in an object of its caller,
+        // leaves its tasks to the scope of its caller. Its own scope would cancel them.
+        private bool HandsOutFutures(Method declaration) => ContainsFuture(declaration.Result) ||
+            declaration is { MutableReceiver: true, Owner: { } owner } && ContainsFuture(new NominalType(owner)) ||
+            declaration.Parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow && ContainsFuture(parameter.Type));
+
         // A task used as a Future gives up its handle and keeps its result and `cancel()`.
         private Value TaskReceipt(Value value, NominalType type) =>
             value.Mode == Access.Owned && value.Type.Name == "TaskFuture" && type.Name == "Future" && type.Argument == value.Type.Argument
@@ -532,6 +538,8 @@ public static partial class OresStructuredParser
             var ownedCaptures = new List<(Binding Original, Binding Child)>();
             int priorLoopFloor = loopBreakFloor;
             loopBreakFloor = loops.Count;
+            bool priorFinally = inFinally;
+            inFinally = false;
             output = new StringBuilder();
             taskCaptureScope = scopes.Count;
             parentTaskCaptureScope = priorCapture;
@@ -563,6 +571,7 @@ public static partial class OresStructuredParser
                 LeaveScope(); borrowObserver?.LeaveChild(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
                 parentTaskCaptureScope = priorParentCapture; taskOwnedCaptures = priorOwnedCaptures;
                 loopBreakFloor = priorLoopFloor;
+                inFinally = priorFinally;
             }
             string discardArgument = discard ? ", discard: true" : "";
             // The handle of a task without a value carries an unused `true`.

@@ -12,6 +12,7 @@ public static partial class OresStructuredParser
         private static readonly NominalType SendAckType = new("$SendAck");
         private static readonly NominalType SendErrorType = new("$SendError");
         private readonly HashSet<string> mailActorKeys = new(StringComparer.Ordinal);
+        private bool HasActors => localActors.Count != 0 || httpActors.Count != 0 || mailActorKeys.Count != 0;
         private readonly Dictionary<string, (SourceScope Scope, int At)> forwardActors = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Dictionary<string, Method>> mailHelpers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Class> attachedStates = new(StringComparer.Ordinal);

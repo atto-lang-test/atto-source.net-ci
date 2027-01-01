@@ -209,6 +209,18 @@ public static partial class OresStructuredParser
             internal bool Inverted => Name == "InvertedArray" && Argument is not null;
             internal bool Row => Name.StartsWith(RowPrefix, StringComparison.Ordinal);
             internal bool Tuple => Name == "Tuple" && Argument is not null && Arity > 0;
+            internal bool Product => Name == ProductName && Argument is not null && Arity > 0;
+            internal bool IsTuple => Tuple || Product;
+            internal IEnumerable<NominalType> Elements
+            {
+                get
+                {
+                    if (Tuple) for (int at = 0; at < Arity; at++) yield return Argument!;
+                    if (!Product) yield break;
+                    yield return Argument!;
+                    for (NominalType? rest = Error; rest is not null; rest = rest.Error) yield return rest.Argument!;
+                }
+            }
             internal bool Option => Name == "Option" && Argument is not null;
             internal bool Result => Name == "Result" && Argument is not null && Error is not null;
             internal bool Future => Name is "Future" or "TaskFuture" && Argument is not null;
@@ -221,7 +233,8 @@ public static partial class OresStructuredParser
             internal bool Suspends => Function && Arity == 1;
             internal bool Scalar => Argument is null && Name is "int" or "bool" or "String";
             internal bool Void => Name == "void" && Argument is null;
-            internal bool Copy => Scalar || ActorReference || Enum || EnumCase || Targets || Name == "DeliveryReport" || Channel || Tuple && Argument!.Scalar;
+            internal bool Copy => Scalar || ActorReference || Enum || EnumCase || Targets || Name == "DeliveryReport" || Channel || Tuple && Argument!.Scalar ||
+                Product && Elements.All(element => element.Copy);
             internal bool Owned => !Copy && !Void;
         }
 
@@ -334,6 +347,7 @@ public static partial class OresStructuredParser
         private readonly List<LoopFlow> loops = [];
         private readonly List<Dictionary<Binding, BindingLiveness>> exceptionalFlows = [];
         private int loopBreakFloor;
+        private bool inFinally;
         private NominalType? expectedExpression;
         private Binding? selfBinding;
         private readonly HashSet<string> initializedFields = new(StringComparer.Ordinal);
@@ -427,18 +441,10 @@ public static partial class OresStructuredParser
             if (TryReadAlias(out NominalType named)) return named;
             if (Take("("))
             {
-                NominalType element = ReadType();
-                if (!element.Scalar) throw Error("TYPE", "fixed homogeneous tuple requires Copy scalar elements");
-                int arity = 1;
-                while (Take(","))
-                {
-                    if (++arity > 64 || ReadType() != element)
-                        throw Error("TYPE", "fixed homogeneous tuple has inconsistent elements or exceeds arity quota");
-                }
+                var elements = new List<NominalType>();
+                do { elements.Add(ReadType()); } while (Take(","));
                 Expect(")");
-                if (arity < 2) throw Error("TYPE", "tuple type requires at least two elements");
-                fixedTupleArities.Add(arity);
-                return new NominalType("Tuple", element, Arity: arity);
+                return ProductType(elements);
             }
             if (Take("int")) return Int;
             if (Take("bool")) return Bool;
@@ -563,6 +569,7 @@ public static partial class OresStructuredParser
             { Inverted: true } => StoreIdentifier(type.Argument!.Name),
             { Name: "Tuple", Argument: { } element, Arity: > 0 } =>
                 $"GuestTuple{type.Arity}<{TypeCode(element)}>",
+            { Product: true } => ProductTypeCode(type, TypeCode),
             { Name: "Option", Argument: { } element } => $"GuestOption<{TypeCode(element)}>",
             { Name: "Result", Argument: { } success, Error: { } failure } =>
                 $"GuestResult<{(success.Void ? "GuestUnit" : TypeCode(success))}, {TypeCode(failure)}>",
@@ -591,6 +598,11 @@ public static partial class OresStructuredParser
             {
                 ValidateType(type.Argument!, allowVoid: true);
                 foreach (NominalType parameter in ParameterTypes(type)) ValidateType(parameter);
+                return;
+            }
+            if (type.Product)
+            {
+                foreach (NominalType element in type.Elements) ValidateType(element);
                 return;
             }
             if (type.Argument is { Function: true } && !type.Option && !type.Result && !type.Array)
@@ -1480,6 +1492,7 @@ public static partial class OresStructuredParser
             EmitMailVersions();
             EmitInstances(emittedFunctions, EmitClasses);
             EmitFixedTuples();
+            EmitProducts();
             EmitSavedFrames();
             EmitInterfaceCells();
         }
@@ -1873,8 +1886,7 @@ public static partial class OresStructuredParser
             if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
                 throw Error("RETURN", "callable requires its declared terminal return");
             Line(1, "}");
-            // A function that returns a Future leaves its tasks to its caller.
-            if (startsTasks && declaration.Suspend && declaration.ActorKey is null && !ContainsFuture(declaration.Result))
+            if (startsTasks && declaration.Suspend && declaration.ActorKey is null && !HandsOutFutures(declaration))
                 output.Insert(scopeOutput, "        await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();" + Environment.NewLine);
             CompleteSavedAwaits(bodyOutput);
             if (!returns) borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
@@ -2154,6 +2166,7 @@ public static partial class OresStructuredParser
                         returns = true;
                         continue;
                     }
+                    if (inFinally) throw Error("FINALLY", "finally cannot return: the function may already be returning a value or failing");
                     if (method!.Constructor) RequireCompleteConstructor();
                     RequireLocalActorInitialization();
                     if (method.Result == UnknownType && Current.Text == ";") InferResult(Void);
@@ -3043,11 +3056,11 @@ public static partial class OresStructuredParser
                 borrowObserver?.Unavailable("aggregate or hosted operation requires its complete checked ownership graph");
             if (Take("("))
             {
+                if (AtTupleElements()) return TupleConstructor();
                 // Only grouping preserves the direct await operand. Argument, trap,
                 // selection and other nested expressions check their own use.
                 Value result = Expression(expected: expectedExpression, argumentMode: argumentMode,
                     awaitOperand: awaitOperand);
-                if (Take(",")) return TupleConstructor(result);
                 Expect(")");
                 return result with { Code = "(" + result.Code + ")" };
             }
@@ -3101,13 +3114,14 @@ public static partial class OresStructuredParser
             if (Take("network")) return NetworkOperation();
             if (Take("Tuple"))
             {
-                Expect("."); Expect("of");
+                Expect("."); Expect("of"); Expect("(");
                 return TupleConstructor();
             }
             if (Current.Text == "tuple" && !currentScope.Imports.ContainsKey("tuple") &&
                 !functions.ContainsKey(currentScope.Canonical("tuple")))
             {
                 index++;
+                Expect("(");
                 return TupleConstructor();
             }
             if (Current.Text == "[" || Take("Array"))
@@ -3372,30 +3386,6 @@ public static partial class OresStructuredParser
             if (target is null || !target.Public && !MayUsePrivate(owner))
                 throw Error("VISIBILITY", "no visible static method " + member);
             return Call(target, TypeIdentifier(owner.Name) + ".", null);
-        }
-
-        // `Tuple.of(a, b)`, or `(a, b)` after its first element and comma.
-        private Value TupleConstructor(Value? read = null)
-        {
-            bool first = read is not null;
-            if (!first) Expect("(");
-            var elements = new List<string>();
-            NominalType? elementType = null;
-            do
-            {
-                if (elements.Count == 64) throw Error("LIMIT", "fixed tuple arity budget");
-                Value element = read ?? Expression(expected: elementType);
-                read = null;
-                if (!element.Type.Scalar)
-                    throw Error("TYPE", "fixed homogeneous tuple supports Copy scalar elements");
-                elementType ??= element.Type;
-                RequireType(element, elementType);
-                elements.Add(element.Code);
-            } while (elements.Count == 1 && first || Take(","));
-            Expect(")");
-            var type = new NominalType("Tuple", elementType, Arity: elements.Count);
-            fixedTupleArities.Add(elements.Count);
-            return new Value(type, Access.Value, $"new {TypeCode(type)}({string.Join(", ", elements)})");
         }
 
         private Value TaggedConstructor()
@@ -3725,6 +3715,7 @@ public static partial class OresStructuredParser
                 observer.Unavailable("call graph outside the reported synchronous or owned-suspending scalar result profile");
             if (target.Routine && !method!.Routine)
                 throw Error("EFFECT", "fnc cannot call a blocking routine");
+            if (target.Suspend && target.Owner is not null) RequireSendableArguments(target);
             List<string>? stageArguments = InStageActor && target.Suspend ? [] : null;
             bool parking = parksForOutput.Contains(target);
             CallLabelKind labels = target.ActorKey is not null || target.Suspend || target.Routine || parking
@@ -4029,7 +4020,8 @@ public static partial class OresStructuredParser
             return close + 1 < tokens.Count && tokens[close + 1].Text == "=" && tokens[close + 2].Text != ">";
         }
 
-        private static string DescribeType(NominalType type) => type.Function ? DescribeFunctionType(type) : type.Argument is not { } argument ? type.Name :
+        private static string DescribeType(NominalType type) => type.Function ? DescribeFunctionType(type) :
+            type.Product ? $"({string.Join(", ", type.Elements.Select(DescribeType))})" : type.Argument is not { } argument ? type.Name :
             type.Error is { } error ? $"{type.Name}<{DescribeType(argument)}, {DescribeType(error)}>" :
             $"{type.Name}<{DescribeType(argument)}>";
 
