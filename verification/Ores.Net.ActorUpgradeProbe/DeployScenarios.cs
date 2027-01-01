@@ -29,16 +29,32 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
     private static readonly string? Command = Environment.GetEnvironmentVariable("ATTO_DEPLOY") is { Length: > 0 } path ? path : null;
     private int _jobs;
 
-    /// <summary>Runs the real command for services in this directory, if there is one.</summary>
-    internal static Func<string, string[], Task>? Found => Command is null ? null : async (directory, arguments) =>
+    internal static bool HasCommand => Command is not null;
+
+    private static async Task<(int Code, string Text)> Run(string[] arguments, string? directory = null)
     {
-        var start = new ProcessStartInfo(Command, arguments) { RedirectStandardOutput = true, RedirectStandardError = true };
-        start.Environment["ATTO_DEPLOY_DIR"] = directory;
+        var start = new ProcessStartInfo(Command!, arguments) { RedirectStandardOutput = true, RedirectStandardError = true };
+        if (directory is not null) start.Environment["ATTO_DEPLOY_DIR"] = directory;
         using Process run = Process.Start(start)!;
         Task<string> output = run.StandardOutput.ReadToEndAsync(), errors = run.StandardError.ReadToEndAsync();
         await run.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
-        Scenarios.Same(run.ExitCode, 0, $"{string.Join(' ', arguments)}\n{await output}{await errors}\nexit status");
+        return (run.ExitCode, await output + await errors);
+    }
+
+    /// <summary>Runs the real command for services in this directory, if there is one.</summary>
+    internal static Func<string, string[], Task>? Found => Command is null ? null : async (directory, arguments) =>
+    {
+        var (code, text) = await Run(arguments, directory);
+        Scenarios.Same(code, 0, $"{string.Join(' ', arguments)}\n{text}\nexit status");
     };
+
+    /// <summary>One real command for the workers of several processes, and what it printed.</summary>
+    internal static async Task<string> Together(int code, IEnumerable<Operator> processes, string verb, params string[] options)
+    {
+        var (actual, text) = await Run([verb, .. processes.SelectMany(each => new[] { "--socket", each.Socket }), "--cohort", "Worker", .. options]);
+        Scenarios.Same(actual, code, $"{verb} {string.Join(' ', options)}\n{text}\nexit status");
+        return text;
+    }
     internal App App => app;
     internal string Socket => socket;
     internal static string Digest(string path) => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
@@ -109,14 +125,7 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
     {
         int actual;
         string text = "";
-        if (Command is not null)
-        {
-            var start = new ProcessStartInfo(Command, [verb, "--socket", socket, "--cohort", cohort, .. options]) { RedirectStandardOutput = true, RedirectStandardError = true };
-            using Process run = Process.Start(start)!;
-            Task<string> output = run.StandardOutput.ReadToEndAsync(), errors = run.StandardError.ReadToEndAsync();
-            await run.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
-            (actual, text) = (run.ExitCode, await output + await errors);
-        }
+        if (Command is not null) (actual, text) = await Run([verb, "--socket", socket, "--cohort", cohort, .. options]);
         else (actual, text) = await Speak(verb, cohort, options);
         Scenarios.Same(actual, code, $"{verb} {cohort} {string.Join(' ', options)}\n{text}\n{string.Join('\n', app.Errors)}\nexit status");
     }
@@ -321,8 +330,73 @@ internal static class DeployScenarios
         await other.App.Finish();
     }
 
+    /// <summary>One canary in three processes, and one of them is killed in the middle of a step and starts again.
+    /// The new version goes back everywhere, and all three run the promoted one. The next try succeeds.</summary>
+    private static async Task RestartInCanary(Operator other)
+    {
+        const int dies = 2;
+        string second = other.Digests("crew-v2"), third = other.Digests("crew-v3");
+        string[] stores = [.. Enumerable.Range(0, 3).Select(_ => Directory.CreateTempSubdirectory("atto-store-").FullName)];
+        var apps = new List<Operator>();
+        async Task Restart()
+        {
+            string socket = apps[dies].Socket;
+            await apps[dies].App.Kill();
+            await apps[dies].App.DisposeAsync();
+            apps[dies] = new Operator(await App.StartAsync(other.Image("crew"), socket, 30000, stores[dies], 50), socket, other.Image);
+        }
+        async Task Everywhere(string version, string digest, string what)
+        {
+            foreach (Operator app in apps)
+            {
+                Same(await app.Work(), All(version), what);
+                Same(Show(await app.Inspect(), "stable", "candidate", "candidate_bps", "after_restart"), $"{digest} none 0 {digest}", what);
+            }
+        }
+        Task<string> Stage(string name) => Operator.Together(0, apps, "stage", "--image", other.Image(name), "--sha256", other.Digests(name));
+        try
+        {
+            foreach (string store in stores) apps.Add(await Operator.StartAsync("crew", other.Image, store: store, confirm: 50));
+            await Stage("crew-v2");
+            await Operator.Together(0, apps, "traffic", "--percent", "100");
+            await Operator.Together(0, apps, "promote");
+            await Everywhere("v2", second, "promoted");
+
+            await Stage("crew-v3");
+            Task<string> ended = Operator.Together(1, apps, "canary", Quick);
+            // Two of them pass the first step. The third gets no mail, so nobody goes on.
+            foreach (Operator app in apps)
+                await app.Until("the canary has not started", async () => ended.IsCompleted || (await app.Inspect()).GetValueOrDefault("canary") == "running");
+            foreach (Operator app in apps.Where((_, i) => i != dies))
+                await app.Until("the step does not pass", async () => { await app.Work(); return ended.IsCompleted || (await app.Inspect()).GetValueOrDefault("canary_waiting") == "1"; });
+            Same(Show(await apps[dies].Inspect(), "canary", "canary_step", "canary_waiting"), "running 1/2 0", "before it dies");
+            Same(ended.IsCompleted, false, "the command waits");
+            await Restart();
+            string text = await ended;
+            Same(text.Contains("taking the new version back everywhere", StringComparison.Ordinal), true, text);
+            Same(Regex.Count(text, "^outcome\trolled-back$", RegexOptions.Multiline), 2, text);
+            await Everywhere("v2", second, "after the crash");
+
+            await Stage("crew-v3");
+            ended = Operator.Together(0, apps, "canary", Quick);
+            while (!ended.IsCompleted) foreach (Operator app in apps) await app.Work();
+            Same(Regex.Count(await ended, "^outcome\tpromoted$", RegexOptions.Multiline), 3, await ended);
+            await Everywhere("v3", third, "the next try");
+            await Restart();
+            await Everywhere("v3", third, "a crash after the promotion");
+            foreach (Operator app in apps) await app.App.Finish();
+            await other.App.Finish();
+        }
+        finally
+        {
+            foreach (Operator app in apps) await app.DisposeAsync();
+            foreach (string store in stores) Directory.Delete(store, recursive: true);
+        }
+    }
+
     internal static readonly (string Name, string Program, int Drain, Func<Operator, Task> Run)[] Each =
     [
+        .. Operator.HasCommand ? new (string, string, int, Func<Operator, Task>)[] { ("a process that restarts in the middle of a canary takes the version back from all", "crew", 30000, RestartInCanary) } : [],
         .. Crash is null ? [] : new (string, string, int, Func<Operator, Task>)[] { ("no crash while the store is written loses a version", "crew", 30000, other => Crashes(other, Crash)) },
         ("promoted versions survive a restart", "crew", 30000, other => WithStore(async (store, start) =>
         {
