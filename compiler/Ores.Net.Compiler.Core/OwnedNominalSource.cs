@@ -102,6 +102,8 @@ public static partial class OresStructuredParser
                     while (all[header].Text is not (";" or "")) header++;
                     if (all[header].Text.Length != 0) header++;
                 }
+                all = JoinModulePaths(all, header, unit.Imports.Where(import => import.Import.Kind == "module")
+                    .Select(import => import.Import.Binding), plainNames: false);
                 var modules = new List<(string Name, int Start, int End)>();
                 int at = header;
                 while (unit.Entry && ModuleEnd(all, at, out string name) is int end)
@@ -138,7 +140,7 @@ public static partial class OresStructuredParser
             return scopes.ToArray();
         }
 
-        // The index after a module's own `end`, when a module starts here. Bodies in
+        // The index after a module's own closer, when a module starts here. Bodies in
         // braces are skipped, so only `as` and `end` of declarations are counted.
         private static int? ModuleEnd(List<Token> all, int at, out string name)
         {
@@ -146,16 +148,18 @@ public static partial class OresStructuredParser
             if (all[at].Text != "define") return null;
             at++;
             if (all[at].Text == "pub") at++;
-            if (all[at].Text != "module" || all[at + 1].Text.Length == 0 || all[at + 2].Text != "as") return null;
+            if (all[at].Text != "module" || all[at + 1].Text.Length == 0 || all[at + 2].Text is not ("as" or "{")) return null;
             name = all[at + 1].Text;
+            bool braced = all[at + 2].Text == "{";
             int open = 1, braces = 0;
             for (at += 3; all[at].Text.Length != 0; at++)
                 switch (all[at].Text)
                 {
                     case "{": braces++; break;
+                    case "}" when braced && braces == 0: return at + 1;
                     case "}": braces--; break;
                     case "as" when braces == 0: open++; break;
-                    case "end" when braces == 0:
+                    case "end" when braces == 0 && !braced:
                         if (--open == 0) return at + 1;
                         break;
                 }
@@ -306,6 +310,26 @@ public static partial class OresStructuredParser
             if (!Take(text)) throw Error("SYNTAX", $"expected '{text}', found '{Current.Text}'");
         }
 
+        // A whole path is one token by now (JoinModulePaths). Each component has
+        // to be a name on its own.
+        private string ModuleName()
+        {
+            Token path = Current;
+            foreach (string component in path.Text.Split('.'))
+            {
+                tokens[index] = path with { Text = component };
+                Name();
+                index--;
+            }
+            tokens[index] = path;
+            index++;
+            return path.Text;
+        }
+
+        // Known module paths qualify names like any other module name.
+        private string QualifierOrName() =>
+            Current.Text.Contains('.') && currentScope.Imports.ContainsKey(Current.Text) ? tokens[index++].Text : Name();
+
         private string Name()
         {
             string word = Current.Text;
@@ -415,7 +439,7 @@ public static partial class OresStructuredParser
 
         private string NominalName()
         {
-            string name = Name();
+            string name = QualifierOrName();
             if (!Take(".")) return currentScope.Canonical(name);
             if (!currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) ||
                 imported.Import.Kind != "module")
@@ -972,7 +996,7 @@ public static partial class OresStructuredParser
                 if (importCount != scope.Unit.Imports.Count)
                     throw Error("IMPORT", "source header does not match resolved import graph");
 
-                bool module = false;
+                string moduleEnd = "";
                 if (Current.Text == "define")
                 {
                     int start = index;
@@ -980,14 +1004,14 @@ public static partial class OresStructuredParser
                     bool publicModule = Take("pub");
                     if (Take("module"))
                     {
-                        module = true;
-                        scope.ModuleName = Name();
+                        scope.ModuleName = ModuleName();
                         scope.PublicModule = publicModule;
-                        Expect("as");
+                        if (Take("{")) moduleEnd = "}";
+                        else { Expect("as"); moduleEnd = "end"; }
                     }
                     else index = start;
                 }
-                while (Current.Text.Length != 0 && (!module || Current.Text != "end"))
+                while (Current.Text.Length != 0 && Current.Text != moduleEnd)
                 {
                     bool isPublic = Take("pub");
                     if (Take("declare")) ReadForwardActor();
@@ -1021,7 +1045,7 @@ public static partial class OresStructuredParser
                             throw Error("DUPLICATE", "function " + declaration.Name);
                     }
                 }
-                if (module) Expect("end");
+                if (moduleEnd.Length != 0) Expect(moduleEnd);
                 if (Current.Text.Length != 0)
                     throw Error("SYNTAX", "trailing source after module");
             }
@@ -2837,7 +2861,7 @@ public static partial class OresStructuredParser
                 return new Value(new NominalType(method.Owner), Access.Borrow, "this", selfBinding,
                     method.MutableReceiver);
             }
-            string identifier = Name();
+            string identifier = QualifierOrName();
             if (Current.Text == "." && !scopes.Any(scope => scope.ContainsKey(identifier)) && FindEnum(identifier) is { } declaredEnum)
                 return EnumLiteral(declaredEnum);
             if (identifier == "http" && Current.Text == "." && !currentScope.Imports.ContainsKey(identifier))

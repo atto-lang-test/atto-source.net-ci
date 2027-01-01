@@ -120,7 +120,7 @@ public static partial class OresStructuredParser
                 for (int at = 0; at + 2 < tokens.Count; at++)
                 {
                     if (tokens[at].Text == "module" && at > 0 && tokens[at - 1].Text is "define" or "pub" &&
-                        tokens[at + 2].Text == "as") scope.ModuleName ??= tokens[at + 1].Text;
+                        tokens[at + 2].Text is "as" or "{") scope.ModuleName ??= tokens[at + 1].Text;
                     if (tokens[at].Text != "define") continue;
                     int cursor = at + 1;
                     if (tokens[cursor].Text == "pub") cursor++;
