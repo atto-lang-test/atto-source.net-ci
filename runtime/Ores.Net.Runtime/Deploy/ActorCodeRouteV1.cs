@@ -157,7 +157,7 @@ public sealed class ActorCodeRouteV1
     internal static ActorStateBlockV1? BlockBetween(ActorCodeGenerationV1 from, ActorCodeGenerationV1 to) =>
         BlockBetween(from.StateDescriptor, from.DowngradesTo, to);
 
-    private static ActorStateBlockV1? BlockBetween(
+    internal static ActorStateBlockV1? BlockBetween(
         string fromDescriptor, IReadOnlyList<ActorStateBlockV1>? fromDowngrades, ActorCodeGenerationV1 to) =>
         to.UpgradesFrom?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(fromDescriptor, block.From))
         ?? fromDowngrades?.FirstOrDefault(block => OresVmHost.ActorStateHasExactlyV1(to.StateDescriptor, block.To));
