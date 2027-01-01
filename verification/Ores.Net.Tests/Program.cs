@@ -1163,6 +1163,8 @@ SuiteLedger.Run("ActorNativeArenaSelfTest.Run", () => ActorNativeArenaSelfTest.R
 SuiteLedger.Run("ActorNativeAggregateStoreTests.Run", () => ActorNativeAggregateStoreTests.Run()); // unmanaged per-actor aggregate values, not compiler guest parity
 SuiteLedger.Run("NativeAggregateLayoutVerifierTests.Run", () => NativeAggregateLayoutVerifierTests.Run()); // immutable checked HIR layout and native ABI tag matching
 SuiteLedger.Run("NativeInvertedF64LayoutPlanV1Tests.Run", () => NativeInvertedF64LayoutPlanV1Tests.Run()); // host-only checked F64 inverted geometry, NOT guest CIL
+SuiteLedger.Run("ScopedPermissionPolicyTests.Run", () => ScopedPermissionPolicyTests.Run());
+SuiteLedger.Run("AuthorizedTcpConnectorTests.Run", () => AuthorizedTcpConnectorTests.Run());
 
 // Import parity is deliberately not claimed for the .NET scalar compiler.
 // Each form must fail at lexical admission with a specific import diagnostic,
