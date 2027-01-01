@@ -46,7 +46,9 @@ static bool Run(Options options)
         using TenantActor actor = vm.Spawn(options.Kind);
         using var service = new TenantFiles(host, 1);
         using TenantActor? files = OpenFiles(options, service, vm, types);
-        TenantActor[] actors = files is null ? [] : [files];
+        using TenantHttp? caller = options.Http is null ? null : NewHttp(options, host);
+        using TenantActor? http = caller is null ? null : OpenHttp(options, caller, vm, types);
+        TenantActor[] actors = [.. new[] { files, http }.OfType<TenantActor>()];
         byte[][] messages = [.. options.Messages.Select(text => Message(types, options.Kind, text, actors))];
         bool answered = true;
         foreach (byte[] message in messages)
@@ -54,9 +56,9 @@ static bool Run(Options options)
             TenantTurn turn = actor.CallAsync(message).GetAwaiter().GetResult();
             answered &= turn.Status == TenantVMStatus.Ok;
             Console.WriteLine(Describe(types, options.Kind, turn));
-            if (files is not null && !vm.WaitIdle(TimeSpan.FromSeconds(10)))
+            if (actors.Length != 0 && !vm.WaitIdle(TimeSpan.FromSeconds(30)))
             {
-                Console.Error.WriteLine("its work is not done after 10 seconds");
+                Console.Error.WriteLine("its work is not done after 30 seconds");
                 answered = false;
             }
         }
@@ -79,6 +81,19 @@ static TenantActor? OpenFiles(Options options, TenantFiles service, TenantVM vm,
     var root = new DirectoryInfo(Path.GetFullPath(options.FilesRoot ?? "."));
     if (!root.Exists) throw new FormatException("no folder " + root.FullName);
     return service.Open(vm, kind, types, new FileGrant(root.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? root.FullName, options.Scopes));
+}
+
+static TenantHttp NewHttp(Options options, TenantVMHost host)
+{
+    try { return new TenantHttp(host, 1, options.CaFile); }
+    catch (ValueRefusedException error) { throw new FormatException(error.Message, error); }
+}
+
+static TenantActor OpenHttp(Options options, TenantHttp caller, TenantVM vm, ActorTypes? types)
+{
+    if (types is null) throw new InvalidOperationException("--http needs an actor with typed messages");
+    try { return caller.Open(vm, options.Http!.Value, types, new HttpGrant(options.Servers)); }
+    catch (ValueRefusedException error) { throw new FormatException(error.Message, error); }
 }
 
 // Null if the actors take plain integers.
@@ -160,7 +175,14 @@ internal sealed class Options
                               {"ActorRef": 0}. Each message is then sent after all work of the one before it is done
           --files-root FOLDER all paths are relative to it, and cannot leave it (.)
           --allow-read[=PATH], --allow-write[=PATH]   this folder or file, or everything
-          --deny-read=PATH, --deny-write=PATH         wins over what is allowed
+          --deny-read[=PATH], --deny-write[=PATH]     wins over what is allowed
+
+        Web servers, in the same way:
+          --http N            this kind of actor calls them. It is {"ActorRef": 0}, or 1 if there is --files as well
+          --allow-net[=LIST]  as in example.com,*.example.org:443, or every public server. Those of this machine or a private
+                              network have to be allowed by address as well, or as localhost
+          --deny-net[=LIST]   wins over what is allowed
+          --ca-file FILE      the certificates to trust, in place of the system's
 
         Exit status: 0 every message was answered, 1 one was not, 2 wrong arguments, 3 the program was refused
         """;
@@ -175,6 +197,9 @@ internal sealed class Options
     public int? Files { get; private set; }
     public string? FilesRoot { get; private set; }
     public FileScopes Scopes { get; private set; } = new();
+    public int? Http { get; private set; }
+    public HttpScopes Servers { get; private set; } = new();
+    public string? CaFile { get; private set; }
 
     public static Options Read(string[] args)
     {
@@ -204,6 +229,8 @@ internal sealed class Options
                 case "--lower-guest": options.LowerGuest = value; break;
                 case "--files": options.Files = Number(argument, value); break;
                 case "--files-root": options.FilesRoot = value; break;
+                case "--http": options.Http = Number(argument, value); break;
+                case "--ca-file": options.CaFile = value; break;
                 default: throw new FormatException("bad option: " + argument);
             }
         }
@@ -211,6 +238,8 @@ internal sealed class Options
         if (options.Core.Length == 0) throw new FormatException("no --core");
         if (options.Files is null && (options.FilesRoot is not null || options.Scopes != new FileScopes()))
             throw new FormatException("permissions for files need --files");
+        if (options.Http is null && (options.CaFile is not null || options.Servers != new HttpScopes()))
+            throw new FormatException("permissions for web servers need --http");
         return options;
     }
 
@@ -226,14 +255,16 @@ internal sealed class Options
             case "--allow-write": before = Scopes.AllowWrite; Scopes = Scopes with { AllowWrite = Scope() }; break;
             case "--deny-read": before = Scopes.DenyRead; Scopes = Scopes with { DenyRead = Scope() }; break;
             case "--deny-write": before = Scopes.DenyWrite; Scopes = Scopes with { DenyWrite = Scope() }; break;
+            case "--allow-net": before = Servers.Allow; Servers = Servers with { Allow = Scope() }; break;
+            case "--deny-net": before = Servers.Deny; Servers = Servers with { Deny = Scope() }; break;
             default: return false;
         }
         return before is null ? true : throw new FormatException(name + " can be given only once");
 
         string Scope()
         {
-            if (equals < 0) return name.StartsWith("--allow", StringComparison.Ordinal) ? "*" : throw new FormatException(name + " needs =PATH");
-            return equals + 1 < argument.Length ? argument[(equals + 1)..] : throw new FormatException(name + " has no path");
+            if (equals < 0) return "*";
+            return equals + 1 < argument.Length ? argument[(equals + 1)..] : throw new FormatException(name + "= is empty");
         }
     }
 
