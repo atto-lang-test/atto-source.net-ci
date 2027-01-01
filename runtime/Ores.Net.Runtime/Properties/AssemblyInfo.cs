@@ -6,3 +6,4 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("ArenaPeakCharge")]
 [assembly: InternalsVisibleTo("Ores.Net.ActorExternalCompletionProbe")]
 [assembly: InternalsVisibleTo("Ores.Net.ActorAwaitProbe")]
+[assembly: InternalsVisibleTo("Ores.Net.DurableKeyedActors")]
