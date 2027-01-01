@@ -209,13 +209,14 @@ If an actor is started with what it belongs to, such as
 `init(String customer, int number)`, a version can be tried by customers:
 
 ```sh
-atto-deploy stage   --cohort Cart --image "$PWD/v2/Program.dll" --sha256 "$DIGEST" --key-argument 1
+atto-deploy stage   --cohort Cart --image "$PWD/v2/Program.dll" --sha256 "$DIGEST" --key-argument customer
 atto-deploy traffic --cohort Cart --percent 5
 ```
 
 Now 5 percent of the customers have the new version, each with all of their
-carts, and the same ones in every process. `--key-argument 1` is the first
-argument of `init`, an `int` or a `String`. Any other answers `INVALID_ARGUMENT`.
+carts, and the same ones in every process. `customer` is an
+argument of `init`; its position, here `1`, works as well. It must be an `int` or
+a `String`, and any other answers `INVALID_ARGUMENT`.
 The value is the one the actor was first started with. A reserved actor belongs
 to nobody until it is spawned; before that it changes only at 100 percent. The
 keys are those of atto-common-source, `contracts/v1/hot-deploy`.

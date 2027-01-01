@@ -92,5 +92,8 @@ public sealed record AttoDeployCanaryV1(AttoDeployCanaryPhaseV1 Phase, int Step,
 /// <param name="StableUnhealthy">Members that should run the stable version and do not, or that failed on it.</param>
 /// <param name="Canary">The last canary since the candidate was staged, or null.</param>
 /// <param name="KeyArgument">What the candidate was staged with.</param>
+/// <param name="Arguments">What starts an actor of the current image, such as <c>customer:String,count:int</c>,
+/// with the types <c>int</c>, <c>String</c> and <c>other</c>, or <c>none</c>. Empty if the target does not know.</param>
 public sealed record AttoDeployStateV1(long Epoch, int CandidateBps, object? Stable, object? Candidate,
-    int StableMembers, int CandidateMembers, int StableUnhealthy, int CandidateUnhealthy, AttoDeployCanaryV1? Canary, ulong KeyArgument = 0);
+    int StableMembers, int CandidateMembers, int StableUnhealthy, int CandidateUnhealthy, AttoDeployCanaryV1? Canary, ulong KeyArgument = 0,
+    string Arguments = "");

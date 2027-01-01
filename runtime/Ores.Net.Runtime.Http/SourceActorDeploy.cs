@@ -137,7 +137,7 @@ internal sealed class SourceActorCohort(SourceHttpEnvironment environment, Sourc
             }
             return new(_routing.RoutingEpoch, (int)bps, _stable, _candidate, stable, candidate, stableFaulty, candidateFaulty,
                 _canary is { } canary ? new(canary.Phase, canary.Step + 1, canary.Policy.StepsBps.Count, canary.Samples, canary.Tally.Failed,
-                    canary.Policy.Held, canary.Phase == AttoDeployCanaryPhaseV1.Running && canary.Waiting) : null, (ulong)KeyArgument);
+                    canary.Policy.Held, canary.Phase == AttoDeployCanaryPhaseV1.Running && canary.Waiting) : null, (ulong)KeyArgument, Stable.InitialText);
         }
     }
 

@@ -500,6 +500,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             Put("on_candidate", state.CandidateMembers);
             Put("stable_unhealthy", state.StableUnhealthy);
             Put("candidate_unhealthy", state.CandidateUnhealthy);
+            if (state.Arguments.Length != 0) Put("arguments", state.Arguments);
             Put("stable", ImageName(entry, state.Stable, "host"));
             Put("candidate", ImageName(entry, state.Candidate, "none"));
             if (state.Candidate is not null && state.KeyArgument != 0) Put("key", $"argument:{state.KeyArgument}");
