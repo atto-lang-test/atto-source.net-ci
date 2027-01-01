@@ -18,17 +18,37 @@ public sealed class SourceActorMessage
 /// leaves that field at its literal.</summary>
 public sealed record SourceActorMigration(IReadOnlyList<SourceActorField> Fields, Func<object?[], object?[]> Run);
 
+/// <summary>What the receives of a version did since a canary began to count.</summary>
+internal sealed class SourceActorTally
+{
+    private long _completed, _failed;
+    internal long Completed => Interlocked.Read(ref _completed);
+    internal long Failed => Interlocked.Read(ref _failed);
+    internal void Complete() => Interlocked.Increment(ref _completed);
+    internal void Fail() => Interlocked.Increment(ref _failed);
+}
+
 /// <summary>What one compiled program knows about one of its general actors.</summary>
 /// <param name="Messages">Null if a message of this actor cannot leave its program.</param>
 /// <param name="Initial">The types of the <c>init</c> parameters.</param>
 /// <param name="Resume">Builds the behavior around stored state, without any start hook.</param>
 /// <param name="Restart">Builds it after a failure, which runs <c>on_start</c> but not <c>init</c>.</param>
+/// <param name="Create">The factory for <c>init</c> arguments that another
+/// program wrote down, or null if they cannot be written down.</param>
 public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial, IReadOnlyList<string> Initial,
     IReadOnlyList<SourceActorMessage>? Messages, IReadOnlyList<SourceActorField> Fields,
     Func<SourceLocalActorContext, SourceMailActorBehavior> Resume,
     Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> Restart,
-    IReadOnlyList<SourceActorMigration> UpgradesFrom, IReadOnlyList<SourceActorMigration> DowngradesTo)
+    IReadOnlyList<SourceActorMigration> UpgradesFrom, IReadOnlyList<SourceActorMigration> DowngradesTo,
+    Func<string, Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>>? Create = null)
 {
+    /// <summary>Null unless a canary watches this version, so that other receives count nothing.</summary>
+    internal volatile SourceActorTally? Tally;
+
+    /// <summary>Whether an actor that this version was going to start can start as <paramref name="other"/>.</summary>
+    internal bool StartsAs(SourceActorVersion other) => other.Create is not null && other.Name == Name && other.Kind == Kind &&
+        other.Serial == Serial && other.Initial.SequenceEqual(Initial);
+
     /// <summary>Whether this actor receives an <c>int</c> or a <c>bool</c>.</summary>
     internal bool ReadsScalar(bool flag)
     {
@@ -108,6 +128,9 @@ public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial
         }).ToArray();
 }
 
+/// <summary>The version that a rollout chose for a new actor.</summary>
+internal sealed record SourceActorStart(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> Factory, SourceActorVersion Version, TimeSpan Drain);
+
 public enum SourceActorUpgradeOutcome
 {
     Committed,
@@ -120,7 +143,9 @@ public enum SourceActorUpgradeOutcome
     DrainTimeout,
     /// <summary>The block failed on this actor's values. Code and state are the old ones.</summary>
     MigrationFailed,
-    ActorEnded
+    ActorEnded,
+    /// <summary>A rollout of the whole type chose other code before this switch was made.</summary>
+    Superseded
 }
 
 public sealed record SourceActorUpgradeResult(SourceActorUpgradeOutcome Outcome, long Generation, IReadOnlyList<string> Reasons);
@@ -135,6 +160,9 @@ public sealed class SourceActorOperator
 {
     internal static readonly AsyncLocal<SourceActorOperator?> Installing = new();
     private SourceHttpEnvironment? _environment;
+
+    /// <summary>Lets <c>atto-deploy</c> change the types of this program while it runs.</summary>
+    public SourceActorDeploy? Deploy { get; init; }
 
     /// <summary>Runs a compiled program under this operator.</summary>
     public async Task<long> RunAsync(Func<Task<long>> program)
