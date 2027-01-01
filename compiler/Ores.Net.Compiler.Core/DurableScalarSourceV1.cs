@@ -22,7 +22,7 @@ public static partial class OresParser
             if (source[p] is ' ' or '\t' or '\r' or '\n') { p++; continue; }
             Match token = lexer.Match(source,p);
             if (!token.Success || token.Index != p || tokens.Count >= 4096) throw Deny();
-            tokens.Add(token.Value);p += token.Length;
+            tokens.Add(PrimitiveSpelling.Resolve(token.Value,false));p += token.Length;
         }
         int i = 0;
         string Peek() => i < tokens.Count ? tokens[i] : "";

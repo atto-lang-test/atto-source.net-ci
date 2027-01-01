@@ -176,7 +176,9 @@ public static partial class OresStructuredParser
 
         private void ReadTupleDestructure(int indentation)
         {
-            Expect("val"); Expect("(");
+            bool mutable = Take("let");
+            if (!mutable && !Take("const")) Expect("val");
+            Expect("(");
             var names = new List<string> { Name() };
             while (Take(",")) names.Add(Name());
             Expect(")"); Expect("=");
@@ -194,13 +196,18 @@ public static partial class OresStructuredParser
                 Line(indentation, $"SourceNioWriter {writer.Code} = {temporary}.TakeWriter();");
                 return;
             }
+            if (tuple.Type.Product)
+            {
+                DestructureProduct(tuple, names, mutable, indentation);
+                return;
+            }
             if (!tuple.Type.Tuple || names.Count != tuple.Type.Arity)
                 throw Error("TYPE", "tuple destructure must match fixed product arity");
             string product = "__tuple_" + nextBinding++;
             Line(indentation, $"var {product} = {tuple.Code};");
             for (int at = 0; at < names.Count; at++)
             {
-                Binding slot = Bind(names[at], tuple.Type.Argument!, owner: false, mutable: false);
+                Binding slot = Bind(names[at], tuple.Type.Argument!, owner: false, mutable: mutable);
                 Line(indentation, $"{TypeCode(slot.Type)} {slot.Code} = {product}.Get({at}L);");
             }
         }

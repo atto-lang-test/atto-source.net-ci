@@ -17,6 +17,8 @@ public sealed record ActorPipeGraphV1(
     long InputMessage,
     string ScalarOracleSource)
 {
+    internal string HandlerSource { get; init; } = "";
+
     public const string Evidence = "TYPED_SCALAR_ORACLE_ONLY_NOT_ACTOR_EXECUTION";
     // Source admission may validate up to sixteen ordered stages. The
     // backwards-compatible Edge property denotes the first edge only.
@@ -210,18 +212,20 @@ public static partial class OresStructuredParser
             var edgeOffsets = new int[stages.Count - 1];
             Token startPipe = Current;
             string first = Name();
-            bool reverse = first == stages[^1].Binding && Current.Text == "rpipe";
+            bool reverse = first == stages[^1].Binding && ActorPipeAdmission.IsReverse(Current.Text);
             if (!reverse && first != stages[0].Binding)
                 throw Error("pipe must begin at the source actor (rpipe at the sink actor)", startPipe.Offset);
             for (int i = 1; i < stages.Count; i++)
             {
                 Token pipe = Current;
-                bool linked = reverse ? Take("rpipe") : (Take("pipe") || Take("|"));
+                bool linked = reverse ? ActorPipeAdmission.IsReverse(pipe.Text)
+                    : ActorPipeAdmission.IsForward(pipe.Text) || pipe.Text == "|";
                 if (!linked)
                     throw Error(reverse
                         ? "missing reverse rpipe edge or mixed pipe/rpipe directions"
                         : "missing forward pipe edge or mixed pipe/rpipe directions",
                         pipe.Offset);
+                _position++;
                 string target = Name();
                 int expected = reverse ? stages.Count - 1 - i : i;
                 if (target != stages[expected].Binding)
@@ -319,7 +323,11 @@ public static partial class OresStructuredParser
                 throw Error("scalar handler composition fails checked CFG: " + ex.Message);
             }
             return new ActorPipeGraphV1(stages.AsReadOnly(), edges[0],
-                message, scalar) { Edges = edges.AsReadOnly() };
+                message, scalar)
+            {
+                Edges = edges.AsReadOnly(),
+                HandlerSource = scalarMethods.ToString()
+            };
         }
     }
 }

@@ -15,6 +15,8 @@ on:
       - "scripts/test-direct-cil-integrity-harness.sh"
       - "verification/direct-cil-integration-blobs.tsv"
       - "fixtures/match-return-forms-v1/**"
+      - "tests/Atto.Cil.Result.Host/**"
+      - "scripts/test-result-int-parse-host.sh"
       - ".github/workflows/atto-direct-cil-guest.yml"
   push:
     branches: [main]
@@ -23,8 +25,8 @@ permissions:
   contents: read
 # A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: atto-direct-cil-guest-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: atto-direct-cil-guest-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   compiled-atto-cil-guest:
@@ -82,3 +84,6 @@ jobs:
       - name: Execute named recursive CIL guests on CoreCLR and NativeAOT
         shell: bash
         run: bash scripts/test-named-recursive-cil-guest.sh
+      - name: Execute Result int.parse host-only reference on CoreCLR and NativeAOT
+        shell: bash
+        run: bash scripts/test-result-int-parse-host.sh

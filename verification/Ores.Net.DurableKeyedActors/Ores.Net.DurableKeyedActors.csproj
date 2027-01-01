@@ -9,5 +9,7 @@
     <Compile Include="../AttoDurableKeyedActorsChecks.cs" Link="AttoDurableKeyedActorsChecks.cs" />
     <Compile Include="../fixtures/actor-migration-v1/Counter_M1.g.cs" Link="Counter_M1.g.cs" />
     <Compile Include="../fixtures/actor-migration-v1/Counter_M2.g.cs" Link="Counter_M2.g.cs" />
+    <Compile Include="../fixtures/actor-migration-v1/Counter_M3.g.cs" Link="Counter_M3.g.cs" />
+    <Compile Include="../fixtures/actor-migration-v1/Counter_M5.g.cs" Link="Counter_M5.g.cs" />
   </ItemGroup>
 </Project>

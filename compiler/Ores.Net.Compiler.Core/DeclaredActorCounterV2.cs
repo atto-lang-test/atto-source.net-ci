@@ -228,7 +228,8 @@ public static partial class OresParser
                 else if (";:.,=+{}()|<>-!".IndexOf(ch) >= 0)
                     pos++;
                 else throw new FormatException($"E_EXTERNAL_RECEIVE: unsupported token at offset {pos}");
-                _tokens.Add(new DeclaredToken(source[start..pos], start));
+                _tokens.Add(new DeclaredToken(PrimitiveSpelling.Resolve(source[start..pos],
+                    _tokens.Count > 0 && _tokens[^1].Text == "."), start));
                 if (_tokens.Count > 4_096)
                     throw new FormatException("E_EXTERNAL_RECEIVE: token budget exceeded");
             }

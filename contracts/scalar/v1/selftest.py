@@ -326,7 +326,7 @@ class ScalarHarnessTest(unittest.TestCase):
         source = runner.HERE / "fixtures" / "reject-unknown.ores"
         bad = (
             ("forge", "oresforge: expected integer at byte 999999"),
-            ("net", "oresnet: Expected integer at offset 999999"),
+            ("net", "oresnet: Unknown or unsupported scalar identifier at offset 999999"),
         )
         for backend, diagnostic in bad:
             command = ("import sys;sys.stderr.write(" + repr(diagnostic + "\n")

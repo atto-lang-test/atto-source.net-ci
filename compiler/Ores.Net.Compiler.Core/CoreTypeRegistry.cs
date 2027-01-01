@@ -88,7 +88,20 @@ public static class CoreTypeRegistry
         // Current verified .NET scalar ABI. Uppercase aliases are contract
         // identities only until their syntax/lowering is independently enabled.
         Scalar("int", "core/primitive/i64", Lowering.NetScalar);
-        Scalar("i64", "core/primitive/i64", Lowering.ContractOnly);
+        // PrimitiveSpelling resolves i64, int64 and int32 before any lookup.
+        Scalar("i64", "core/primitive/i64", Lowering.NetScalar);
+        Scalar("int64", "core/primitive/i64", Lowering.NetScalar);
+        // Reserved widths without a structured lowering: refused by name.
+        foreach (var bits in new[] { 8, 16, 32 })
+        {
+            Scalar($"i{bits}", $"core/primitive/i{bits}", Lowering.ContractOnly);
+            Scalar($"int{bits}", $"core/primitive/i{bits}", Lowering.ContractOnly);
+        }
+        foreach (var bits in new[] { 8, 16, 32, 64 })
+        {
+            Scalar($"u{bits}", $"core/primitive/u{bits}", Lowering.ContractOnly);
+            Scalar($"uint{bits}", $"core/primitive/u{bits}", Lowering.ContractOnly);
+        }
         Scalar("Int", "core/primitive/i64", Lowering.ContractOnly);
         Scalar("bool", "core/primitive/bool", Lowering.NetScalar);
         // Contextual compatibility alias: existing value identifiers stay valid.

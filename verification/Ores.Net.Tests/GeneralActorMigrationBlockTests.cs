@@ -13,6 +13,7 @@ internal static class GeneralActorMigrationBlockTests
     private static string Program(string state, string blocks) => $$"""
         define enum Mode { Idle, Busy }
         define enum Shape { Dot, Named { name: String, size: int } }
+        define enum Link { Nobody, To { sink: ActorRef<Sink>, tries: int } }
         define actor Sink as
           receive(ActorMail<int> mail): void { return; }
         end
@@ -23,6 +24,8 @@ internal static class GeneralActorMigrationBlockTests
         end
         fnc helper(int value) -> int { return value; }
         fnc same<T>(T value): T { return value; }
+        susp fnc later(int value): int { await process.sleep_async(1); return value; }
+        susp fnc ready(): bool { return true; }
         pub susp fnc main(): int { return 0; }
         """;
 
@@ -80,6 +83,27 @@ internal static class GeneralActorMigrationBlockTests
             }
             """), "built[1] = values[1];", "built[2] = values[3];", "built[2] = values[2];");
 
+        // An ActorRef moves into an enum, and from one enum to another.
+        Accepted("let Link link = Link.Nobody;", """
+            upgrade from (ActorRef<Sink> sink, int tries) as |old, s| -> {
+              s.link = Link.To { sink: old.sink, tries: old.tries };
+            }
+            """);
+        Accepted("let Link link = Link.Nobody; let int tries = 0;", """
+            upgrade from (Link link) as |old, s| -> {
+              s.tries = match old.link over on Link.Nobody -> 0, on Link.To { sink, tries } -> tries end;
+            }
+            """);
+
+        // No literal names an actor, and only a general actor has a number to store.
+        Refused("let Link link = Link.To { sink: 1, tries: 1 };", "", "NET_NOMINAL_INIT");
+        foreach (string actor in new[] { "", "define isolated actor Old receives int as receive(int value): void { return; } end" })
+        {
+            try { OresStructuredParser.EmitOwnedNominalCSharp(actor + " define enum Link { To { one: ActorRef<Old> } } pub fnc main(): int { return 0; }"); }
+            catch (FormatException failure) when (failure.Message.Contains("ActorRef of a general actor", StringComparison.Ordinal)) { continue; }
+            throw new Exception("accepted an enum with the address of: " + actor);
+        }
+
         // A literal counts only while no start hook replaces it.
         static string Started(string body) => $$"""
             let int total = 0; let int origin = -7; let bool open = true; let String label = "a";
@@ -113,6 +137,11 @@ internal static class GeneralActorMigrationBlockTests
             (Full, "s.total = old.label.length();", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = self.total;", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = old;", "E_UPGRADE_MIGRATE_IMPURE"),
+            // A block runs between two turns, so nothing in it may wait.
+            (Full, "s.total = await later(old.count);", "E_UPGRADE_MIGRATE_IMPURE"),
+            (Full, "s.total = if await ready() then old.count else 0 fi;", "E_UPGRADE_MIGRATE_IMPURE"),
+            (Full, "await process.sleep_async(1);", "E_UPGRADE_MIGRATE_IMPURE"),
+            (Full, "drop! old.count; await process.sleep_async(1);", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = old.count |> helper();", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = (helper)(old.count);", "E_UPGRADE_MIGRATE_IMPURE"),
             (Full, "s.total = same<int>(old.count);", "E_UPGRADE_MIGRATE_IMPURE"),
@@ -171,6 +200,56 @@ internal static class GeneralActorMigrationBlockTests
             catch (FormatException) { compiled = false; }
             if (compiled != valid) throw new Exception($"{(compiled ? "accepted" : "refused")}: {body}");
         }
+        LayersAreBounded();
         Console.WriteLine($"PASS GeneralActorMigrationBlockTests accepted={accepted} refused={refused + 1}");
+    }
+
+    // Each layer names the one below twice, so 60 layers written out would not fit in memory.
+    private static void LayersAreBounded()
+    {
+        static string Enums(int count) => "define enum E0 { Leaf }\n" + string.Concat(Enumerable.Range(1, count).Select(at =>
+            $"define enum E{at} {{ Leaf, Two {{ a: E{at - 1}, b: E{at - 1} }} }}\n"));
+        static string Actor(string state) => $$"""
+            define actor Keeper as
+              {{state}}
+              let int total = 0;
+              receive(ActorMail<int> mail): void using state.read, state.write {
+                self.handle_state(critical-write |s| -> { set s.total <- s.total + mail.value; });
+                return;
+              }
+            end
+            pub routine main(): void { return; }
+            """;
+        static string Chain(int count) => "define enum E0 { Leaf }\n" + string.Concat(Enumerable.Range(1, count).Select(at =>
+            $"define enum E{at} {{ Leaf, One {{ a: E{at - 1} }} }}\n"));
+        static string Mail(int count) => "define class C0 as\n  val int v;\n  constructor(int v) { self.v = v; }\nend\n" +
+            string.Concat(Enumerable.Range(1, count).Select(at => $$"""
+            define class C{{at}} as
+              val C{{at - 1}} a;
+              val C{{at - 1}} b;
+              constructor(mut C{{at - 1}} a, mut C{{at - 1}} b) { self.a = take! a; self.b = take! b; }
+            end
+
+            """)) + $"define actor Keeper as\n  receive(ActorMail<C{count}> mail): void {{ return; }}\nend\npub routine main(): void {{ return; }}";
+        OresStructuredParser.EmitOwnedNominalCSharp(Enums(9) + Actor("let E9 held = E9.Leaf;"));
+        OresStructuredParser.EmitOwnedNominalCSharp(Mail(3));
+        foreach (string source in new[]
+        {
+            Enums(60) + Actor("let E60 held = E60.Leaf;"),
+            Enums(60) + "pub fnc main(): int { return 1; }",
+            Chain(3000) + "pub fnc main(): int { return 1; }",
+            Mail(26),
+        })
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            try { OresStructuredParser.EmitOwnedNominalCSharp(source); }
+            catch (FormatException failure) when (failure.Message.Contains("stores more than 1024 values", StringComparison.Ordinal) ||
+                failure.Message.Contains("type definition length", StringComparison.Ordinal))
+            {
+                if (clock.Elapsed > TimeSpan.FromSeconds(30)) throw new Exception("layered enums took " + clock.Elapsed);
+                continue;
+            }
+            throw new Exception("accepted layered enums: " + source[..60]);
+        }
     }
 }

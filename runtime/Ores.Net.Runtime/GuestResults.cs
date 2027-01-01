@@ -1,8 +1,10 @@
 namespace Ores.Net.Runtime;
 
 /// <summary>The owned Error value passed between generated guest callables.</summary>
-public sealed class GuestError
+public class GuestError
 {
+    /// <summary>For the error classes of a program, which generated code declares.</summary>
+    protected GuestError(string name, string message) : this(name, message, null) { }
     internal GuestError(string name, string message, GuestError? originalError = null, string? originalText = null)
     { Name = name; Message = message; OriginalError = originalError; OriginalText = originalText; }
     // The closed CIL ABI admits only Error and String error payloads.
@@ -11,6 +13,34 @@ public sealed class GuestError
     internal string? OriginalText { get; }
     public string Name { get; }
     public string Message { get; }
+
+    /// <summary>Everything this value says: name and message, then the same of
+    /// the error it was made from, and so on. An odd last part is the String
+    /// that the last one was made from.</summary>
+    public string[] Parts()
+    {
+        var parts = new List<string>();
+        for (GuestError? error = this; error is not null; error = error.OriginalError)
+        {
+            parts.Add(error.Name);
+            parts.Add(error.Message);
+            if (error.OriginalError is null && error.OriginalText is { } text) parts.Add(text);
+        }
+        return [.. parts];
+    }
+
+    public static GuestError OfParts(string[] parts)
+    {
+        ArgumentNullException.ThrowIfNull(parts);
+        GuestError? error = null;
+        string? text = parts.Length % 2 == 1 ? parts[^1] : null;
+        for (int at = parts.Length / 2 * 2 - 2; at >= 0; at -= 2)
+        {
+            error = new(parts[at], parts[at + 1], error, text);
+            text = null;
+        }
+        return error ?? throw new ArgumentException("an error has a name and a message", nameof(parts));
+    }
 }
 
 public abstract class GuestSignal : Exception
@@ -49,6 +79,19 @@ public readonly struct GuestResultI64
 public static class GuestResults
 {
     public static GuestError CreateError(string message) => new("Error", message);
+    public static GuestError CreateError(string message, string name) => new(name, message);
+    /// <summary>The error in what a guest catch clause takes: a thrown value or a failed checked operation.</summary>
+    public static GuestError Caught(Exception failure) => failure switch
+    {
+        GuestSignal signal => signal.Error,
+        OverflowException => FromOverflow().Error!,
+        DivideByZeroException => FromDivisionByZero().Error!,
+        _ => throw new ArgumentException("not an ordinary guest throw", nameof(failure)),
+    };
+    /// <summary>Whether this is an error of the source: thrown, raised or of a checked operation.</summary>
+    public static bool IsOrdinary(Exception failure) => failure is GuestThrowSignal or GuestRaiseSignal or OverflowException or DivideByZeroException;
+    /// <summary>What an error becomes that leaves a `defer`. Nothing can catch it there.</summary>
+    public static Exception Escaped(Exception failure) => Panic(Caught(failure));
     public static Exception Throw(GuestError error) => new GuestThrowSignal(error);
     public static Exception Panic(GuestError error) => new GuestPanicSignal(error);
     public static Exception Raise(GuestError error) => new GuestRaiseSignal(error);

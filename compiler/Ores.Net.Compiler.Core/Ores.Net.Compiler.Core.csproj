@@ -19,6 +19,9 @@
     <EmbeddedResource Include="../../library/core/num.atto" LogicalName="Atto.Lib.Core.Num" />
     <EmbeddedResource Include="../../library/core/cmp.atto" LogicalName="Atto.Lib.Core.Cmp" />
     <EmbeddedResource Include="../../library/core/mem.atto" LogicalName="Atto.Lib.Core.Mem" />
+    <EmbeddedResource Include="../../stdlib/core/perf_policy.atto" LogicalName="Atto.Lib.Core.PerfPolicy" />
+    <EmbeddedResource Include="../../stdlib/core/tcp_policy.atto" LogicalName="Atto.Lib.Core.TcpPolicy" />
+    <EmbeddedResource Include="../../stdlib/sync.atto" LogicalName="Atto.Lib.Std.Sync" />
     <EmbeddedResource Include="../../stdlib/core/byte_budget.atto" LogicalName="Atto.Lib.Core.ByteBudget" />
     <EmbeddedResource Include="../../stdlib/core/borrow_ranges.atto" LogicalName="Atto.Lib.Core.BorrowRanges" />
     <EmbeddedResource Include="../../stdlib/policy/core/arena_limits.atto" LogicalName="Atto.Lib.Core.ArenaLimits" />
@@ -29,6 +32,8 @@
     <EmbeddedResource Include="../../stdlib/core/utf8_width_v1.atto" LogicalName="Atto.Lib.Core.Utf8WidthV1" />
     <EmbeddedResource Include="../../stdlib/core/budget_growth_v2.atto" LogicalName="Atto.Lib.Core.BudgetGrowthV2" />
     <EmbeddedResource Include="../../stdlib/alloc/string.atto" LogicalName="Atto.Lib.Alloc.String" />
+    <EmbeddedResource Include="../../stdlib/alloc/option_with.atto" LogicalName="Atto.Lib.Alloc.OptionWith" />
+    <EmbeddedResource Include="../../stdlib/alloc/result_with.atto" LogicalName="Atto.Lib.Alloc.ResultWith" />
     <EmbeddedResource Include="../../stdlib/core/html_text_width_v1.atto" LogicalName="Atto.Lib.Core.HtmlTextWidthV1" />
     <EmbeddedResource Include="../../stdlib/std/json_text_object.atto" LogicalName="Atto.Lib.Std.JsonTextObject" />
     <EmbeddedResource Include="../../library/std/stream.atto" LogicalName="Atto.Lib.Std.NativeStream" />

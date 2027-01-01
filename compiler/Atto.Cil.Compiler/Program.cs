@@ -128,6 +128,7 @@ internal sealed record ValueIf(Expression Condition, Expression Yes, Expression 
 internal sealed record ArmLet(string Name, Expression Init, Expression Body) : Expression;
 internal sealed record BooleanNot(Expression Value) : Expression;
 internal sealed record Sequence(List<Expression> Items) : Expression;
+internal sealed record InlineTask(List<InlineTask> Prelude, Expression? Result) : Expression;
 internal sealed record Arg(string Name) : Expression;
 internal sealed record Binary(string Op, Expression Left, Expression Right) : Expression
 {
@@ -154,14 +155,18 @@ internal enum StdioTarget { Stdout, Stderr, Metadata }
 internal sealed record PrintRecord(string Text, StdioTarget Target = StdioTarget.Stdout) : Statement;
 internal sealed record PrintTemplateRecord(List<string> Segments, List<Expression> Holes, bool Newline) : Statement;
 internal sealed record MutablePointerCall(string Helper, string Storage, Expression? Scalar = null) : Statement;
+internal sealed record InlineTaskStmt(InlineTask Task) : Statement;
 internal sealed record ReturnStmt(Expression Value) : Statement;
 internal sealed record ConditionalReturnStmt(Expression Condition, Expression Value) : Statement;
+// Only the typed scalar profile constructs these two. A call's value, if any, is dropped.
+internal sealed record CallStmt(Call Call) : Statement;
+internal sealed record VoidReturnStmt : Statement;
 // Only the explicitly typed scalar profile constructs these return-only blocks.
 internal sealed record TypedIfStmt(Expression Condition, List<Statement> Yes, List<Statement>? No) : Statement
 {
     internal bool Terminal => No != null && Returns(Yes) && Returns(No);
     internal static bool Returns(List<Statement> body) =>
-        body.Count != 0 && (body[^1] is ReturnStmt || body[^1] is TypedIfStmt { Terminal: true });
+        body.Count != 0 && (body[^1] is ReturnStmt or VoidReturnStmt || body[^1] is TypedIfStmt { Terminal: true });
 }
 // Signed i64 guest results; bool is internal to guards.
 internal enum CheckedType { Int, Bool, Void, Float }
@@ -318,6 +323,7 @@ internal sealed partial class Parser
         var name = Peek;
         if (name.Length == 0 || !(name[0] is >= 'a' and <= 'z' or '_') ||
             name.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_')) ||
+            Ores.Net.Compiler.PrimitiveSpelling.IsSized(name) ||
             name is "fnc" or "pub" or "return" or "int" or "float" or "bool" or "val" or "let"
                 or "const" or "set" or "true" or "false" or "actor" or "unsafe" or "await" or "async"
                 or "susp" or "suspends" or "critical" or "trap" or "panic"
@@ -325,7 +331,7 @@ internal sealed partial class Parser
                 or "copy" or "drop" or "pin" or "rt" or "io" or "stdio"
                 or "process" or "spawn" or "select" or "import" or "module"
                 or "define" or "namespace" or "use" or "pipe" or "rpipe"
-                or "sync" or "task" or "yield" or "ref" or "deref" or "unref")
+                or "sync" or "task" or "do" or "yield" or "ref" or "deref" or "unref")
             throw new CompilerError("E_NAME", $"expected snake_case identifier, got {name}");
         if (_matcherConstants.ContainsKey(name) || _matcherArrays.ContainsKey(name))
             throw new CompilerError("E_PATTERN_NAME", "compile-time Pattern name cannot escape or be shadowed");
@@ -390,7 +396,7 @@ internal sealed partial class Parser
             }
             else if (c == '/' && j + 1 < source.Length && source[j + 1] == '/')
                 inComment = true;
-            else if (c == '"' && !typedScalar && !countedReady)
+            else if (c == '"' && !countedReady)
                 inString = true;
         }
         for (int i = 0; i < source.Length;)
@@ -407,7 +413,7 @@ internal sealed partial class Parser
             int start = i++;
             if (!typedScalar && !countedReady && PipeTemplateTextV1.HasOpener(source, start))
                 i = PipeTemplateTextV1.Read(source, start).End;
-            else if (c == '"' && !typedScalar && !countedReady)
+            else if (c == '"' && !countedReady)
             {
                 bool closed = false;
                 while (i < source.Length)
@@ -453,12 +459,47 @@ internal sealed partial class Parser
                         throw new CompilerError("E_COUNTED_READY_PROFILE", "invalid integer literal separator");
                 rawToken = rawToken.Replace("_", "", StringComparison.Ordinal);
             }
-            _tokens.Add(rawToken);
+            _tokens.Add(Ores.Net.Compiler.PrimitiveSpelling.Resolve(rawToken,
+                _tokens.Count > 0 && _tokens[^1] == "."));
             _offsets.Add(start);
             if (_tokens.Count > 8192) throw new CompilerError("E_LIMIT", "8192 token limit");
         }
         _tokens.Add("<eof>");
         _offsets.Add(source.Length);
+        // Recognize task syntax using real tokens, not comments or identifier
+        // substrings. Only the explicitly pure inline subset below is lowered.
+        // Independently scheduled children still require TaskScope, cancellation
+        // and safe physical retirement; do not fake them with CLR blocking tasks.
+        for (int index = 0; index + 1 < _tokens.Count; index++)
+        {
+            if ((_tokens[index] == "task" && _tokens[index + 1] is "{" or "<" &&
+                 (index == 0 || _tokens[index - 1] != "sync")) ||
+                (_tokens[index] == "do" && _tokens[index + 1] == "task"))
+                throw new CompilerError("E_TASK_UNSUPPORTED",
+                    "spawning tasks requires verified TaskScope, Future and cancellation");
+        }
+        // A resource constructor is never admitted by the scalar CIL profile.
+        // Precompute matching generic delimiters in one bounded pass; this
+        // avoids quadratic scans of repeated malformed Mutex< prefixes.
+        var openAngles = new Stack<int>();
+        var closeAngles = new Dictionary<int, int>();
+        for (int index = 0; index < _tokens.Count; index++)
+        {
+            if (_tokens[index] == "<") openAngles.Push(index);
+            else if (_tokens[index] == ">" && openAngles.Count > 0)
+                closeAngles.Add(openAngles.Pop(), index);
+        }
+        for (int index = 0; index + 1 < _tokens.Count; index++)
+        {
+            if (_tokens[index] != "Mutex" || _tokens[index + 1] != "<" ||
+                !closeAngles.TryGetValue(index + 1, out int closing) ||
+                closing + 1 >= _tokens.Count || _tokens[closing + 1] != "(") continue;
+            if (index == 0 || _tokens[index - 1] != "new")
+                throw new CompilerError("E_NEW_REQUIRED",
+                    "Mutex<T> is an opaque resource class: new Mutex<T>(value) is required");
+            throw new CompilerError("E_LOCK_UNSUPPORTED",
+                "CIL backend has no compiled MutexLease or asynchronous scheduler");
+        }
     }
     // Peek can be the final <eof>, so check the bound before looking past it.
     private bool NameFirst => _position + 1 < _tokens.Count && _tokens[_position + 1] == ":";
@@ -721,6 +762,7 @@ internal sealed partial class Parser
             }
             throw new CompilerError("E_TYPE", "expected int, bool or resolved scalar alias");
         }
+        FindTypedClasses(AliasName, aliases);
         string Identifier()
         {
             string n = Name();
@@ -737,6 +779,7 @@ internal sealed partial class Parser
             {
                 Require("int");
                 string key = Identifier();
+                if (_instances.ContainsKey(key)) throw new CompilerError("E_DUP_LOCAL", key);
                 Require("="); var init = Expr(0, depth); Require(";");
                 return new ArmLet(key, init, Arm(depth + 1));
             }
@@ -789,21 +832,16 @@ internal sealed partial class Parser
                 var dividend = Expr(0, depth + 1); Require(",");
                 left = new Binary(Binary.DivTrunc, dividend, Expr(0, depth + 1)); Require(")");
             }
+            else if (Peek.StartsWith('"'))
+                throw new CompilerError("E_UNSUPPORTED_TYPE", "a string is not a typed scalar");
+            else if (AtNewInstance) left = ReadMethodCall(NewInstance(), Identifier, () => Arguments(depth));
             else
             {
                 string name = Identifier();
-                if (!Eat("(")) left = new Arg(name);
-                else
-                {
-                    List<Expression> args = [];
-                    if (Peek != ")") do
-                    {
-                        if (args.Count == 8) throw new CompilerError("E_LIMIT", "8 arguments");
-                        args.Add(Expr(0, depth + 1));
-                    } while (Eat(","));
-                    Require(")");
-                    left = new Call(name, args);
-                }
+                if (_instances.TryGetValue(name, out string? className))
+                    left = ReadMethodCall(className, Identifier, () => Arguments(depth));
+                else if (!Eat("(")) left = new Arg(name);
+                else left = new Call(name, Arguments(depth));
             }
             while (true)
             {
@@ -822,10 +860,27 @@ internal sealed partial class Parser
                 left = new Binary(op, left, Expr(precedence + 1, depth + 1));
             }
         }
+        // The arguments of a call, after its "(".
+        List<Expression> Arguments(int depth)
+        {
+            List<Expression> args = [];
+            if (Peek != ")") do
+            {
+                if (args.Count == 8) throw new CompilerError("E_LIMIT", "8 arguments");
+                args.Add(Expr(0, depth + 1));
+            } while (Eat(","));
+            Require(")");
+            return args;
+        }
         List<Function> result = [];
         while (Peek != "<eof>")
         {
-            Eat("pub"); Require("fnc"); string name = Identifier(); Require("(");
+            if (EatTypedClass()) continue;
+            _instances.Clear(); _methodClass = null;
+            bool exposed = Eat("pub");
+            if (Eat("mtd")) ReadReceiver();
+            else if (!Eat("routine")) Require("fnc");
+            string name = Identifier(); Require("(");
             List<string> args = []; List<CheckedType> types = [];
             if (Peek != ")") do
             {
@@ -835,10 +890,20 @@ internal sealed partial class Parser
                 if (!nameFirst) types.Add(Type());
                 string arg = Identifier();
                 if (nameFirst) { Require(":"); types.Add(Type()); }
-                if (args.Contains(arg)) throw new CompilerError("E_DUP_PARAM", arg);
+                if (args.Contains(arg) || _instances.ContainsKey(arg)) throw new CompilerError("E_DUP_PARAM", arg);
                 args.Add(arg);
             } while (Eat(","));
-            Require(")"); Require(":"); var ret = Type(); Require("{");
+            Require(")");
+            if (!Eat("->")) Require(":");
+            var ret = Eat("void") ? CheckedType.Void : Type();
+            if (_methodClass is not null)
+            {
+                name = MethodSymbol(_methodClass, name, args.Count);
+                _typedMethods.TryAdd(name, exposed);
+            }
+            if (result.Any(f => f.Name == name))
+                throw new CompilerError("E_DUP_FUNCTION", $"duplicate declaration of {name}");
+            Require("{");
             int remaining = 64, locals = 0;
             bool SameLine(int a, int b) => _source.AsSpan(_offsets[a], _offsets[b] - _offsets[a]).IndexOfAny('\r','\n') < 0;
             bool Prefix() => Peek == "do" && _tokens[_position+1] is ("if" or "ifnot" or "unless")
@@ -869,10 +934,14 @@ internal sealed partial class Parser
                     if (remaining-- <= 0) throw new CompilerError("E_LIMIT", "64 statements");
                     if (TypedIfStmt.Returns(statements))
                         throw new CompilerError("E_PARSE", "statement after terminal return");
-                    if (depth == 0 && Eat("const"))
+                    if (depth == 0 && AtInstanceLocal())
+                        ReadInstanceLocal(Identifier, n => args.Contains(n) || _instances.ContainsKey(n) ||
+                            statements.Any(s => s is LocalBinding local && local.Name == n));
+                    else if (depth == 0 && Eat("const"))
                     {
                         if (++locals > 4) throw new CompilerError("E_LIMIT", "4 local bindings per function");
                         Require("int"); string key = Identifier(); Require("=");
+                        if (_instances.ContainsKey(key)) throw new CompilerError("E_DUP_LOCAL", key);
                         statements.Add(new LocalBinding(key, Expr(0, 0))); Require(";");
                     }
                     else if (Prefix() || Peek is "if" or "ifnot" or "unless")
@@ -901,10 +970,26 @@ internal sealed partial class Parser
                             Require("fi");
                         }
                     }
+                    else if (AtNewInstance || Peek is not ("return" or "<eof>") && _tokens[_position + 1] is "(" or ".")
+                    {
+                        string? callee = AtNewInstance ? null : Identifier();
+                        Call call;
+                        if (callee is null) call = ReadMethodCall(NewInstance(), Identifier, () => Arguments(0));
+                        else if (_instances.TryGetValue(callee, out string? className))
+                            call = ReadMethodCall(className, Identifier, () => Arguments(0));
+                        else { Require("("); call = new Call(callee, Arguments(0)); }
+                        statements.Add(new CallStmt(call)); Require(";");
+                    }
                     else
                     {
                         Require("return");
-                        statements.Add(new ReturnStmt(Expr(0, 0))); Require(";");
+                        if (ret == CheckedType.Void)
+                        {
+                            if (Peek != ";") throw new CompilerError("E_RETURN_TYPE", "a void function returns no value");
+                            statements.Add(new VoidReturnStmt());
+                        }
+                        else statements.Add(new ReturnStmt(Expr(0, 0)));
+                        Require(";");
                     }
                 }
                 if (!keyword) Require("}");
@@ -912,10 +997,15 @@ internal sealed partial class Parser
             }
             List<Statement> body = Block(0);
             if (!TypedIfStmt.Returns(body))
-                throw new CompilerError("E_PARSE", "function requires a return on every path");
+            {
+                if (ret != CheckedType.Void)
+                    throw new CompilerError("E_PARSE", "function requires a return on every path");
+                body.Add(new VoidReturnStmt());
+            }
             result.Add(new Function(name,args,ret,body,ParameterTypes:types.AsReadOnly()));
             if (result.Count > 64) throw new CompilerError("E_LIMIT", "64 functions");
         }
+        CheckMethodAccess();
         return result;
     }
 
@@ -1107,6 +1197,14 @@ internal sealed partial class Parser
                         throw new CompilerError("E_RETURN", "statements after final return are forbidden");
                     break;
                 }
+                if (Eat("do"))
+                {
+                    if (Peek != "sync") throw new CompilerError("E_TASK_UNSUPPORTED", "do task requires TaskScope");
+                    statements.Add(new InlineTaskStmt(ParseInlineTask(0, requireVoid: true)));
+                    Eat(";");
+                    continue;
+                }
+                if (Peek == "sync") throw new CompilerError("E_SYNTAX", "standalone sync task statement requires do");
                 if (Peek is "val" or "const" or "int")
                 {
                     if (outputStarted) throw new CompilerError("E_PARSE", "locals must precede output");
@@ -2010,11 +2108,70 @@ internal sealed partial class Parser
         return new RecurLoop(states, exits, updates);
     }
 
+    // Inline task is a lexical scope, not a child task or OS-thread join.
+    // This bootstrap intentionally supports only scalar int/void, pure
+    // expressions and nested inline blocks. Unknown statements/effects fail
+    // before CIL emission. A body return exits this scope, not its caller.
+    private InlineTask ParseInlineTask(int depth, bool requireVoid = false)
+    {
+        if (depth > 32) throw new CompilerError("E_LIMIT", "inline task nesting limit");
+        Require("sync"); Require("task");
+        string? payload = null;
+        if (Eat("<"))
+        {
+            if (Peek is not ("int" or "void"))
+                throw new CompilerError("E_TASK_UNSUPPORTED", "inline task payload type not lowered");
+            payload = Peek;
+            _position++;
+            Require(">");
+        }
+        // 'do sync task' is strictly a void statement, even without <void>.
+        // A result-producing inline task must be used as 'sync task<int>'
+        // rather than silently discarding its payload through 'do'.
+        if (requireVoid && payload is not null and not "void")
+            throw new CompilerError("E_TASK_RETURN_TYPE",
+                "do sync task only accepts a void payload");
+        Require("{");
+        List<InlineTask> prelude = [];
+        while (Peek == "do")
+        {
+            Eat("do");
+            if (Peek != "sync")
+                throw new CompilerError("E_TASK_UNSUPPORTED", "do task requires TaskScope");
+            prelude.Add(ParseInlineTask(depth + 1, requireVoid: true));
+            Eat(";");
+        }
+        if (Peek == "sync")
+            throw new CompilerError("E_SYNTAX",
+                "standalone sync task statement requires do");
+        Expression? result = null;
+        if (Eat("return"))
+        {
+            if (!Eat(";"))
+            {
+                result = ParseExpr(0, depth + 1);
+                Require(";");
+            }
+        }
+        if (Peek is "await" or "task" or "susp" or "using" or "defer")
+            throw new CompilerError("E_TASK_UNSUPPORTED",
+                "suspension, spawned tasks and scoped cleanup need verified lowering");
+        Require("}");
+        if ((payload == "int" && result is null) ||
+            (payload == "void" && result is not null) ||
+            (requireVoid && result is not null))
+            throw new CompilerError("E_TASK_RETURN_TYPE",
+                "inline task body return disagrees with required void payload");
+        return new InlineTask(prelude, result);
+    }
+
     private Expression ParseExpr(int min, int depth, string pipeDirection = "")
     {
         if (depth > 32) throw new CompilerError("E_LIMIT", "expression nesting limit");
         Expression left;
-        if (Peek == "loop" && _position + 1 < _tokens.Count && _tokens[_position + 1] == "(")
+        if (Peek == "sync") left = ParseInlineTask(depth + 1);
+        else if (Peek is "await" or "task") throw new CompilerError("E_TASK_UNSUPPORTED", "spawn and await require verified TaskScope");
+        else if (Peek == "loop" && _position + 1 < _tokens.Count && _tokens[_position + 1] == "(")
             left = ParseRecurLoop(depth);
         else if (Peek == "loop" && _position + 1 < _tokens.Count && _tokens[_position + 1] == "{")
         {
@@ -2352,6 +2509,8 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             throw new CompilerError("E_ENTRY", "requires main(): int with no args");
         bool namedStage=NamedStage.Verify(_functions);
         int[] state = new int[_functions.Count];
+        bool[] outputEffects = new bool[_functions.Count];
+        int inlineDepth = 0;
         for (int i = 0; i < state.Length; i++) WalkFunction(i);
 
         void WalkFunction(int id)
@@ -2378,7 +2537,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                 state[id] = 2;
                 return;
             }
-            if (function.ReturnType == CheckedType.Void)
+            if (function.ReturnType == CheckedType.Void && function.ParameterTypes is null)
                 throw new CompilerError("E_POINTER_AUTHORITY", "unproven void helper");
             var scope = new HashSet<string>(StringComparer.Ordinal);
             var usedExclusiveSlots = new HashSet<string>(StringComparer.Ordinal);
@@ -2409,6 +2568,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         WalkFunction(mutableId);
                         break;
                     case PrintRecord record:
+                        outputEffects[id] = true;
                         if (!allowStdio)
                             throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
                         try
@@ -2420,6 +2580,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         { throw new CompilerError("E_STDIO_LITERAL", "invalid Unicode scalar text"); }
                         break;
                     case PrintTemplateRecord template:
+                        outputEffects[id] = true;
                         if (!allowStdio)
                             throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
                         if (template.Holes.Count is < 1 or > 8 || template.Segments.Count != template.Holes.Count + 1 ||
@@ -2433,15 +2594,19 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                                 throw new CompilerError("E_TYPE", "dynamic template requires bound i64");
                         }
                         break;
+                    case InlineTaskStmt t:
+                        WalkInline(t.Task, _functions[id], scope, 0, false);
+                        break;
                     case PrintLine p:
+                        outputEffects[id] = true;
                         if (!allowStdio)
                             throw new CompilerError("E_PERMISSION", "stdio requires host --allow-stdio");
                         if (WalkExpr(p.Value, _functions[id],
                             scope, 0) != CheckedType.Int)
                             throw new CompilerError("E_TYPE", "stdio.println expects int");
                         break;
-                    case TypedIfStmt structured:
-                        VerifyTypedBlock([structured], 0);
+                    case TypedIfStmt or CallStmt or VoidReturnStmt:
+                        VerifyTypedBlock([statement], 0);
                         break;
                     case ConditionalReturnStmt conditional:
                         if (function.ParameterTypes is null ||
@@ -2502,6 +2667,13 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                                 WalkExpr(guard.Value, function, scope, 0) != function.ReturnType)
                                 throw new CompilerError("E_TYPE", "conditional return type mismatch");
                             break;
+                        case CallStmt call:
+                            WalkExpr(call.Call, function, scope, 0);
+                            break;
+                        case VoidReturnStmt:
+                            if (function.ReturnType != CheckedType.Void)
+                                throw new CompilerError("E_RETURN_TYPE", "a value is required");
+                            break;
                         case ReturnStmt ret:
                             if (WalkExpr(ret.Value, function, scope, 0) != function.ReturnType)
                                 throw new CompilerError("E_RETURN_TYPE", "return type mismatch");
@@ -2523,6 +2695,20 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     PureScalar(b.Left, storage, depth + 1) && PureScalar(b.Right, storage, depth + 1),
                 _ => false
             };
+        }
+
+        void WalkInline(InlineTask task, Function owner, HashSet<string> bound, int depth, bool valueRequired)
+        {
+            if (valueRequired && task.Result is null)
+                throw new CompilerError("E_TASK_RETURN_TYPE", "void inline task used as an int");
+            inlineDepth++;
+            try
+            {
+                foreach (var child in task.Prelude) WalkInline(child, owner, bound, depth, false);
+                if (task.Result is not null && WalkExpr(task.Result, owner, bound, depth) != CheckedType.Int)
+                    throw new CompilerError("E_TASK_RETURN_TYPE", "inline task result must be int");
+            }
+            finally { inlineDepth--; }
         }
 
         CheckedType WalkExpr(Expression e, Function owner, HashSet<string> bound, int depth, string? positive = null)
@@ -2555,6 +2741,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     if (WalkExpr(n.Value, owner, bound, depth + 1) != CheckedType.Bool)
                         throw new CompilerError("E_TYPE", "boolean negation requires bool");
                     return CheckedType.Bool;
+                case InlineTask t: WalkInline(t, owner, bound, depth, true); return CheckedType.Int;
                 case Arg a:
                     int parameterIndex = owner.Args.IndexOf(a.Name);
                     if (bound.Contains(a.Name)) return CheckedType.Int;
@@ -2614,6 +2801,9 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                     }
                     if (!(namedStage && owner.Name == NamedStage.Identity && c.Name == NamedStage.Identity))
                         WalkFunction(target);
+                    outputEffects[_symbols[owner.Name]] |= outputEffects[target];
+                    if (inlineDepth > 0 && outputEffects[target])
+                        throw new CompilerError("E_TASK_EFFECT", "pure inline task cannot call an output-producing function");
                     return _functions[target].ReturnType;
                 case Sequence seq:
                     foreach (var item in seq.Items)
@@ -2980,6 +3170,14 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                             il.OpCode(ILOpCode.Ret);
                             il.MarkLabel(skip);
                             break;
+                        case CallStmt call:
+                            Generate(call.Call, f, il, bindings, 0);
+                            if (_functions[_symbols[call.Call.Name]].ReturnType != CheckedType.Void)
+                                il.OpCode(ILOpCode.Pop);
+                            break;
+                        case VoidReturnStmt:
+                            il.OpCode(ILOpCode.Ret);
+                            break;
                         case ReturnStmt ret:
                             Generate(ret.Value, f, il, bindings, 0);
                             il.OpCode(ILOpCode.Ret);
@@ -3037,12 +3235,15 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
                         }
                         il.Call(consoleWriteRecord);
                         break;
+                    case InlineTaskStmt t:
+                        GenerateInline(t.Task, f, il, bindings, 0, false);
+                        break;
                     case PrintLine p:
                         Generate(p.Value, f, il, bindings, 0);
                         il.Call(consoleWriteLine);
                         break;
-                    case TypedIfStmt structured:
-                        EmitTypedBlock([structured]);
+                    case TypedIfStmt or CallStmt or VoidReturnStmt:
+                        EmitTypedBlock([statement]);
                         break;
                     case ConditionalReturnStmt conditional:
                         var skip = il.DefineLabel();
@@ -3081,7 +3282,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             var signature = new BlobBuilder();
             new BlobEncoder(signature).MethodSignature().Parameters(
                 f.Args.Count + (f.Name == NamedStage.Identity ? 1 : 0),
-                r => { if (f.MutableWrite != null) r.Void(); else if (f.ReturnType == CheckedType.Bool) r.Type().Boolean(); else if (f.ReturnType == CheckedType.Float) r.Type().Double(); else r.Type().Int64(); },
+                r => { if (f.ReturnType == CheckedType.Void) r.Void(); else if (f.ReturnType == CheckedType.Bool) r.Type().Boolean(); else if (f.ReturnType == CheckedType.Float) r.Type().Double(); else r.Type().Int64(); },
                 p => {
                     for (int argIndex = 0; argIndex < f.Args.Count; argIndex++)
                     {
@@ -3165,6 +3366,19 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
         }
     }
 
+    private void GenerateInline(InlineTask task, Function owner, InstructionEncoder il,
+        Dictionary<string, int> bindings, int matchDepth, bool valueRequired)
+    {
+        foreach (var child in task.Prelude) GenerateInline(child, owner, il, bindings, matchDepth, false);
+        if (task.Result is null)
+        {
+            if (valueRequired) throw new CompilerError("E_TASK_RETURN_TYPE", "void inline value");
+            return;
+        }
+        Generate(task.Result, owner, il, bindings, matchDepth);
+        if (!valueRequired) il.OpCode(ILOpCode.Pop);
+    }
+
     private void Generate(Expression e, Function f, InstructionEncoder il,
         Dictionary<string, int> bindings, int matchDepth, int callDepth = 0, string? positive = null)
     {
@@ -3199,6 +3413,7 @@ internal sealed class CIL(List<Function> functions, bool allowStdio)
             case BooleanNot n:
                 Generate(n.Value, f, il, bindings, matchDepth, callDepth);
                 il.LoadConstantI4(0); il.OpCode(ILOpCode.Ceq); return;
+            case InlineTask task: GenerateInline(task, f, il, bindings, matchDepth, true); return;
             case Arg a:
                 if (bindings.TryGetValue(a.Name, out var slot)) il.LoadLocal(slot);
                 else il.LoadArgument(f.Args.IndexOf(a.Name));
@@ -3406,11 +3621,12 @@ internal static class Program
             Console.Error.WriteLine("usage: atto-cil input.atto output.dll [--allow-stdio] | atto-cil --typed-scalar-v1 input.atto output.dll");
             return 64;
         }
+        string source = "";
         try
         {
             if (new FileInfo(args[0]).Length > 65536)
                 throw new CompilerError("E_LIMIT", "64 KiB source limit");
-            string source = File.ReadAllText(args[0], new UTF8Encoding(false, true));
+            source = File.ReadAllText(args[0], new UTF8Encoding(false, true));
             // Actor state attachments have a checked target grammar but no
             // verified CIL state layout, startup guard or actor mailbox ABI.
             // Refuse before any generated guest bytes are written.
@@ -3425,7 +3641,12 @@ internal static class Program
             Console.WriteLine($"ATTO_DIRECT_CIL_PASS functions={fns.Count}");
             return 0;
         }
-        catch (CompilerError e) { Console.Error.WriteLine($"{e.Code}: {e.Message}"); return 2; }
+        catch (CompilerError refusal)
+        {
+            var e = UnsupportedFeature.Explain(refusal, source);
+            Console.Error.WriteLine($"{e.Code}: {e.Message}");
+            return 2;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException)
         { Console.Error.WriteLine($"E_IO: {e.Message}"); return 3; }
     }

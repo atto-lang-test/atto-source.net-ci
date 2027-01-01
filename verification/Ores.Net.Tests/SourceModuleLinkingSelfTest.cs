@@ -93,7 +93,7 @@ internal static class SourceModuleLinkingSelfTest
             string identity = "@atto.core/" + name + ".atto";
             Require(sic.Sources.Count(unit => unit.Path == identity) == 1,
                 "core slice/iter/cmp module identity is canonical and unique: " + identity);
-            string sourceDirectory = name == "cmp" ? Path.Combine("library", "core") : "core";
+            string sourceDirectory = name == "cmp" ? Path.Combine("library", "core") : Path.Combine("library", "atto.core");
             byte[] sourceBytes = File.ReadAllBytes(Path.Combine(sourceDirectory, name + ".atto"));
             string expectedHash = Convert.ToHexStringLower(
                 System.Security.Cryptography.SHA256.HashData(sourceBytes));
@@ -257,6 +257,14 @@ internal static class SourceModuleLinkingSelfTest
                 Write("bad.atto", "define pub module " + header + " as pub fnc one(): int { return 1; } end");
                 DottedMain("import module foo from \"./bad.atto\"; pub fnc main(): int { return 1; }");
                 Reject(CompileDotted, "malformed module name: " + header);
+            }
+            foreach (string header in new[] { "class", "trait.foo", "foo.unless", "shared" })
+            {
+                Write("bad.atto", "define pub module " + header + " as pub fnc one(): int { return 1; } end");
+                Reject(CompileDotted, "a reserved word names a module: " + header, "E_RESERVED");
+                DottedMain("define module " + header + " as pub fnc one(): int { return 1; } end pub fnc main(): int { return 1; }");
+                Reject(CompileDotted, "a reserved word names a local module: " + header, "E_RESERVED");
+                DottedMain("import module foo from \"./bad.atto\"; pub fnc main(): int { return 1; }");
             }
             Write("bad.atto", "define pub module foo { pub fnc one(): int { return 1; } end");
             Reject(CompileDotted, "a braced module must close with a brace");
