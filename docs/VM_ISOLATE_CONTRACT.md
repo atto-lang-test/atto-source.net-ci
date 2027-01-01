@@ -71,7 +71,9 @@ entry ABI is provided. Do not rely on `AssemblyLoadContext`, reflection
 emit, runtime CIL generation or process-global mutable statics to isolate
 Native AOT tenants. Untrusted tenants use `IsolationMode.NativeVmIsolate`
 (validated Wasm on the shared native TenantVm core, same process), which
-fails closed until that core is wired in. See `spikes/tenant-vm-dotnet`.
+fails closed in `OresVmHost`. The host library for that core is
+`runtime/Atto.Net.Tenancy`. It runs only guests that the operator reviewed, and
+refuses untrusted ones until the security review.
 
 Tests: `VmIsolateHostTests.Run()` is wired into the existing
 `verification/Ores.Net.Tests/Program.cs` suite; the .NET toolchain must
