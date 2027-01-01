@@ -240,8 +240,11 @@ public static partial class OresStructuredParser
             bool mutable = Take("let");
             if (!mutable) Expect("val");
             NominalType type = ReadType();
-            if (!MailStateType(type))
-                throw Error("STATE", "actor state supports int, bool, String, enum, ActorRef and ActorTargets fields in this version");
+            bool array = StateArrayType(type);
+            if (!array && (type.Array || type.Inverted))
+                throw Error("STATE", "an array in actor state holds int, bool or a plain enum, or is an InvertedArray of such fields");
+            if (!array && !MailStateType(type))
+                throw Error("STATE", "actor state supports int, bool, String, enum, ActorRef, ActorTargets, Array and InvertedArray fields in this version");
             if (type.Targets && mutable) throw Error("STATE", "an ActorTargets field is val");
             string field = Name();
             string initial;
@@ -253,7 +256,9 @@ public static partial class OresStructuredParser
             else initial = "default!";
             Expect(";");
             if (state.Fields.Any(existing => existing.Name == field)) throw Error("DUPLICATE", "state field " + field);
-            state.Fields.Add(new Field(field, type, true, mutable, false, initial));
+            state.Fields.Add(new Field(field, type, true, mutable, array && mutable, initial));
+            if (type.Inverted) stateStores.Add(type.Argument!.Name);
+            else stateArrays |= array;
         }
 
         private bool IsMailActorReference(NominalType type) =>
@@ -346,6 +351,8 @@ public static partial class OresStructuredParser
                     if (state.Fields.Any(field => actor.Helpers.ContainsKey(field.Name)))
                         throw Error("DUPLICATE", "actor state field and method share a name");
                 }
+                foreach (Field field in actor.State?.Fields ?? [])
+                    if (field.Type.Inverted) RequireStateStore(field);
                 ValidateMailMigrations(actor);
                 SwitchScope(sourceByIdentity[actor.Unit], actor.Receive.BodyStart);
                 foreach (NominalType message in actor.Contracts.Keys)
@@ -543,9 +550,15 @@ public static partial class OresStructuredParser
                         : $"get => {TypeCode(fieldType)}.Decode(ReadText({at})); set => WriteText({at}, value.Encode()); }}"));
                     continue;
                 }
+                if (StateArrayType(fieldType))
+                {
+                    Line(1, $"internal {TypeCode(fieldType)} {FieldIdentifier(state.Fields[at].Name)} {{ get => ({TypeCode(fieldType)})ReadArray({at}); set => WriteArray({at}, value); }}");
+                    continue;
+                }
                 string kind = fieldType.Targets ? "Targets" : fieldType == Int ? "Int" : fieldType == Bool ? "Bool" : fieldType == Text ? "Text" : "Actor";
                 Line(1, $"internal {TypeCode(fieldType)} {FieldIdentifier(state.Fields[at].Name)} {{ get => Read{kind}({at}); set => Write{kind}({at}, value); }}");
             }
+            EmitStateArrayCopies(state);
             Line(0, "}");
         }
 

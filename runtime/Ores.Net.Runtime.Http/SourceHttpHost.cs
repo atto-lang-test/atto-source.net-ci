@@ -34,6 +34,7 @@ public sealed class SourceHttpEnvironment
     private readonly List<SourceStageActorRef> _stageActors = [];
     private readonly List<SourceMailActorRef> _mailActors = [];
     private SourceActorDeploy? _deploy;
+    private volatile bool _succeeded; // main returned 0
     internal List<SourceMailActorRef> MailActorList => _mailActors;
     private readonly SourceMailQuiescence _mailQuiescence = new();
     private long _nextMailActor;
@@ -126,6 +127,7 @@ public sealed class SourceHttpEnvironment
                     await ErrorLineAsync(failure.Error.Message);
                     result = 2;
                 }
+                if (CurrentEnvironment.Value is { } environment) environment._succeeded = result == 0;
             }, processIo, outboundHttp, tcpNetwork, sourceErrors: true);
             return terminated ? 143L : result;
         }
@@ -345,7 +347,12 @@ public sealed class SourceHttpEnvironment
             if (outcome != mainTask)
                 await environment.StopListenersAsync();
         });
-        try { await mainTask.ConfigureAwait(false); }
+        try
+        {
+            await mainTask.ConfigureAwait(false);
+            if (deployEndpoint is not null && environment._succeeded && Volatile.Read(ref terminated) == 0)
+                await deployEndpoint.ConfirmStartAsync().ConfigureAwait(false);
+        }
         finally
         {
             try { await monitor.ConfigureAwait(false); }

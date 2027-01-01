@@ -1522,6 +1522,10 @@ public static partial class OresStructuredParser
                         ? (int)value : throw new ArgumentOutOfRangeException(nameof(value));
                 }
 
+                """);
+            // An array that actor state may own says so before it changes.
+            string writing = stateArrays ? " { Writing();" : " =>", growing = stateArrays ? " { Growing(items.Count);" : " =>", end = stateArrays ? " }" : "";
+            output.AppendLine($$"""
                 internal sealed partial class GuestArray<T>
                 {
                     private readonly List<T> items = new();
@@ -1529,12 +1533,12 @@ public static partial class OresStructuredParser
                     internal T Get(long index) => items[checked((int)index)];
                     internal GuestOption<T> GetCopy(long index) => index >= 0 && index < items.Count
                         ? GuestOption<T>.Some(items[(int)index]) : GuestOption<T>.None();
-                    internal void Add(T value) => items.Add(value);
-                    internal void Set(long index, T value) => items[checked((int)index)] = value;
+                    internal void Add(T value){{growing}} items.Add(value);{{end}}
+                    internal void Set(long index, T value){{writing}} items[checked((int)index)] = value;{{end}}
                     internal GuestOption<T> Pop()
                     {
                         if (items.Count == 0) return GuestOption<T>.None();
-                        int last = items.Count - 1;
+                        {{(stateArrays ? "Writing();\n            " : "")}}int last = items.Count - 1;
                         T value = items[last];
                         items.RemoveAt(last);
                         return GuestOption<T>.Some(value);
@@ -1548,6 +1552,9 @@ public static partial class OresStructuredParser
                     }
                 }
 
+                """);
+            if (stateArrays) EmitStateArrayClass();
+            output.AppendLine("""
                 internal sealed partial class GuestOption<T>
                 {
                     private bool present;
@@ -2929,6 +2936,8 @@ public static partial class OresStructuredParser
                 }
                 if (operand.MoveCode is { } move)
                 {
+                    if (binding is not null && StateArrayPlace(binding, operand))
+                        throw Error("OWNERSHIP", "an array cannot be moved out of actor state; change it in place, or put another one there");
                     borrowObserver?.Unavailable("partial move requires the projected ownership graph");
                     if (binding is null || !(binding.Owns || binding == selfBinding || inStateGuard && binding.Writable || InStageActor && !inStateGuard && binding.Type.Name == "ActorMail" && operand.Path == ".value") || HasConflictingLoan(operand, mutable: true) ||
                         binding.MovedProjections.Any(path => Overlaps(path, operand.Path)))
