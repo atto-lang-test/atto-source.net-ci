@@ -100,12 +100,29 @@ internal static class CfgCilEmitter
                 WriteMethod(graph, metadata, bodies, handles, guest, ref refinementViolation));
     }
 
+    // A separate experimental entry point for untrusted loop-capable code.
+    // It does NOT suspend, schedule or grant lifetime fuel; it traps after
+    // bounded block visits. Recursion and calls stay denied by admission.
+    public static void EmitMeteredUntrustedPrototypeLibrary(
+        VerifiedCfgFunction graph, string outputFile)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputFile);
+        if (graph.Parameters.Count != 0 || graph.ResultType != IrValueType.I64)
+            throw new FormatException("Untrusted metered CIL requires parameterless i64 Run");
+        UntrustedLoopFreeCfgAdmission.RequireMetered(graph);
+        MemberReferenceHandle refinementViolation = default;
+        CilEmitter.EmitLibraryCore(outputFile, (metadata, bodies) =>
+            WriteMethod(graph, metadata, bodies, null, null, ref refinementViolation, metered: true));
+    }
+
     private static (int BodyOffset, BlobBuilder Code, BlobBuilder? Locals) WriteMethod(
         VerifiedCfgFunction graph, MetadataBuilder metadata,
         MethodBodyStreamEncoder bodies,
         IReadOnlyDictionary<string, MethodDefinitionHandle>? handles,
         CfgGuestResultEmitter? guest,
-        ref MemberReferenceHandle refinementViolation)
+        ref MemberReferenceHandle refinementViolation,
+        bool metered = false)
     {
             var blocks = graph.Blocks;
             int valueCount = blocks.Sum(b => b.Parameters.Count + b.Instructions.Count);
@@ -119,7 +136,15 @@ internal static class CfgCilEmitter
             // The second part reserves *target-typed* edge scratch slots.
             // Capturing all source values before touching block parameters
             // makes edge assignments simultaneous, including swaps.
-            var types = new IrValueType[valueCount + scratchCount];
+            int originalLocals = valueCount + scratchCount;
+            var types = new IrValueType[originalLocals + (metered ? 2 : 0)];
+            int countdownSlot = originalLocals;
+            int hardFuelSlot = originalLocals + 1;
+            if (metered)
+            {
+                types[countdownSlot] = IrValueType.I64;
+                types[hardFuelSlot] = IrValueType.I64;
+            }
             var targetScratch = new Dictionary<string, int[]>(StringComparer.Ordinal);
             var targetParameters = new Dictionary<string, IReadOnlyList<CfgParameter>>(
                 StringComparer.Ordinal);
@@ -140,7 +165,7 @@ internal static class CfgCilEmitter
                 targetScratch.Add(block.Name, slots);
                 targetParameters.Add(block.Name, block.Parameters);
             }
-            if (nextScratch != types.Length)
+            if (nextScratch != originalLocals)
                 throw new FormatException("CFG local layout is inconsistent");
 
             var signatureBlob = new BlobBuilder();
@@ -182,9 +207,48 @@ internal static class CfgCilEmitter
             var tryStart = protectedBlock is null ? default : il.DefineLabel();
             var handlerEnd = protectedBlock is null ? default : il.DefineLabel();
 
+            if (metered)
+            {
+                // Both counters are compiler-private CIL local slots, never
+                // addressable from the guest CFG. Fairness and hard fuel use
+                // distinct slots. No host call on the hot block-entry path.
+                il.LoadConstantI8(128);
+                il.StoreLocal(countdownSlot);
+                il.LoadConstantI8(4096);
+                il.StoreLocal(hardFuelSlot);
+            }
+
             // The input list is not required to put its entry block first.
             // A jump to the entry is explicit; there is no implicit fallthrough.
             il.Branch(ILOpCode.Br, labels[graph.Entry]);
+
+            void MeterBlockEntry()
+            {
+                // One decrement/branch per verified CFG block visitation.
+                // This charges cycles, including nested CFG loops; not a
+                // source-level "every 128 backedges" parity claim. Once per
+                // 128 visits update the hard per-call quota. At depletion,
+                // throw null: CLR raises NullReferenceException and does
+                // NOT expose an unowned resumable guest stack to a scheduler.
+                var continueEntry = il.DefineLabel();
+                il.LoadLocal(countdownSlot);
+                il.LoadConstantI8(1);
+                il.OpCode(ILOpCode.Sub);
+                il.StoreLocal(countdownSlot);
+                il.LoadLocal(countdownSlot);
+                il.Branch(ILOpCode.Brtrue, continueEntry);
+                il.LoadConstantI8(128);
+                il.StoreLocal(countdownSlot);
+                il.LoadLocal(hardFuelSlot);
+                il.LoadConstantI8(128);
+                il.OpCode(ILOpCode.Sub);
+                il.StoreLocal(hardFuelSlot);
+                il.LoadLocal(hardFuelSlot);
+                il.Branch(ILOpCode.Brtrue, continueEntry);
+                il.OpCode(ILOpCode.Ldnull);
+                il.OpCode(ILOpCode.Throw);
+                il.MarkLabel(continueEntry);
+            }
 
             void Transfer(string destination, IReadOnlyList<int> arguments, bool leave = false)
             {
@@ -212,6 +276,8 @@ internal static class CfgCilEmitter
                 il.MarkLabel(labels[block.Name]);
                 bool isProtected = block.OverflowTarget is not null;
                 bool isHandler = protectedBlock?.OverflowTarget == block.Name;
+                // Outside the protected range, so a depleted quota is never caught there.
+                if (metered && !isHandler) MeterBlockEntry();
                 if (isProtected)
                 {
                     // Ordinary branches land just outside the protected range.
@@ -219,6 +285,7 @@ internal static class CfgCilEmitter
                     il.MarkLabel(tryStart);
                 }
                 if (isHandler) il.OpCode(ILOpCode.Pop);
+                if (metered && isHandler) MeterBlockEntry();
                 foreach (var op in block.Instructions)
                 {
                     switch (op.Opcode)
@@ -227,6 +294,7 @@ internal static class CfgCilEmitter
                             il.LoadArgument(checked((int)op.I64Constant!.Value));
                             break;
                         case CfgOpcode.Call:
+                        case CfgOpcode.CallVoid:
                         case CfgOpcode.TrapCall:
                             if (handles is null || op.Target is null ||
                                 !handles.TryGetValue(op.Target, out var callee) ||
@@ -241,6 +309,7 @@ internal static class CfgCilEmitter
                             foreach (int argument in op.Arguments)
                                 il.LoadLocal(argument);
                             il.Call(callee);
+                            if (op.Opcode == CfgOpcode.CallVoid) continue; // nothing to store
                             break;
                         case CfgOpcode.ConstantI64:
                             il.LoadConstantI8(op.I64Constant!.Value);
@@ -536,7 +605,7 @@ internal static class CfgCilEmitter
             // stores its result immediately. Only multi-operand calls exceed
             // two stack slots; control-flow edges never merge stacks.
             int maxStack = Math.Max(2, blocks.SelectMany(b => b.Instructions)
-                .Where(op => op.Opcode is CfgOpcode.Call or CfgOpcode.TrapCall or CfgOpcode.GuestTextReplaceLiteral)
+                .Where(op => op.Opcode is CfgOpcode.Call or CfgOpcode.CallVoid or CfgOpcode.TrapCall or CfgOpcode.GuestTextReplaceLiteral)
                 .Select(op => op.Arguments!.Count).DefaultIfEmpty(0).Max());
             int offset = bodies.AddMethodBody(il, maxStack: maxStack,
                 localVariablesSignature: signature,

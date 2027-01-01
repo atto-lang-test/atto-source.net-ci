@@ -83,7 +83,9 @@ public enum CfgOpcode
     CheckRefinement,
     // Coverage counter (I64Constant is the site). With Left, counts only when Left is false.
     // Emitted only by compile-coverage-v1.
-    CoverageHit
+    CoverageHit,
+    // Static call of a void method, for its effects only. Its Bool slot is never written or read.
+    CallVoid
 }
 
 public readonly record struct CfgParameter(int Id, IrValueType Type);
@@ -464,6 +466,20 @@ public static class OresCfgVerifier
                             throw new FormatException("Unverified CFG static call");
                         for (int arg = 0; arg < op.Arguments.Count; arg++)
                             Use(i, opIndex, op.Arguments[arg], callee.ParameterTypes[arg]);
+                        break;
+                    }
+                    case CfgOpcode.CallVoid:
+                    {
+                        RequireType(op.Type, IrValueType.Bool);
+                        if (op.Target is null || op.Arguments is null ||
+                            op.I64Constant is not null || op.BoolConstant is not null ||
+                            op.Left is not null || op.Right is not null ||
+                            callees is null || !callees.TryGetValue(op.Target, out var effect) ||
+                            effect.ResultType != IrValueType.Void ||
+                            op.Arguments.Count != effect.ParameterTypes.Count)
+                            throw new FormatException("Unverified CFG void call");
+                        for (int arg = 0; arg < op.Arguments.Count; arg++)
+                            Use(i, opIndex, op.Arguments[arg], effect.ParameterTypes[arg]);
                         break;
                     }
                     case CfgOpcode.GuestErrorLiteral:

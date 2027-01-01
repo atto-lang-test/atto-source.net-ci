@@ -34,8 +34,9 @@ public interface IAttoDurableActorStoreV1
     /// <summary>Become the key's owner. Every earlier owner's writes are refused from now on.</summary>
     AttoDurableActivationV1 Activate(AttoDurableAddressV1 address);
     /// <summary>Consume the oldest message, and save the next state and the outputs with it.</summary>
+    /// <param name="convertedFrom">The schema of the stored state if <paramref name="next"/> has another one.</param>
     void Commit(AttoDurableAddressV1 address, long epoch, string consumed, AttoDurableSnapshotV1 next,
-        IReadOnlyList<AttoDurableRecordV1> outputs);
+        IReadOnlyList<AttoDurableRecordV1> outputs, string? convertedFrom = null);
     void Acknowledge(AttoDurableAddressV1 address, long epoch, string outputId);
 }
 
@@ -115,7 +116,7 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
     }
 
     public bool Bootstrap(AttoDurableAddressV1 a, string schema, byte[] state) => Transaction(() =>
-            Change(
+        Change(
                 "INSERT OR IGNORE INTO durable_actors "
                 + "(tenant,workflow,run,node,format_version,schema_version,code_generation,state_version,state,state_sha256) "
                 + "VALUES (?1,?2,?3,?4,0,0,?5,0,?6,?7)",
@@ -152,14 +153,14 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
             At(a, limit), row => new AttoDurableRecordV1(row.Text(0), row.Blob(1)));
 
     public void Commit(AttoDurableAddressV1 a, long epoch, string consumed, AttoDurableSnapshotV1 next,
-        IReadOnlyList<AttoDurableRecordV1> outputs) => Transaction(() => {
+        IReadOnlyList<AttoDurableRecordV1> outputs, string? convertedFrom = null) => Transaction(() => {
         RequireOwner(a, epoch);
         if (Inbox(a, 1) is not [var oldest] || oldest.Id != consumed)
             throw new InvalidOperationException("not the oldest pending delivery: " + consumed);
         Change($"UPDATE durable_inbox SET consumed=1, payload=x'' WHERE {Key} AND delivery_id=?5", At(a, consumed));
-        if (Change($"UPDATE durable_actors SET state_version=?5, state=?6, state_sha256=?7 "
-            + $"WHERE {Key} AND state_version=?5-1 AND code_generation=?8",
-            At(a, next.Version, Checked(next.State), Digest(next.State), next.Schema)) != 1)
+        if (Change($"UPDATE durable_actors SET state_version=?5, state=?6, state_sha256=?7, code_generation=?8 "
+            + $"WHERE {Key} AND state_version=?5-1 AND code_generation=?9",
+            At(a, next.Version, Checked(next.State), Digest(next.State), next.Schema, convertedFrom ?? next.Schema)) != 1)
             throw new InvalidOperationException("the saved state is not the one this turn began with");
         foreach (var output in outputs)
             Change(

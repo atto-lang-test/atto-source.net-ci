@@ -73,8 +73,16 @@ public sealed record AttoDurableMoveV1(AttoDurableStatusV1 Status, long Epoch);
 /// restart by itself: a message that always crashes would run forever, and an
 /// owner that was replaced would take the key back.</para>
 ///
-/// <para>Not provided: state schema changes, resources or children held between
-/// messages, and choosing owners. Host use only.</para>
+/// <para><b>State of another version</b> is converted by the rules of a hot
+/// upgrade (<see cref="ActorCodeRouteV1"/>): an <c>upgrade from</c> block that
+/// names exactly the saved fields, or else the derived rule. The result is saved
+/// together with the key's first message, so until then the earlier version can
+/// still continue the key. Afterwards it needs the later version's <c>downgrade
+/// to</c> block (<c>newer</c> in the constructor). A key whose state cannot be
+/// converted stops, unchanged.</para>
+///
+/// <para>Not provided: resources or children held between messages, and choosing
+/// owners. Host use only.</para>
 /// </summary>
 public sealed class AttoDurableKeyedActorsV1 : IDisposable
 {
@@ -92,6 +100,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     {
         public readonly long Epoch = saved.Epoch;
         public long Version = saved.Snapshot.Version;
+        /// <summary>Of the stored state. It changes when the first message after an upgrade is saved.</summary>
+        public string Schema = saved.Snapshot.Schema;
         /// <summary>Not started yet while null.</summary>
         public OresVmHost.ActorTicket? Actor;
         public readonly Queue<AttoDurableRecordV1> Pending = new(saved.Inbox);
@@ -130,13 +140,19 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private readonly Shard[] _shards;
     private readonly string[] _fieldNames;
     private readonly bool _takesMail;
+    private readonly ActorCodeGenerationV1? _newer;
     private volatile bool _closed;
 
     /// <summary>Shards start spread over the nodes in order, at epoch 1. Every node must run the same code.</summary>
     /// <param name="sink">Receives the key, the reply's id, which is the same each time it is delivered, and the reply.</param>
     /// <param name="drainDeadline">How long a move waits for a message that is running on another carrier.</param>
+    /// <param name="newer">
+    /// When going back to an earlier version: the version that ran before, whose
+    /// <c>downgrade to</c> block continues the keys it saved.
+    /// </param>
     public AttoDurableKeyedActorsV1(IAttoDurableActorStoreV1 store, string tenant, string domain, string actorType,
-        int shardCount, IReadOnlyList<AttoShardNodeV1> nodes, Action<string, string, long> sink, TimeSpan? drainDeadline = null)
+        int shardCount, IReadOnlyList<AttoShardNodeV1> nodes, Action<string, string, long> sink, TimeSpan? drainDeadline = null,
+        ActorCodeGenerationV1? newer = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         ArgumentException.ThrowIfNullOrWhiteSpace(tenant);
@@ -151,7 +167,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         var first = nodes[0].Code;
         _fieldNames = FieldNames(first, actorType);
         _takesMail = first.ProtocolCanonical.Contains("|on_message(int)", StringComparison.Ordinal);
-        _schema = "state:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(first.StateDescriptor)));
+        _schema = SchemaOf(first);
+        _newer = newer;
         foreach (var node in nodes) {
             if (node.FirstActorId == 0) throw new ArgumentException("actor ids start at 1", nameof(nodes));
             if (node.Code.ImageId != first.ImageId || node.Code.StateDescriptor != first.StateDescriptor
@@ -164,6 +181,9 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         for (var i = 0; i < shardCount; i++)
             _shards[i] = new Shard(new Tenure(_nodes[nodes[i % nodes.Count].Name], 1));
     }
+
+    private static string SchemaOf(ActorCodeGenerationV1 code) =>
+        "state:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(code.StateDescriptor)));
 
     private static string[] FieldNames(ActorCodeGenerationV1 code, string actorType)
     {
@@ -283,8 +303,6 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private Active? Activate(Shard s, Tenure tenure, string key)
     {
         var saved = _store.Activate(At(key));
-        if (saved.Snapshot.Schema != _schema) throw new InvalidOperationException("saved by a version with another state schema");
-        var state = DecodeState(saved.Snapshot.State);
         var active = new Active(saved);
         tenure.Active.Add(key, active); // first, so a message the sink sends to this key is seen
         foreach (var output in saved.Outbox) Deliver(key, saved.Epoch, output);
@@ -293,10 +311,31 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
             tenure.Active.Remove(key);
             return null;
         }
-        var (host, isolate, code) = (tenure.Owner.At.Host, tenure.Owner.At.Isolate, tenure.Owner.At.Code);
-        active.Actor = host.RegisterActor(isolate, tenure.Owner.NextActorId());
-        host.ConfigureNamedActorState(isolate, active.Actor, _actorType, code.LayoutIdentity, state);
+        Start(tenure.Owner, active, saved.Snapshot);
         return active;
+    }
+
+    /// <summary>Give a new actor the saved state, converted if another version saved it.</summary>
+    private void Start(Node owner, Active active, AttoDurableSnapshotV1 saved)
+    {
+        var (host, isolate, code) = (owner.At.Host, owner.At.Isolate, owner.At.Code);
+        var (names, fields) = DecodeState(saved.State);
+        var descriptor = $"atto.actor.state.v1|{_actorType}|" + string.Concat(names.Select((name, i) =>
+            $"{i}:{name}:{(fields[i].Kind == Kind.Boolean ? "bool" : "int")}:mut|"));
+        var layout = ActorCodeRouteV1.LayoutIdentityOf(descriptor, fields)!;
+        if (saved.Schema == _schema && (layout != code.LayoutIdentity || !names.SequenceEqual(_fieldNames)))
+            throw new InvalidOperationException("the saved state does not have this actor's fields");
+        active.Actor = host.RegisterActor(isolate, owner.NextActorId());
+        host.ConfigureNamedActorState(isolate, active.Actor, _actorType, layout, fields);
+        if (saved.Schema == _schema) return;
+        var downgrades = _newer is not null && saved.Schema == SchemaOf(_newer) ? _newer.DowngradesTo : null;
+        var status = ActorCodeRouteV1.ConvertState(host, isolate, active.Actor, descriptor, downgrades, code);
+        if (status == OresVmHost.AttoActorStateUpgradeStatus.Ok) return;
+        var refused = OresVmHost.ActorStateMigrationRefusalsV1(descriptor, code.StateDescriptor, code.ConstantInitialized);
+        throw new InvalidOperationException("saved by a version with another state schema: "
+            + (status == OresVmHost.AttoActorStateUpgradeStatus.Declined ? "the migration block failed"
+                : string.Join(", ", refused?.Select(r => $"{r.Kind.ToString().ToLowerInvariant()} field {r.Field}") ?? [])
+                    + $" ({status})"));
     }
 
     /// <summary>The turn is over. Save it, then let its reply out.</summary>
@@ -307,7 +346,9 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
             throw new InvalidOperationException("the actor's state cannot be saved after this message: " + status);
         var message = a.Pending.Peek();
         var output = new AttoDurableRecordV1(message.Id + "/0", EncodeInt(reply));
-        _store.Commit(At(key), a.Epoch, message.Id, new(_schema, a.Version + 1, EncodeState(state)), [output]);
+        _store.Commit(At(key), a.Epoch, message.Id, new(_schema, a.Version + 1, EncodeState(state)), [output],
+            a.Schema == _schema ? null : a.Schema);
+        a.Schema = _schema;
         a.Version++;
         a.Pending.Dequeue();
         Deliver(key, a.Epoch, output);
@@ -443,7 +484,9 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         ? BinaryPrimitives.ReadInt64BigEndian(bytes.AsSpan(1))
         : throw new InvalidOperationException("the stored message is not an int");
 
-    private byte[] EncodeState(ReadOnlySpan<OresVmHost.ActorStateField> state)
+    private byte[] EncodeState(ReadOnlySpan<OresVmHost.ActorStateField> state) => EncodeState(_fieldNames, state);
+
+    private static byte[] EncodeState(string[] names, ReadOnlySpan<OresVmHost.ActorStateField> state)
     {
         using var bytes = new MemoryStream();
         Span<byte> word = stackalloc byte[8];
@@ -451,7 +494,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         BinaryPrimitives.WriteInt32BigEndian(word, state.Length);
         bytes.Write(word[..4]);
         for (var i = 0; i < state.Length; i++) {
-            var name = Encoding.UTF8.GetBytes(_fieldNames[i]);
+            var name = Encoding.UTF8.GetBytes(names[i]);
             BinaryPrimitives.WriteUInt16BigEndian(word, checked((ushort)name.Length));
             bytes.Write(word[..2]);
             bytes.Write(name);
@@ -465,21 +508,29 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         return bytes.ToArray();
     }
 
-    /// <summary>Accepts exactly what <see cref="EncodeState"/> writes for this actor's fields.</summary>
-    private OresVmHost.ActorStateField[] DecodeState(byte[] bytes)
+    /// <summary>The fields of any version's state. Accepts exactly what <see cref="EncodeState(string[], ReadOnlySpan{OresVmHost.ActorStateField})"/> writes.</summary>
+    private static (string[] Names, OresVmHost.ActorStateField[] Fields) DecodeState(byte[] bytes)
     {
-        var fields = _nodes.Values.First().At.Code.Fields;
-        var state = new OresVmHost.ActorStateField[fields.Length];
-        var at = 12;
-        for (var i = 0; i < state.Length; i++) {
-            at += 3 + Encoding.UTF8.GetByteCount(_fieldNames[i]);
-            var size = fields[i].Kind == Kind.Boolean ? 1 : 8;
-            if (at + size > bytes.Length) break;
-            state[i] = fields[i].Kind == Kind.Boolean ? new(Kind.Boolean, BooleanDefault: bytes[at] != 0)
-                : new(Kind.Int64, Int64Default: BinaryPrimitives.ReadInt64BigEndian(bytes.AsSpan(at)));
-            at += size;
+        var names = new List<string>();
+        var fields = new List<OresVmHost.ActorStateField>();
+        try {
+            for (var rest = bytes.AsSpan(12); !rest.IsEmpty;) {
+                var end = 2 + BinaryPrimitives.ReadUInt16BigEndian(rest);
+                names.Add(Encoding.UTF8.GetString(rest[2..end]));
+                var kind = (Kind)rest[end];
+                fields.Add(kind switch {
+                    Kind.Int64 => new(kind, Int64Default: BinaryPrimitives.ReadInt64BigEndian(rest[(end + 1)..])),
+                    Kind.Boolean => new(kind, BooleanDefault: rest[end + 1] != 0),
+                    _ => throw new InvalidOperationException($"field {names[^1]} of the saved state has a type that .NET actors do not support")
+                });
+                rest = rest[(end + (kind == Kind.Boolean ? 2 : 9))..];
+            }
         }
-        return state.All(field => field.Kind != 0) && EncodeState(state).AsSpan().SequenceEqual(bytes) ? state
-            : throw new InvalidOperationException("the saved state does not have this actor's fields");
+        catch (Exception failure) when (failure is ArgumentException or IndexOutOfRangeException) {
+            throw new InvalidOperationException("the saved state is not readable", failure);
+        }
+        var (read, values) = (names.ToArray(), fields.ToArray());
+        return EncodeState(read, values).AsSpan().SequenceEqual(bytes) ? (read, values)
+            : throw new InvalidOperationException("the saved state is not readable");
     }
 }

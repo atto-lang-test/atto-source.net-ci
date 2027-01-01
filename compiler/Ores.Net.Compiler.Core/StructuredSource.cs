@@ -90,6 +90,8 @@ public sealed record StructuredOverflowCatchReturn(
     long MatchValue, long? FallbackValue) : StructuredStmt(At);
 // Explicit return; and compiler-inserted void fallthrough share a terminator.
 public sealed record StructuredReturnVoid(int At) : StructuredStmt(At);
+// A call of a void function or method, which can only stand alone.
+public sealed record StructuredCallVoid(int At, StructuredCall Call) : StructuredStmt(At);
 public sealed record StructuredIf(int At, StructuredExpr Condition,
     IReadOnlyList<StructuredStmt> Then, IReadOnlyList<StructuredStmt>? Else)
     : StructuredStmt(At);
@@ -425,6 +427,10 @@ public static partial class OresStructuredParser
         // unsupported top-level class/actor before either reaches lowering.
         int braceDepth = 0;
         int firstNominalOffset = -1;
+        // Methods declared outside classes that have no fields; null until a declaration asks.
+        HashSet<string>? receiverClasses = null;
+        bool AdmitsReceiverMethods() => (receiverClasses ??= linking is null && frozenNamespace is null &&
+            !productionGuard ? ReadReceiverMethodClasses(source) : []).Count != 0;
         while (true)
         {
             var token = lexer.Read();
@@ -586,7 +592,7 @@ public static partial class OresStructuredParser
                 if (methodIndex == 0 ||
                     (tokens[methodIndex - 1].Text != "fnc" &&
                      tokens[methodIndex - 1].Text != "routine"))
-                    throw new FormatException(
+                    if (methodIndex != receiverAt - 3 || !AdmitsReceiverMethods()) throw new FormatException(
                         $"MTD_RECEIVER_NATIVEAOT_UNSUPPORTED: typed receiver methods need nominal class slots, borrow checking and CIL lowering at offset {tokens[methodIndex].Offset}");
             }
             // Canonical type-first mtd (Foo self) and (Foo mut self)
@@ -607,7 +613,7 @@ public static partial class OresStructuredParser
                 if (methodIndex == 0 ||
                     (tokens[methodIndex - 1].Text != "fnc" &&
                      tokens[methodIndex - 1].Text != "routine"))
-                    throw new FormatException(
+                    if (methodIndex != receiverAt - 4 || !AdmitsReceiverMethods()) throw new FormatException(
                         $"MTD_RECEIVER_NATIVEAOT_UNSUPPORTED: typed receiver methods need nominal actor/class slots, ownership and CIL lowering at offset {tokens[methodIndex].Offset}");
             }
             if (token.Text == "{") braceDepth++;
@@ -643,7 +649,7 @@ public static partial class OresStructuredParser
 
         RejectActorPipe(tokens); // deny source graphs before CFG/CIL admission
         RejectUnsupportedMutableSharing(tokens);
-        if (firstNominalOffset >= 0)
+        if (firstNominalOffset >= 0 && !AdmitsReceiverMethods())
         {
             RejectDuplicateNominalMethodSlots(tokens);
             // Duplicate declarations are diagnosed above, but valid source
@@ -764,7 +770,8 @@ public static partial class OresStructuredParser
         if (linking is null && frozenNamespace is null && !strictConditionals)
             tokens = ScheduleClosedScalarCallables(tokens);
         var reader = new Reader(tokens, linking, sourceText: source, productionGuard: productionGuard,
-            strictConditionals: strictConditionals, allowDeferredStdout: allowDeferredStdout);
+            strictConditionals: strictConditionals, allowDeferredStdout: allowDeferredStdout,
+            receiverClasses: receiverClasses is { Count: > 0 } ? receiverClasses : null);
         if (frozenNamespace is not null)
             return reader.ReadFrozenNamespace(frozenNamespace, frozenExports!, frozenMethodPrefix, frozenResolve, frozenNamespaceResolve);
         return linking is null
@@ -1532,10 +1539,12 @@ public static partial class OresStructuredParser
     private sealed partial class Reader(List<Token> tokens, LinkedModuleContext? linking = null,
         bool allowCoreNamespace = false, bool productionGuard = false,
         bool strictConditionals = false, bool allowDeferredStdout = false, string? sourceText = null,
-        string? expectedPackageNamespace = null, bool allowNominalNamedNamespace = false)
+        string? expectedPackageNamespace = null, bool allowNominalNamedNamespace = false,
+        HashSet<string>? receiverClasses = null)
     {
+        // ClassName marks an instance of a class without fields: not a value, only a receiver.
         private sealed record LocalBinding(IrValueType Type, StructuredBindingKind Kind,
-            long? ConstantValue, string? StorageName = null);
+            long? ConstantValue, string? StorageName = null, string? ClassName = null);
         private readonly List<Dictionary<string, LocalBinding>> scopes = new();
         private readonly List<HashSet<string>> localTypeScopes = new();
         // File-prefix scalar denotations use exactly the existing checked CIL
@@ -2176,6 +2185,7 @@ public static partial class OresStructuredParser
                 if (!entry && (Current.Text.Length == 0 || outsideModule is not null && Current.Text == moduleEnd))
                     return Finish("library", Array.Empty<StructuredStmt>());
                 declarationSeen = true;
+                if (TakeReceiverClass()) continue;
                 bool defined = false, exposed = false;
                 while (Current.Text is "define" or "pub")
                 {
@@ -2203,6 +2213,13 @@ public static partial class OresStructuredParser
                 {
                     if (frozenProvider) throw Error("E_UNSUPPORTED: frozen provider supports ordinary root functions only");
                     marked = Take("routine");
+                }
+                ReceiverHeader? receiver = null;
+                if (!marked && receiverClasses is not null && Take("mtd"))
+                {
+                    if (trapped) throw Error("E_UNSUPPORTED: trap on a method is not lowered");
+                    receiver = ReadReceiver();
+                    marked = true;
                 }
                 int at = Current.Offset;
                 IrValueType? prefixResult = null;
@@ -2233,7 +2250,7 @@ public static partial class OresStructuredParser
                 // This NativeAOT slice does not lower once-only initialization
                 // barriers. Do not silently compile a lifecycle hook into an
                 // ordinary public CIL method reachable through imports.
-                if (name == "init")
+                if (name == "init" && receiver is null)
                     throw Error("module init requires once-only reachable initialization lowering");
                 if (Take("<"))
                 {
@@ -2290,6 +2307,7 @@ public static partial class OresStructuredParser
                     throw Error("Tuple-v2 shorthand parameter requires typed tuple ownership/ABI lowering");
                 var parameters = new List<StructuredParameter>();
                 var parameterTypes = new Dictionary<string, LocalBinding>(StringComparer.Ordinal);
+                if (receiver is { Named: true }) parameterTypes.Add("self", Instance(receiver.ClassName));
                 if (Current.Text != ")")
                 {
                     do
@@ -2351,7 +2369,7 @@ public static partial class OresStructuredParser
                 }
                 if (resultType == IrValueType.FixedArrayI64)
                     throw Error("E_ARRAY_ABI_UNSUPPORTED: fixed array method results need verified scalar layout ABI");
-                if (name == "main" && entry && (outsideModule is null || mayFillFile && BodyEndsModuleAndFile()))
+                if (name == "main" && receiver is null && entry && (outsideModule is null || mayFillFile && BodyEndsModuleAndFile()))
                 {
                     if (visible.ContainsKey(name)) throw Error("Entry main conflicts with an imported callable");
                     activeReturnType = IrValueType.I64;
@@ -2366,7 +2384,12 @@ public static partial class OresStructuredParser
                     throw Error("E_DUPLICATE: provider callable shadows namespace binding");
                 // A module member may reuse the name of a function outside the
                 // module, but not of an import or of another member.
-                if (outsideModule is null ? visible.ContainsKey(name)
+                if (receiver is not null)
+                {
+                    if (FindMethod(receiver.ClassName, name, parameters.Count) is not null)
+                        throw new FormatException($"Duplicate method {receiver.ClassName}.{name}/{parameters.Count} at offset {at}");
+                }
+                else if (outsideModule is null ? visible.ContainsKey(name)
                     : moduleMembers.ContainsKey(name) || linking?.Bindings.ContainsKey(name) == true)
                     throw new FormatException($"Duplicate typed helper at offset {at}");
                 if (functions.Count + (trapped ? 2 : 1) > MaxHelpers)
@@ -2374,10 +2397,12 @@ public static partial class OresStructuredParser
                 // All helper bodies now share the same checked typed block
                 // parser as main. The separate MethodDef ABI isolates locals.
                 activeReturnType = resultType;
+                methodClass = receiver?.ClassName;
                 scopes.Add(parameterTypes);
                 var (helperBody, helperReturns) = arrowReturn && Current.Text == "::"
                     ? CommaBody(0) : CallableBlock(prefixResult.HasValue);
                 scopes.RemoveAt(scopes.Count - 1);
+                methodClass = null;
                 if (!helperReturns && resultType != IrValueType.Void)
                     throw Error("RETURN_EXPLICIT_REQUIRED: not every non-void helper path returns");
                 if (!helperReturns && resultType == IrValueType.Void)
@@ -2391,6 +2416,12 @@ public static partial class OresStructuredParser
                 StructuredExpr? inlineReturn =
                     helperBody.Count == 1 && helperBody[0] is StructuredReturn only
                         ? only.Value : null;
+                if (receiver is not null)
+                {
+                    AddMethod(receiver.ClassName, name, exposed, Array.AsReadOnly(parameters.ToArray()),
+                        resultType, inlineReturn, helperBody);
+                    continue;
+                }
                 string path = outsideModule is null ? name : declaredModule + "." + name;
                 // A module that fills its file keeps the plain member names in the
                 // emitted assembly, so a first module takes them until it has ended.
@@ -3055,6 +3086,7 @@ public static partial class OresStructuredParser
             if (Current.Text == "const" && index + 1 < tokens.Count && tokens[index + 1].Text == "[")
                 throw Error("E_DESTRUCTURE_ARRAY_UNSUPPORTED: checked array capture layout required");
             if (StartsNamedAggregate()) return NamedAggregate(depth, at);
+            if (StartsInstance()) return (ReadInstance(at), false);
             if (Current.Text is "class" or "actor" ||
                 (Current.Text == "define" && index + 1 < tokens.Count &&
                  (tokens[index + 1].Text is "class" or "actor")))
@@ -3816,6 +3848,7 @@ public static partial class OresStructuredParser
                 // Even a constant-true loop is not accepted as a return proof.
                 return (new StructuredWhile(at, condition, body), false);
             }
+            if (ReadCallStatement(depth, at) is { } called) return (called, false);
             var assignment = ReadLocalUpdate(depth, at, false);
             Expect(";");
             return (assignment, false);
@@ -4045,6 +4078,7 @@ public static partial class OresStructuredParser
             if (name.Length is < 1 or > MaxIdentifier ||
                 !PortableUnicodeIdentifier.IsName(name) ||
                 name.StartsWith(TrappedBodyPrefix, StringComparison.Ordinal) ||
+                receiverClasses is not null && name.StartsWith(MethodPrefix, StringComparison.Ordinal) ||
                 name is "if" or "ifnot" or "unless" or "else" or "while" or "loop" or "break" or "continue" or "return" or "let"
                     or "int" or "bool" or "true" or "false" or "and" or "or" or "xor"
                     or "define" or "pub" or "fnc" or "const" or "val" or "final"
@@ -4062,7 +4096,9 @@ public static partial class OresStructuredParser
         private LocalBinding Lookup(string name, int at)
         {
             for (int i = scopes.Count - 1; i >= 0; i--)
-                if (scopes[i].TryGetValue(name, out var binding)) return binding;
+                if (scopes[i].TryGetValue(name, out var binding))
+                    return binding.ClassName is null ? binding : throw new FormatException(
+                        $"E_UNSUPPORTED: '{name}' is a class instance, which can only be used to call its methods at offset {at}");
             throw new FormatException($"Undefined local '{name}' at offset {at}");
         }
 
@@ -4325,7 +4361,7 @@ public static partial class OresStructuredParser
             var call = new StructuredCall(at, target.Name,
                 Array.AsReadOnly(new StructuredExpr[] { input }), target.ResultType);
             expressionHeights.Add(call, height);
-            return call;
+            return RequireValue(call);
         }
         private StructuredExpr Conditional(int depth)
         {
@@ -4764,6 +4800,8 @@ public static partial class OresStructuredParser
             if (Take("trap") || Take("trap!")) return TrapOperand(offset, depth);
             if (Take("Ok")) return TaggedPostfix(NewResult(offset, success: true, depth), depth);
             if (Take("Err")) return TaggedPostfix(NewResult(offset, success: false, depth), depth);
+            if (receiverClasses is not null && Current.Text == "new" && tokens[index + 1].Text != "Error")
+                return MethodValue(NewInstance(), offset, depth);
             if (Take("new") || Current.Text == "Error")
             {
                 Expect("Error");
@@ -4944,6 +4982,8 @@ public static partial class OresStructuredParser
                 };
             }
             bool localBinding = scopes.Any(scope => scope.ContainsKey(name));
+            if (localBinding && Current.Text == "." && InstanceClass(name) is { } className)
+                return MethodValue(className, offset, depth);
             // Option methods on local values must not be reinterpreted as
             // linked module qualification or static method dispatch.
             if (localBinding && Lookup(name, offset).Type is var taggedType &&
@@ -5034,39 +5074,8 @@ public static partial class OresStructuredParser
                 if (target is null&&!visible.TryGetValue(name, out target))
                     throw new FormatException(
                         $"Undefined, recursive or forward typed helper call at offset {offset}");
-                var args = new List<StructuredExpr>();
-                if (Current.Text != ")")
-                {
-                    do
-                    {
-                        if (args.Count >= MaxParameters)
-                            throw Error("Typed helper call argument budget exceeded");
-                        if (scalarGeneric && index + 1 < tokens.Count && tokens[index + 1].Text == ":")
-                        {
-                            string label = Name();
-                            Expect(":");
-                            if (args.Count != 0 || label != target.Parameters[0].Name)
-                                throw Error("E_GENERIC_BINDER: invalid named runtime argument");
-                        }
-                        args.Add(args.Count < target.Parameters.Count
-                            ? ExpectedExpr(depth + 1, target.Parameters[args.Count].Type)
-                            : Expr(depth + 1));
-                    }
-                    while (Take(","));
-                }
-                Expect(")");
-                if (args.Count != target.Parameters.Count)
-                    throw new FormatException($"Typed helper call arity mismatch at offset {offset}");
-                for (int i = 0; i < args.Count; i++)
-                    Require(args[i], target.Parameters[i].Type, "Typed helper argument type mismatch");
-                int height = 1;
-                foreach (var arg in args) height = Math.Max(height, Height(arg) + 1);
-                if (height > MaxDepth)
-                    throw new FormatException($"Typed helper call AST depth exceeds limit at offset {offset}");
-                var node = new StructuredCall(offset, target.Name,
-                    Array.AsReadOnly(args.ToArray()), target.ResultType);
-                expressionHeights.Add(node, height);
-                return TaggedPostfix(node, depth);
+                return TaggedPostfix(RequireValue(ReadArguments(target, offset, depth,
+                    scalarGeneric ? target.Parameters[0].Name : null)), depth);
             }
             var binding = Lookup(name, offset);
             if (binding.Kind == StructuredBindingKind.Const && binding.ConstantValue.HasValue)
@@ -5077,6 +5086,43 @@ public static partial class OresStructuredParser
                     : new StructuredInt(offset, constant);
             }
             return new StructuredRead(offset, binding.StorageName ?? name, binding.Type);
+        }
+        // The arguments of a resolved call, after its "(".
+        private StructuredCall ReadArguments(StructuredFunction target, int offset, int depth, string? genericLabel = null)
+        {
+            var args = new List<StructuredExpr>();
+            if (Current.Text != ")")
+            {
+                do
+                {
+                    if (args.Count >= MaxParameters)
+                        throw Error("Typed helper call argument budget exceeded");
+                    if (genericLabel is not null && index + 1 < tokens.Count && tokens[index + 1].Text == ":")
+                    {
+                        string label = Name();
+                        Expect(":");
+                        if (args.Count != 0 || label != genericLabel)
+                            throw Error("E_GENERIC_BINDER: invalid named runtime argument");
+                    }
+                    args.Add(args.Count < target.Parameters.Count
+                        ? ExpectedExpr(depth + 1, target.Parameters[args.Count].Type)
+                        : Expr(depth + 1));
+                }
+                while (Take(","));
+            }
+            Expect(")");
+            if (args.Count != target.Parameters.Count)
+                throw new FormatException($"Typed helper call arity mismatch at offset {offset}");
+            for (int i = 0; i < args.Count; i++)
+                Require(args[i], target.Parameters[i].Type, "Typed helper argument type mismatch");
+            int height = 1;
+            foreach (var arg in args) height = Math.Max(height, Height(arg) + 1);
+            if (height > MaxDepth)
+                throw new FormatException($"Typed helper call AST depth exceeds limit at offset {offset}");
+            var node = new StructuredCall(offset, target.Name,
+                Array.AsReadOnly(args.ToArray()), target.ResultType);
+            expressionHeights.Add(node, height);
+            return node;
         }
         private int conditionalReturnPlaces;
         // Runtime-valued scalar slice: one private typed SSA snapshot.

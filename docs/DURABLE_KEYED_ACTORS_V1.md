@@ -10,7 +10,8 @@ Both are host APIs. Neither is reachable from Atto source.
 It is the .NET version of
 [Java's table](https://github.com/atto-lang/atto-source.java/blob/main/docs/runtime/DURABLE_KEYED_ACTORS_V1.md),
 with the same guarantees, the same SQLite tables and the same bytes. That page
-explains the guarantees, what happens in a crash, and changing owner.
+explains the guarantees, what happens in a crash, changing owner, and what
+happens to saved state when the code changes.
 
 ## Differences from Java
 
@@ -20,7 +21,8 @@ explains the guarantees, what happens in a crash, and changing owner.
 | Order | One message at a time per key | One message at a time per shard; keys take turns |
 | Storage calls | On the executor | On the caller's thread, also in `Tell` |
 | Messages and replies | `int`, `double`, `bool`, `String` | `int` |
-| State fields | `int`, `bool`, `String` | `int`, `bool` |
+| State fields | `int`, `bool`, `String` | `int`, `bool`, 1 to 16 of them |
+| State that an `upgrade from` or `downgrade to` block converts | `int`, `bool`, `String` | `int` |
 | Waiting inside a receive | Yes | No |
 
 A message or state of a kind that .NET does not support stops the key. Nothing is
@@ -29,13 +31,15 @@ overwritten, and Java can still run it.
 ## One file, both backends
 
 A key can move between a Java and a .NET owner through a shared file, if both run
-the same actor: the state schema is a hash of its field names and types. Use the
+the same actor: the state schema is a hash of its field names, types and whether
+they are `let` or `val`. If their versions differ, the state is converted. Use the
 same tenant, domain and actor type on both sides. Close one owner before starting
 the other. If both run, the store still stops the earlier one from saving.
 
 ## Limits
 
-- State saved under another state schema stops the key. It is not migrated.
+- A message that another version accepted is always read as an `int`. The actor
+  gets it even if its own message type has another meaning.
 - The sink runs under the shard's lock, so it must be short.
 - A key's actor stays in memory once started.
 - Needs the system's `sqlite3` library.
@@ -44,12 +48,13 @@ the other. If both run, the store still stops the earlier one from saving.
 
 `verification/AttoDurableKeyedActorsChecks.cs` runs a compiled Atto actor on a
 real SQLite file: restart, order, move, takeover, a replaced process that commits
-late, crashes, storage failures before and after the commit, and another state
-schema. One check compares the stored bytes with ones Java wrote.
+late, crashes, storage failures before and after the commit, and upgrades and
+downgrades of saved state, with the same actors and numbers as Java's test. One check compares the stored bytes with ones Java wrote.
 
 `verification/Ores.Net.DurableKeyedActors` runs the same checks, then kills the
-owning process with SIGKILL at random moments and checks that every accepted
-message was applied once and in order:
+owning process with SIGKILL at random moments, switches between two versions of the
+code on the way, and checks that every accepted message was applied once and in
+order:
 
 ```sh
 dotnet run --project verification/Ores.Net.DurableKeyedActors -c Release -- 100
