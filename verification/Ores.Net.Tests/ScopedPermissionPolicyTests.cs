@@ -170,10 +170,82 @@ internal static class ScopedPermissionPolicyTests
             false, "deserialized net deny overrides wildcard grant");
     }
 
+    // Independent regression coverage for token identity semantics in the
+    // newer cross-backend parity suite. The pinned JSON corpus now matches the five-backend 52-case contract.
+    // These are policy tests, NOT proof of guest runtime conformance.
+    private static void RunPaddedTokenRegressions()
+    {
+        foreach (var (kind, name, padded) in new[] {
+            (ScopedPermissionPolicy.Kind.Env, "API_KEY", "API_KEY "),
+            (ScopedPermissionPolicy.Kind.Run, "git", "git "),
+            (ScopedPermissionPolicy.Kind.Sys, "os", "os ")
+        })
+        {
+            var allowPadded = ScopedPermissionPolicy.FromHost(
+                new[] { kind }, new[] { new ScopedPermissionPolicy.Rule(kind, padded) });
+            Assert(allowPadded.Allows(kind, padded), true,
+                "padded literal grant remains distinct: " + kind);
+            Assert(allowPadded.Allows(kind, name), false,
+                "padded grant cannot match unpadded token: " + kind);
+            var denyPadded = ScopedPermissionPolicy.FromHost(
+                new[] { kind }, new[] {
+                    new ScopedPermissionPolicy.Rule(kind, "*"),
+                    new ScopedPermissionPolicy.Rule(kind, padded, true)
+                });
+            Assert(denyPadded.Allows(kind, padded), false,
+                "padded literal denial must win: " + kind);
+            Assert(denyPadded.Allows(kind, name), true,
+                "padded denial cannot deny another token: " + kind);
+        }
+    }
+
+    private static void RunBuildCeilingRegressions()
+    {
+        var build = ScopedPermissionPolicy.FromHost(
+            new[] { ScopedPermissionPolicy.Kind.Env, ScopedPermissionPolicy.Kind.Net },
+            new[] {
+                new ScopedPermissionPolicy.Rule(ScopedPermissionPolicy.Kind.Env, "SAFE"),
+                new ScopedPermissionPolicy.Rule(ScopedPermissionPolicy.Kind.Net, "api.example.com:443"),
+                new ScopedPermissionPolicy.Rule(ScopedPermissionPolicy.Kind.Net, "127.0.0.1:443", true)
+            });
+        var runtime = ScopedPermissionPolicy.FromHost(
+            new[] { ScopedPermissionPolicy.Kind.Env, ScopedPermissionPolicy.Kind.Net },
+            new[] {
+                new ScopedPermissionPolicy.Rule(ScopedPermissionPolicy.Kind.Env, "*"),
+                new ScopedPermissionPolicy.Rule(ScopedPermissionPolicy.Kind.Net, "*")
+            });
+        var effective = runtime.BoundedBy(build);
+
+        Assert(effective.Allows(ScopedPermissionPolicy.Kind.Env, "SAFE"), true,
+            "build ceiling preserves in-scope runtime grant");
+        Assert(effective.Allows(ScopedPermissionPolicy.Kind.Env, "SECRET"), false,
+            "runtime wildcard cannot widen build ENV ceiling");
+        Assert(effective.Allows(ScopedPermissionPolicy.Kind.Net, "api.example.com:443"), true,
+            "build and runtime network grant intersect");
+        Assert(effective.Allows(ScopedPermissionPolicy.Kind.Net, "other.example.com:443"), false,
+            "runtime network wildcard cannot widen build host ceiling");
+        Assert(effective.AllowsNetworkConnection(
+            "api.example.com:443", "203.0.113.7:443"), true,
+            "selected IP allowed only when both layers permit");
+        Assert(effective.AllowsNetworkConnection(
+            "api.example.com:443", "127.0.0.1:443"), false,
+            "runtime wildcard cannot bypass build selected-IP deny");
+
+        var narrower = effective.BoundedBy(ScopedPermissionPolicy.FromHost(
+            new[] { ScopedPermissionPolicy.Kind.Env },
+            new[] { new ScopedPermissionPolicy.Rule(ScopedPermissionPolicy.Kind.Env, "SAFE") }));
+        Assert(narrower.Allows(ScopedPermissionPolicy.Kind.Env, "SAFE"), true,
+            "chained ceiling keeps common authority");
+        Assert(narrower.Allows(ScopedPermissionPolicy.Kind.Net, "api.example.com:443"), false,
+            "chained ceiling can only attenuate");
+    }
+
     public static void Run()
     {
         RunCanonicalAuthorizationVectors();
         RunCanonicalSerializedPolicyVectors();
+        RunPaddedTokenRegressions();
+        RunBuildCeilingRegressions();
         var empty = ScopedPermissionPolicy.DefaultDeny();
         foreach (var p in Enum.GetValues<ScopedPermissionPolicy.Kind>())
             Assert(empty.Allows(p, "/workspace/input.txt"), false, "default deny " + p);
@@ -271,6 +343,25 @@ internal static class ScopedPermissionPolicyTests
         var numericWildcard = ScopedPermissionPolicy.FromHost(
             new[] { ScopedPermissionPolicy.Kind.Net },
             new[] { new ScopedPermissionPolicy.Rule(ScopedPermissionPolicy.Kind.Net, "*") });
+        foreach (var padded in new[] {
+            " api.example.com:443", "api.example.com:443 ",
+            " 127.0.0.1:443", "127.0.0.1:443 "
+        })
+        {
+            Assert(numericWildcard.Allows(ScopedPermissionPolicy.Kind.Net, padded),
+                false, "padded network resource must not acquire wildcard authority");
+            bool rejected = false;
+            try
+            {
+                _ = ScopedPermissionPolicy.FromHost(
+                    new[] { ScopedPermissionPolicy.Kind.Net },
+                    new[] { new ScopedPermissionPolicy.Rule(
+                        ScopedPermissionPolicy.Kind.Net, padded) });
+            }
+            catch (ArgumentException) { rejected = true; }
+            if (!rejected)
+                throw new Exception("padded network rule was silently normalized: " + padded);
+        }
         var numericParts = new[] {
             "0", "00", "01", "1", "127", "0x0", "0x1", "0x7f",
             "0X7F", "0xFF", "077", "255", "256"
