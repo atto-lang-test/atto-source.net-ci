@@ -80,7 +80,7 @@ actors from this compiler. `LLVM` is a checkout of the commit in
 | Part | What it checks |
 |---|---|
 | `host` | stored bytes, kills, replaced owners and damaged files, in .NET programs |
-| `native` | kills, unknown outcomes and effects, in .NET programs that were compiled ahead of time |
+| `native` | the same, in .NET programs that were compiled ahead of time |
 | `storage` | the same as `host`, in C++ programs |
 | `syntax` | the same programs are accepted, and each one compiles |
 | `service` | the actors on the C++ actor runtime, with random kills |

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the shared tests for event-sourced durable actors with actors that oresnet compiled.
-# "host" runs the storage tests in .NET programs, and "native" some of them with NativeAOT.
+# "host" runs the storage tests in .NET programs, and "native" the same with NativeAOT.
 # LLVM is a checkout of atto-source.llvm at the commit in
 # verification/fixtures/event-sourced-actor-v1/SOURCE. Needs Linux or macOS, clang, SQLite and
 # Node 24. ORESNET may name a built oresnet.dll; otherwise it is built here.
@@ -64,8 +64,7 @@ fi
 
 cd "$llvm"
 case $part in
-  host) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1.test.mjs ;;
-  native) ATTO_LLVM="$work/compiler.sh" node --test --test-name-pattern='random kills|effects are sent|unknown outcome' tests/event_sourced_actor_v1.test.mjs ;;
+  host | native) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1.test.mjs ;;
   storage) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1.test.mjs ;;
   syntax) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1_syntax.test.mjs ;;
   service) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_service_v1.test.mjs ;;
