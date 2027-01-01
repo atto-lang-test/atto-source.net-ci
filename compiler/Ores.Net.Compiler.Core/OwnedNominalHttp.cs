@@ -816,21 +816,57 @@ public static partial class OresStructuredParser
             Line(indentation, "try");
             Line(indentation, "{");
             scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            // `finally` can start after any part of the body and of a catch clause.
+            Dictionary<Binding, BindingLiveness> interrupted = LiveBindings();
+            exceptionalFlows.Add(interrupted);
             exceptionalFlows.Add(before);
             borrowObserver?.TryStart(scopes.Count - 1);
             bool successReturns;
             try { successReturns = Statements(indentation + 1, "}"); }
-            finally { exceptionalFlows.RemoveAt(exceptionalFlows.Count - 1); }
+            catch { exceptionalFlows.Remove(interrupted); throw; }
+            finally { exceptionalFlows.Remove(before); }
             Expect("}");
             LeaveScope();
             Dictionary<Binding, BindingLiveness> afterSuccess = LiveBindings();
             Line(indentation, "}");
             var reportHandler = borrowObserver?.TryCatch();
-            bool catchReturns = CatchClauses(indentation, before);
+            bool catchReturns;
+            try { catchReturns = CatchClauses(indentation, before); }
+            finally { exceptionalFlows.Remove(interrupted); }
             if (catchReturns) Restore(afterSuccess);
             else if (!successReturns) Join(afterSuccess, LiveBindings());
             borrowObserver?.TryEnd(reportHandler);
-            return successReturns && catchReturns;
+            bool leaves = Take("finally") && FinallyBlock(indentation, interrupted);
+            return successReturns && catchReturns || leaves;
+        }
+
+        // Runs once on every way out of the `try` and its clauses, after the value of a
+        // `return` is known.
+        private bool FinallyBlock(int indentation, Dictionary<Binding, BindingLiveness> interrupted)
+        {
+            borrowObserver?.Unavailable("finally requires a graph of every exit");
+            // A panic in an actor must skip it: atto-spec language/defer-recover-unwind-v1.md.
+            if (HasActors) throw Error("FINALLY", "finally is not supported in a program with actors yet");
+            Dictionary<Binding, BindingLiveness> normal = LiveBindings();
+            Restore(interrupted);
+            Expect("{");
+            Line(indentation, "finally");
+            Line(indentation, "{");
+            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
+            (int priorFloor, bool priorFinally) = (loopBreakFloor, inFinally);
+            (loopBreakFloor, inFinally) = (loops.Count, true);
+            bool leaves = Statements(indentation + 1, "}");
+            (loopBreakFloor, inFinally) = (priorFloor, priorFinally);
+            Expect("}");
+            LeaveScope();
+            Line(indentation, "}");
+            // What the block moved or assigned also holds where the code goes on.
+            Dictionary<Binding, BindingLiveness> after = LiveBindings();
+            Restore(normal.ToDictionary(pair => pair.Key, pair =>
+                !interrupted.TryGetValue(pair.Key, out BindingLiveness entry) || !after.TryGetValue(pair.Key, out BindingLiveness end) ||
+                entry.Live == end.Live && entry.TakenByLambda == end.TakenByLambda && entry.MovedProjections.Length == end.MovedProjections.Length
+                    ? pair.Value : end.Live && !entry.Live ? end : pair.Value.Join(end)));
+            return leaves;
         }
     }
 }

@@ -64,6 +64,35 @@ internal static class OwnedNominalLambdaTests
         Reject("val f = susp |int n| -> await slow(n); return await f(1);", "EFFECT", main: "pub fnc");
         Reject("val f = susp |int n| -> await slow(n); val p = f(1); return await p;", "BORROW", "awaited immediately");
         Reject("val f = susp |int n| -> await slow(n); val t = task { return await f(1); }; return await t;", "FUNCTION", "E_TASK_CAPTURE");
+
+        // A function that may wait needs Sendable type parameters. A class and a method
+        // cannot state that, so a call of such a method proves it.
+        Reject("return await echo<int>(1);", "GENERIC", "needs `T: Sendable`", "susp fnc echo<T>(rebind T value): T { sleep(1); return value; }");
+        Reject("return 0;", "GENERIC", "needs `T: Sendable`", "susp fnc unused<T>(rebind T value): int { return 1; }");
+        Reject("return hold<fnc(int) => int>(|int n| -> n);", "GENERIC", "E_GENERIC_BOUND", "fnc hold<T: Sendable>(rebind T value): int { return 1; }");
+        Reject("return 0;", "GENERIC", "only a function can limit", "define class C<T: Sendable> as let int n; constructor() { self.n = 1; } end");
+        Reject("return 0;", "GENERIC", "only a function can limit", "define class C as let int n; constructor() { self.n = 1; } fnc m<T: Sendable>(rebind T value): int { return 1; } end");
+        Reject("return 0;", "GENERIC", "Eq or Sendable, not to Copy", "fnc k<T: Copy>(rebind T value): int { return 1; }");
+        const string holder = """
+            define class H<T> as let T kept; pub constructor(rebind T value) { self.kept = take! value; }
+              pub susp fnc later(): int { sleep(1); return 1; } pub fnc now(): int { return 1; } end
+            """;
+        Emit(holder + " pub susp fnc main(): int { val h = new H<int>(1); val g = new H<fnc(int) => int>(|int n| -> n); return await h.later() + g.now(); }");
+        Reject("val h = new H<fnc(int) => int>(|int n| -> n); return await h.later();", "GENERIC", "later may wait", holder);
+
+        // `finally` runs on every way out, so it cannot choose one, and what it moves is gone.
+        Reject("try { return 1; } finally { return 2; }", "FINALLY", "cannot return");
+        Reject("while true { try { b.grow(); } finally { break; } } return 1;", "FLOW", "break requires a local loop");
+        Reject("let mut int n = 0; try { set n <- 1; } finally { set n <- keep(take! b); } return b.get();", "MOVED");
+        Reject("let mut int n = 0; try { set n <- keep(take! b); } finally { set n <- b.get(); } return n;", "MOVED");
+        Reject("let mut int n = 0; try { set n <- 1; } catch (e) { set n <- keep(take! b); } finally { set n <- b.get(); } return n;", "MOVED");
+        Reject("try { b.grow(); } return 1;", "SYNTAX", "catch");
+
+        // A tuple owns the objects in it, and is taken apart once.
+        Reject("val t = (1, b); return t[0];", "OWNERSHIP");
+        Reject("val t = (1, take! b); return b.get();", "MOVED");
+        Reject("val t = (1, take! b); val (n, c) = t; val (m, d) = t; return n;", "MOVED");
+        Reject("val (n, c, d) = (1, take! b); return n;", "TYPE", "arity");
         Console.WriteLine($"ATTO_NET_LAMBDAS_PASS refused={refused}");
     }
 }

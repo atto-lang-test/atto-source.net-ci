@@ -196,6 +196,11 @@ public static partial class OresStructuredParser
                 Line(indentation, $"SourceNioWriter {writer.Code} = {temporary}.TakeWriter();");
                 return;
             }
+            if (tuple.Type.Product)
+            {
+                DestructureProduct(tuple, names, mutable, indentation);
+                return;
+            }
             if (!tuple.Type.Tuple || names.Count != tuple.Type.Arity)
                 throw Error("TYPE", "tuple destructure must match fixed product arity");
             string product = "__tuple_" + nextBinding++;

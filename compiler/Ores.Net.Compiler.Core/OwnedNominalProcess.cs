@@ -201,7 +201,10 @@ public static partial class OresStructuredParser
             }
             NominalType result = ReadType();
             ValidateType(result);
-            Expect(">"); Expect("fair"); Expect("over");
+            Expect(">");
+            // `select<T> { when ... }` or `select<T> fair over when ... end`.
+            string close = Take("{") ? "}" : "end";
+            if (close == "end") { Expect("fair"); Expect("over"); }
             var cases = new List<string>();
             var arms = new List<string>();
             var bodies = new List<(int Start, int Next, NominalType Payload)>();
@@ -223,12 +226,12 @@ public static partial class OresStructuredParser
                 cases.Add(endpoint.Code);
                 Expect(":");
                 int body = index;
-                SkipSelectArm();
+                SkipSelectArm(close);
                 bool more = Take(",");
                 bodies.Add((body, index, endpoint.Payload));
                 if (!more) break;
             }
-            Expect("end");
+            Expect(close);
             int afterSelection = index;
             var before = LiveBindings();
             Dictionary<Binding, BindingLiveness>? merged = null;
@@ -267,14 +270,14 @@ public static partial class OresStructuredParser
                 $"GuestProcessIo.MapValueSelection<{TypeCode(result)}>({call}, {string.Join(", ", arms)})", Writable: result.Owned);
         }
 
-        private void SkipSelectArm()
+        private void SkipSelectArm(string close)
         {
             int nested = 0;
             for (; Current.Text.Length != 0; index++)
             {
                 string token = Current.Text;
-                if (nested == 0 && (token == "end" ||
-                        token == "," && index + 1 < tokens.Count && tokens[index + 1].Text is ("when" or "end")))
+                if (nested == 0 && (token == close ||
+                        token == "," && index + 1 < tokens.Count && (tokens[index + 1].Text == "when" || tokens[index + 1].Text == close)))
                     return;
                 if (token is "(" or "[" or "{" or "match" or "over") nested++;
                 else if (token is ")" or "]" or "}" or "end") nested--;
