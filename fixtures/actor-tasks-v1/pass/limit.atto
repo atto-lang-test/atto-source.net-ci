@@ -1,6 +1,7 @@
 // flags: --carriers 1
 // flags: --carriers 4
-// order: 100 | actor Worker restarted after a failure: actor Worker has more than 128 unfinished tasks | 100
+// order: 100 | 100
+// says: actor Worker restarted after a failure: actor Worker has more than 128 unfinished tasks
 // never: 200
 // An actor may have a limited number of tasks at once.
 susp fnc hold(int n): int {
