@@ -187,13 +187,21 @@ internal static class ActorPipeSourcePlanV1SelfTest
         finally { if (File.Exists(thirdAssembly)) File.Delete(thirdAssembly); }
 
         foreach (string alias in new[] { "source | middle pipe sink;",
-                                         "source pipe middle | sink;" })
+                                         "source pipe middle | sink;",
+                                         "source pipe! middle pipe sink;",
+                                         "source pipe middle pipe! sink;",
+                                         "sink rpipe! middle rpipe source;",
+                                         "sink rpipe middle rpipe! source;" })
         {
             string altered = three.Replace("source pipe middle pipe sink;",
                 alias, StringComparison.Ordinal);
+            var aliasPlan = OresStructuredParser.PlanActorPipeV1(altered);
             Require(altered != three &&
-                    OresStructuredParser.PlanActorPipeV1(altered).Edges.Count == 2,
-                "contextual | and pipe alias share typed ordered graph plan");
+                    aliasPlan.Edges.Select(edge => (edge.ProducerBinding, edge.ConsumerBinding))
+                        .SequenceEqual(threePlan.Edges.Select(edge =>
+                            (edge.ProducerBinding, edge.ConsumerBinding))) &&
+                    aliasPlan.ScalarOracleSource == threePlan.ScalarOracleSource,
+                "aliases share typed ordered graph plan and handlers");
         }
         foreach (var (wrong, reason) in new[] {
             (three.Replace("source pipe middle pipe sink;",
@@ -203,7 +211,7 @@ internal static class ActorPipeSourcePlanV1SelfTest
                 "sink rpipe source rpipe middle;", StringComparison.Ordinal),
                 "out-of-order reverse pipeline"),
             (three.Replace("source pipe middle pipe sink;",
-                "sink rpipe middle pipe source;", StringComparison.Ordinal),
+                "sink rpipe! middle pipe! source;", StringComparison.Ordinal),
                 "mixed direction pipeline"),
             (three.Replace("source pipe middle pipe sink;",
                 "source pipe middle pipe middle;", StringComparison.Ordinal),
