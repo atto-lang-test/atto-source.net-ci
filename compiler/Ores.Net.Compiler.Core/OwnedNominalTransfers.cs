@@ -80,7 +80,8 @@ public static partial class OresStructuredParser
 
         private IEnumerable<Method> Bodies()
         {
-            foreach (Class owner in classes.Values.Where(owner => !owner.Interface))
+            // A row compiles the methods of its class, which are checked there.
+            foreach (Class owner in classes.Values.Where(owner => !owner.Interface && owner.RowOf is null))
             {
                 foreach (Method constructor in owner.Constructors) yield return constructor;
                 // A generic class's method is compiled only when it is called.
