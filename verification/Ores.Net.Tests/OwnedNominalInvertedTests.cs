@@ -43,6 +43,7 @@ internal static class OwnedNominalInvertedTests
         ("index_loops", 9198080678L),
         ("local_row", 1203L),
         ("inferred_generic", 7L),
+        ("lambdas", 3124L),
         ("missing1", null),
         ("missing2", null),
         ("missing3", null),
@@ -121,6 +122,10 @@ internal static class OwnedNominalInvertedTests
         Reject(Points("val b = keep(ps[0]); return b.p.x;", "define class Box as pub val Point p; end fnc keep(mut Point p): Box { return new Box(take! p); }"), "INVERTED");
         Reject(Points("ps.pop(); return 0;"), "INVERTED");
         Reject(Points("return f(ps[0]);", "define interface Has as total(): int; end fnc f(Has h): int { return h.total(); }"), "INVERTED");
+        // A lambda keeps neither a row nor the store.
+        Reject(Points("const p = ps[0]; val g = |int n| : int -> { return n + p.x; }; return g(4);"), "CAPTURE");
+        Reject(Points("val g = || : int -> { ps.push(new Point(5, 5)); return ps.size; }; return g();"), "CAPTURE");
+        Reject(Points("val g = |Point p| : int -> { return p.x * 2; }; return g(ps[0]);"), "INVERTED");
         // Only `let` fields change.
         Reject(Points("ps[0].id = 4; return 0;"), "OWNERSHIP");
         // A constructor makes the object, so its field values are not enough.

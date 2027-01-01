@@ -424,6 +424,40 @@ internal sealed partial class Class_u0_IndexLoopsTwo
         return checked(checked(NominalProgram.Call_u0_index_loops_cross(Local_b_1: this.Field_a, Local_a_0: this.Field_b) * 100L) + NominalProgram.Call_u0_index_loops_cross(this.Field_a, this.Field_b));
     }
 }
+internal sealed partial class Class_u0_LambdasPoint
+{
+    internal long Field_x;
+    internal long Field_y;
+    internal Class_u0_LambdasPoint(long Local_x_0, long Local_y_1)
+    {
+        this.Field_x = Local_x_0;
+        this.Field_y = Local_y_1;
+    }
+    internal long Call_apply(Func<long, long> Local_f_0)
+    {
+        return checked(Local_f_0(this.Field_x) + Local_f_0(this.Field_y));
+    }
+    internal void Call_change(Func<long, long> Local_f_0)
+    {
+        this.Field_x = Local_f_0(this.Field_x);
+        return;
+    }
+    internal long Call_scaled(long Local_by_0)
+    {
+        long Local_x_1 = this.Field_x;
+        Func<long, long> Local_g_3 = ((Func<long, long>)((long Local_n_2) => checked(checked(Local_n_2 * Local_by_0) + Local_x_1)));
+        return Local_g_3(this.Field_y);
+    }
+    internal long Call_counted()
+    {
+        long Local_n_0 = this.Field_x;
+        Func<long> Local_g_1 = ((Func<long>)(() => {
+Local_n_0 = checked(Local_n_0 + 1L);
+return Local_n_0;
+}));
+        return checked(Local_g_1() + Local_g_1());
+    }
+}
 internal sealed partial class Class_u0_ReceiversBall
 {
     internal Class_u0_ReceiversBall(Columns_u0_ReceiversBall store, int at, byte _)
@@ -1109,6 +1143,32 @@ internal static partial class NominalProgram
         Columns_u0_Point Local_q_2 = new Columns_u0_Point(Local_n_1);
         return 0L;
     }
+    internal static long Call_u0_lambdas_on(Class_u0_LambdasPoint Local_p_0, Func<long, long> Local_f_1)
+    {
+        return Local_f_1(Local_p_0.Field_x);
+    }
+    internal static void Call_u0_lambdas_move(Class_u0_LambdasPoint Local_p_0, Func<long, long> Local_f_1)
+    {
+        Local_p_0.Field_y = Local_f_1(Local_p_0.Field_y);
+        return;
+    }
+    internal static long Call_u0_lambdas()
+    {
+        Columns_u0_LambdasPoint Local_ps_0 = new Columns_u0_LambdasPoint();
+        Local_ps_0.Add(new Class_u0_LambdasPoint(3L, 4L));
+        Class_u0_LambdasPoint Local_q_1 = new Class_u0_LambdasPoint(3L, 4L);
+        if ((((Local_ps_0.At(0L).Call_apply(((Func<long, long>)((long Local_n_2) => checked(Local_n_2 * 2L)))) != 14L) || (Local_ps_0.At(0L).Call_scaled(10L) != 43L))))
+        {
+            return 1L;
+        }
+        if ((((Local_ps_0.At(0L).Call_counted() != 9L) || (Local_q_1.Call_counted() != 9L))))
+        {
+            return 2L;
+        }
+        Local_ps_0.At(0L).Call_change(((Func<long, long>)((long Local_n_3) => checked(Local_n_3 * 10L))));
+        NominalProgram.Call_u0_lambdas_move(Local_ps_0.At(0L), ((Func<long, long>)((long Local_n_4) => checked(Local_n_4 + 20L))));
+        return checked(checked(NominalProgram.Call_u0_lambdas_on(Local_ps_0.At(0L), ((Func<long, long>)((long Local_n_5) => checked(Local_n_5 + 1L)))) * 100L) + Local_ps_0.At(0L).Field_y);
+    }
     internal static long Call_u0_main()
     {
         return NominalProgram.Call_u0_methods();
@@ -1487,6 +1547,75 @@ internal sealed class Columns_u0_EnumsJob
         public readonly Class_row_of_u0_EnumsJob Current => new(store, at);
     }
 }
+internal sealed partial class Class_u0_LambdasPoint
+{
+    internal Class_u0_LambdasPoint(Columns_u0_LambdasPoint store, int at, byte _)
+    {
+        this.Field_x = store.Column_x[at];
+        this.Field_y = store.Column_y[at];
+    }
+    internal void AddTo(Columns_u0_LambdasPoint store) => store.Add(this.Field_x, this.Field_y);
+    internal void PutInto(Columns_u0_LambdasPoint store, int at)
+    {
+        store.Column_x[at] = this.Field_x;
+        store.Column_y[at] = this.Field_y;
+    }
+}
+internal readonly partial struct Class_row_of_u0_LambdasPoint(Columns_u0_LambdasPoint store, int at)
+{
+    private readonly Columns_u0_LambdasPoint store = store;
+    private readonly int at = at;
+    internal long Field_x => store.Column_x[at];
+    internal void Set_x(long value) => store.Column_x[at] = value;
+    internal long Field_y => store.Column_y[at];
+    internal void Set_y(long value) => store.Column_y[at] = value;
+    internal Class_u0_LambdasPoint Snapshot() => new(store, at, 0);
+}
+internal sealed class Columns_u0_LambdasPoint
+{
+    private int count;
+    internal long[] Column_x = [];
+    internal long[] Column_y = [];
+    internal Columns_u0_LambdasPoint() { }
+    internal Columns_u0_LambdasPoint(long capacity)
+    {
+        if (capacity < 0) throw new ArgumentOutOfRangeException(nameof(capacity), "InvertedArray capacity is negative");
+    }
+    internal long Size => count;
+    private int Checked(long index) => (ulong)index < (ulong)count ? (int)index : throw new IndexOutOfRangeException("InvertedArray index out of bounds");
+    internal Class_row_of_u0_LambdasPoint At(long index) => new(this, Checked(index));
+    private void Grow()
+    {
+        int length = count == 0 ? 4 : checked(count * 2);
+        Array.Resize(ref Column_x, length);
+        Array.Resize(ref Column_y, length);
+    }
+    internal void Add(Class_u0_LambdasPoint row) => row.AddTo(this);
+    internal void Add(long Local_x, long Local_y)
+    {
+        int at = count;
+        if (at == Column_x.Length) Grow();
+        Column_x[at] = Local_x;
+        Column_y[at] = Local_y;
+        count = at + 1;
+    }
+    internal void Put(long index, Class_u0_LambdasPoint row) => row.PutInto(this, Checked(index));
+    internal void EraseSwap(long index)
+    {
+        int at = Checked(index), last = count - 1;
+        Column_x[at] = Column_x[last];
+        Column_y[at] = Column_y[last];
+        count = last;
+    }
+    internal Rows Entries => new(this);
+    internal struct Rows(Columns_u0_LambdasPoint store)
+    {
+        private int at = -1;
+        public readonly Rows GetEnumerator() => this;
+        public bool MoveNext() => ++at < store.count;
+        public readonly Class_row_of_u0_LambdasPoint Current => new(store, at);
+    }
+}
 internal readonly partial struct Class_row_of_u0_ReceiversBall
 {
     internal void Call_jump()
@@ -1652,6 +1781,57 @@ internal static partial class NominalProgram
     internal static void Call_u0_missing8_touch(Class_row_of_u0_Point Local_p_0)
     {
         return;
+    }
+}
+internal readonly partial struct Class_row_of_u0_LambdasPoint
+{
+    internal long Call_apply(Func<long, long> Local_f_0)
+    {
+        return checked(Local_f_0(this.Field_x) + Local_f_0(this.Field_y));
+    }
+}
+internal readonly partial struct Class_row_of_u0_LambdasPoint
+{
+    internal long Call_scaled(long Local_by_0)
+    {
+        long Local_x_1 = this.Field_x;
+        Func<long, long> Local_g_3 = ((Func<long, long>)((long Local_n_2) => checked(checked(Local_n_2 * Local_by_0) + Local_x_1)));
+        return Local_g_3(this.Field_y);
+    }
+}
+internal readonly partial struct Class_row_of_u0_LambdasPoint
+{
+    internal long Call_counted()
+    {
+        long Local_n_0 = this.Field_x;
+        Func<long> Local_g_1 = ((Func<long>)(() => {
+Local_n_0 = checked(Local_n_0 + 1L);
+return Local_n_0;
+}));
+        return checked(Local_g_1() + Local_g_1());
+    }
+}
+internal readonly partial struct Class_row_of_u0_LambdasPoint
+{
+    internal void Call_change(Func<long, long> Local_f_0)
+    {
+        this.Set_x(Local_f_0(this.Field_x));
+        return;
+    }
+}
+internal static partial class NominalProgram
+{
+    internal static void Call_u0_lambdas_move(Class_row_of_u0_LambdasPoint Local_p_0, Func<long, long> Local_f_1)
+    {
+        Local_p_0.Set_y(Local_f_1(Local_p_0.Field_y));
+        return;
+    }
+}
+internal static partial class NominalProgram
+{
+    internal static long Call_u0_lambdas_on(Class_row_of_u0_LambdasPoint Local_p_0, Func<long, long> Local_f_1)
+    {
+        return Local_f_1(Local_p_0.Field_x);
     }
 }
 internal readonly partial struct Class_row_of_u0_ReceiversBall
