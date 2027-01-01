@@ -7,6 +7,7 @@ on:
       - 'host/**'
       - 'scripts/publish-linux.sh'
       - 'verification/foreign-math-symbolic/**'
+      - 'formal/structured_overflow_region_v1.smt2'
   workflow_dispatch:
 permissions:
   contents: read
@@ -82,5 +83,8 @@ jobs:
           diff -u "$root/expected.txt" "$RUNNER_TEMP/foreign-math-proof.txt"
           test "$(grep -xc unsat "$RUNNER_TEMP/foreign-math-proof.txt")" -eq 10
           test "$(grep -xc sat "$RUNNER_TEMP/foreign-math-proof.txt")" -eq 4
+          # Five obligations hold; two defective variants are caught.
+          timeout 120s z3 -smt2 formal/structured_overflow_region_v1.smt2 > "$RUNNER_TEMP/overflow-region-proof.txt"
+          diff -u <(printf 'unsat\n%.0s' 1 2 3 4 5; printf 'sat\n%.0s' 1 2) "$RUNNER_TEMP/overflow-region-proof.txt"
           git diff --exit-code HEAD
           echo 'FOREIGN_MATH_SYMBOLIC_REFERENCE_PASS unsat=10 sat=4 guest=NOT_EXECUTED'
