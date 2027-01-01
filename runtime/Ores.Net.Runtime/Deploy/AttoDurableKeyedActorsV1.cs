@@ -39,6 +39,12 @@ public sealed record AttoDurableKeyStatusV1(AttoDurableKeyStateV1 State, string 
 /// <param name="Failure">Why the key stopped, when Status is Stopped.</param>
 public sealed record AttoDurableTurnV1(AttoDurableStatusV1 Status, string? Key = null, Exception? Failure = null);
 
+/// <summary>What a node did since the table was made.</summary>
+/// <param name="Saved">Messages that were run and saved.</param>
+/// <param name="Stopped">Times that a key stopped.</param>
+/// <param name="Converted">Keys whose state, saved by another version, was converted.</param>
+public sealed record AttoDurableNodeStatsV1(long Saved, long Stopped, long Converted);
+
 public sealed record AttoDurableMoveV1(AttoDurableStatusV1 Status, long Epoch);
 
 /// <summary>Actors saved with one state schema.</summary>
@@ -117,6 +123,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         public readonly AttoShardNodeV1 At = at;
         public readonly string[] FieldNames = FieldNames(at.Code, actorType);
         public readonly string Schema = SchemaOf(at.Code);
+        public long Saved, Stopped, Converted;
         private ulong _nextActorId = at.FirstActorId - 1;
         public ulong NextActorId() => Interlocked.Increment(ref _nextActorId);
     }
@@ -149,7 +156,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private sealed class Shard(Tenure tenure)
     {
         public Tenure Tenure = tenure;
-        public readonly Dictionary<string, string> Stopped = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, (string Reason, Node Node)> Stopped = new(StringComparer.Ordinal);
         /// <summary>Keys that may have a message to run, each at most once.</summary>
         private readonly Queue<string> _work = new();
         private readonly HashSet<string> _waiting = new(StringComparer.Ordinal);
@@ -323,7 +330,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     public AttoDurableKeyStatusV1 KeyStatus(string key)
     {
         var s = _shards[ShardOf(key)];
-        lock (s) return s.Stopped.TryGetValue(key, out var reason) ? new(AttoDurableKeyStateV1.Stopped, reason)
+        lock (s) return s.Stopped.TryGetValue(key, out var stop) ? new(AttoDurableKeyStateV1.Stopped, stop.Reason)
             : new(s.Tenure.Active.ContainsKey(key) ? AttoDurableKeyStateV1.Active : AttoDurableKeyStateV1.Idle, "");
     }
 
@@ -457,6 +464,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         var message = a.Pending.Peek();
         var output = new AttoDurableRecordV1(message.Id + "/0", EncodeInt(reply));
         _store.Commit(At(key), a.Epoch, message.Id, next, [output], a.Schema == next.Schema ? null : a.Schema);
+        Interlocked.Increment(ref owner.Saved);
+        if (a.Schema != next.Schema) Interlocked.Increment(ref owner.Converted);
         (a.Schema, a.Version) = (next.Schema, next.Version);
         a.Pending.Dequeue();
         Deliver(key, a.Epoch, output);
@@ -481,7 +490,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private static AttoDurableTurnV1 Stop(Shard s, Tenure tenure, string key, Exception failure)
     {
         if (tenure.Active.Remove(key, out var a)) Retire(tenure.Owner.At, a.Actor, faulted: true);
-        s.Stopped[key] = failure.GetType().Name + ": " + failure.Message;
+        s.Stopped[key] = (failure.GetType().Name + ": " + failure.Message, tenure.Owner);
+        Interlocked.Increment(ref tenure.Owner.Stopped);
         return new(AttoDurableStatusV1.Stopped, key, failure);
     }
 
@@ -505,6 +515,34 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
             s.Schedule(key);
             return AttoDurableStatusV1.Ok;
         }
+    }
+
+    /// <summary>
+    /// Run the stopped keys again that stopped on this node, each on its shard's
+    /// current owner. Meant for after a move to another version.
+    /// </summary>
+    /// <returns>How many there were.</returns>
+    public int RetryStopped(string node)
+    {
+        var at = Find(node);
+        var retried = 0;
+        foreach (var s in _shards) lock (s) {
+            if (_closed) return retried;
+            foreach (var key in s.Stopped.Where(stop => stop.Value.Node == at).Select(stop => stop.Key).ToArray()) {
+                s.Stopped.Remove(key);
+                s.Schedule(key);
+                retried++;
+            }
+        }
+        return retried;
+    }
+
+    public int ShardCount => _shards.Length;
+
+    public AttoDurableNodeStatsV1 Stats(string node)
+    {
+        var at = Find(node);
+        return new(Interlocked.Read(ref at.Saved), Interlocked.Read(ref at.Stopped), Interlocked.Read(ref at.Converted));
     }
 
     /// <summary>
@@ -617,6 +655,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
                         Start(tenure.Owner, a, saved.Snapshot);
                         var next = Snapshot(a, tenure.Owner);
                         _store.Convert(At(key), a.Epoch, next, a.Schema);
+                        Interlocked.Increment(ref tenure.Owner.Converted);
                     }
                     tenure.Active.Remove(key);
                     Retire(tenure.Owner.At, a.Actor, faulted: false);

@@ -441,6 +441,98 @@ internal static class AttoDurableKeyedActorsChecks
         Run(file, Counter, "k", 4, "m4/0=8045", 1); // all of it is v1's again
     }
 
+    private static AttoDurableCanaryPolicyV1 Policy(long minSaved, Func<bool>? healthy = null) => new([1000, 5000, 10_000], minSaved, 10, 0, healthy);
+
+    private static int ShardsOn(Host h, string node) => Enumerable.Range(0, 8).Count(s => h.Table.Placement(s).Owner == node);
+
+    private static string[] AKeyPerShard(Host h) => Enumerable.Range(0, 8).Select(shard =>
+        Enumerable.Range(0, 10_000).Select(i => "k" + i).First(key => h.Table.ShardOf(key) == shard)).ToArray();
+
+    private static void AGoodVersionIsRolledOutInSteps()
+    {
+        using var h = new Host(NewFile(), codeOfB: Counter_M2.Generation, shards: 8);
+        var keys = AKeyPerShard(h);
+        foreach (var key in keys) h.Table.Tell(key, "m1", 4);
+        h.RunAll();
+        var canary = new AttoDurableCanaryV1(h.Table, ["b"], Policy(1), 100);
+        Refused<ArgumentException>(() => new AttoDurableCanaryV1(h.Table, ["a"], Policy(1), 100), "the old version as the new one");
+        Refused<ArgumentException>(() => new AttoDurableCanaryV1(h.Table, ["b"], new([1000], 1, 1, 0), 100), "steps without an end");
+        foreach (var (step, shards, key) in new[] { (0, 1, 0), (1, 4, 3), (2, 8, 7) }) {
+            Equal(new(AttoCanaryPhaseV1.Running, step, shards, 0, 0, ""), canary.Tick(101 + step), "waits for messages");
+            Equal(shards, ShardsOn(h, "b"), "shards in step " + step);
+            h.Table.Tell(keys[key], "s" + step, 2); // only a shard of this step has it
+            h.RunAll();
+            canary.Tick(101 + step);
+        }
+        Equal(AttoCanaryPhaseV1.Promoted, canary.Tick(104).Phase, "promoted");
+        Equal(AttoCanaryPhaseV1.Promoted, canary.Cancel().Phase, "too late to cancel");
+        Equal(8, ShardsOn(h, "b"), "all");
+        Require(h.Of(keys[7]).SequenceEqual(["m1/0=4017", "s2/0=6024"]), string.Join(' ', h.Of(keys[7])));
+        Equal(new(3, 0, 3), h.Table.Stats("b"), "what it did");
+    }
+
+    private static void AFailingVersionIsTakenBackAndItsMessagesRunOnTheOldOne()
+    {
+        static ActorCodeGenerationV1 CrashesOn(long mail, string image) => Counter with { ImageId = image,
+            Dispatch = scope => scope.Mail == mail ? throw new DivideByZeroException() : Counter.Dispatch(scope) };
+        using var h = new Host(NewFile(), CrashesOn(13, "old"), codeOfB: CrashesOn(7, "new"), shards: 8);
+        var keys = AKeyPerShard(h);
+        h.Table.Tell(keys[5], "poison", 13); // stopped by the old version: not the new one's fault, and not retried
+        h.RunAll();
+        var canary = new AttoDurableCanaryV1(h.Table, ["b"], Policy(1000), 1);
+        foreach (var key in keys) h.Table.Tell(key, "m1", 1);
+        h.RunAll();
+        Equal(AttoCanaryPhaseV1.Running, canary.Tick(2).Phase, "good so far");
+        h.Table.Tell(keys[0], "m2", 7);
+        h.Table.Tell(keys[0], "m3", 1);
+        h.RunAll();
+        Equal(Key.Stopped, h.Table.KeyStatus(keys[0]).State, "stopped");
+        var report = canary.Tick(3);
+        Equal(new(AttoCanaryPhaseV1.RolledBack, 0, 0, 1, 1, "1 failures"), report, "taken back");
+        Equal(8, ShardsOn(h, "a"), "all on the old version");
+        h.RunAll();
+        Require(h.Of(keys[0]).SequenceEqual(Replies(("m1", 1), ("m2", 7), ("m3", 1))), string.Join(' ', h.Of(keys[0])));
+        Equal(Key.Stopped, h.Table.KeyStatus(keys[5]).State, "still stopped");
+        Equal(1L, h.Table.Stats("a").Stopped, "and not tried again");
+    }
+
+    private static void AVersionThatHangsOrShowsNoHealthIsTakenBack()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var hangs = Hanging(entered, release, new() { Value = true }) with { ImageId = "hangs" };
+        using var h = new Host(NewFile(), codeOfB: hangs, shards: 8, deadline: TimeSpan.FromMilliseconds(20));
+        var keys = AKeyPerShard(h);
+        var canary = new AttoDurableCanaryV1(h.Table, ["b"], Policy(2), 1);
+        h.Table.Tell(keys[0], "m1", 7);
+        var stuck = Task.Run(() => h.Table.DispatchNext(0));
+        Require(entered.Wait(30_000), "running");
+        Equal(AttoCanaryPhaseV1.Running, canary.Tick(10).Phase, "waits");
+        Equal("step 0 took too long", canary.Tick(11).Reason, "too long");
+        h.RunAll();
+        Require(h.Of(keys[0]).SequenceEqual(Replies(("m1", 7))), "its message ran on the old version");
+
+        var unhealthy = new AttoDurableCanaryV1(h.Table, ["b"], Policy(1, () => throw new IOException("no answer")), 1);
+        Equal("1 failures", unhealthy.Tick(2).Reason, "no health");
+        Equal(8, ShardsOn(h, "a"), "all on the old version");
+        release.Set();
+        Equal(Durable.StaleEpoch, stuck.GetAwaiter().GetResult().Status, "the late turn is void");
+
+        // The old version is busy, so the shard never gets to the new one.
+        entered.Reset();
+        release.Reset();
+        using var busy = new Host(NewFile(), Hanging(entered, release, new() { Value = true }), codeOfB: Counter with { ImageId = "new" },
+            shards: 8, deadline: TimeSpan.FromMilliseconds(20));
+        busy.Table.Tell(keys[0], "m1", 1);
+        var slow = Task.Run(() => busy.Table.DispatchNext(0));
+        Require(entered.Wait(30_000), "running on the old version");
+        var waits = new AttoDurableCanaryV1(busy.Table, ["b"], Policy(1), 1);
+        Equal(new(AttoCanaryPhaseV1.Running, 0, 0, 0, 0, ""), waits.Tick(2), "no shard yet");
+        Equal("step 0 took too long", waits.Tick(11).Reason, "never got there");
+        release.Set();
+        Equal(new(Durable.Ok, keys[0]), slow.GetAwaiter().GetResult(), "the old version was left alone");
+    }
+
     private static void KeysWithoutMessagesAreConverted()
     {
         static (int, string) ConvertAll(Host h)
@@ -702,6 +794,9 @@ internal static class AttoDurableKeyedActorsChecks
             AMessageWithAValueIsNotRunWithoutIt();
             AVersionIsTriedOnOneShardAndTakenBack();
             KeysWithoutMessagesAreConverted();
+            AGoodVersionIsRolledOutInSteps();
+            AFailingVersionIsTakenBackAndItsMessagesRunOnTheOldOne();
+            AVersionThatHangsOrShowsNoHealthIsTakenBack();
             SavedStateIsTheSameAsJavas();
             NothingIsLostRepeatedOrReorderedWhileShardsMove();
             if (kills > 0) KilledAtRandomMomentsNoMessageIsLostOrAppliedTwice(kills, seed);
