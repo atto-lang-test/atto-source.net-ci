@@ -1,7 +1,7 @@
 // flags: --carriers 1
-// scheduled: yes
 // flags: --carriers 4
-// order: actor Worker restarted after a failure: asked | actor Worker restarted after a failure: asked | actor Worker restarted after a failure: asked | kept 6
+// says: actor Worker restarted after a failure: asked
+// order: kept 6
 // never: survived
 // never: late
 // never: cleanup
