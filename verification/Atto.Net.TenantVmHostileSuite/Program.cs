@@ -144,6 +144,32 @@ internal sealed class Suite
         NeighbourUnharmed("host checks");
     }
 
+    // That each limit and each number lands in the property with its name. What the limits do is tested in the core.
+    private void CheckLimits()
+    {
+        TenantLimits defaults = _host.DefaultLimits;
+        var want = new TenantLimits
+        {
+            HeapBytes = 64 << 20, MaxQueuedBytes = 16 << 20, CpuBudgetMs = 0, MaxActors = 4096, MailboxCapacity = 64, MaxInflight = 65536,
+            MaxParallelTurns = 4, MaxPayloadBytes = 65536, MaxReplyBytes = 65536, TurnDeadlineMs = 1000, RestartBudget = 3,
+            RestartWindowMs = 10000, RestartBackoffMs = 10
+        };
+        if (defaults != want) Fail($"the default limits are {defaults}");
+        Refused(TenantVMStatus.InvalidArgument, () => _host.Open("a", _guest, default(TenantLimits)));
+        using TenantVM vm = _host.Open("limited", _guest, defaults with { MaxActors = 1, MaxPayloadBytes = 24 });
+        using TenantActor actor = vm.Spawn(0);
+        Refused(TenantVMStatus.ActorQuota, () => vm.Spawn(0));
+        for (int i = 0; i < 3; ++i) Turn(actor, 0, 1, 0, out _);
+        TenantVMStatus large = actor.Call(new byte[25], [], out _);
+        if (large != TenantVMStatus.PayloadTooLarge) Fail($"a message over the limit: {large}");
+        TenantUsage now = vm.Usage;
+        if (now is not { Turns: 3, TurnNanoseconds: > 0, LiveActors: 1, WaitingMessages: 0, UsedBytes: > 0 } || now.UsedBytes > now.CommittedBytes)
+            Fail($"the usage of a live tenant is {now}");
+        vm.Kill();
+        vm.WaitClosed();
+        if (vm.Usage != new TenantUsage { Turns = 3, TurnNanoseconds = now.TurnNanoseconds }) Fail($"after the end the usage is {vm.Usage}");
+    }
+
     // Turns that do not hold a thread.
     private async Task CheckAsync(string corePath)
     {
@@ -259,6 +285,7 @@ internal sealed class Suite
         Refused(TenantVMStatus.BadKind, () => vm.Spawn(1));
         Refused(TenantVMStatus.DuplicateTenant, () => _host.Open("neighbour", _guest, TimeSpan.FromSeconds(2)));
         CheckHost(corePath, guestPath, digest);
+        CheckLimits();
         CheckAsync(corePath).GetAwaiter().GetResult();
 
         _stop = true;

@@ -837,8 +837,8 @@ public static partial class OresParser
                 _index++;
                 var right = VerifiedAtom(depth);
                 bool divide = op.Text == "/";
-                if (divide && !left.Type.I32 && !right.Type.I32
-                        && left.Type.Unit.IsScalar && right.Type.Unit.IsScalar)
+                // Quantities with units keep their own division; plain integers of any width do not.
+                if (divide && left.Type.Unit.IsScalar && right.Type.Unit.IsScalar)
                     throw IntDivision.Refuse(op.Offset);
                 if (StrictI64 && !left.Type.Range.ProvesArithmetic(op.Text, right.Type.Range))
                     throw new FormatException("E_VERIFY_UNPROVEN: signed arithmetic may overflow or divide by zero");
