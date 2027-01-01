@@ -102,6 +102,9 @@ public static partial class OresStructuredParser
                     while (all[header].Text is not (";" or "")) header++;
                     if (all[header].Text.Length != 0) header++;
                 }
+                all = JoinModulePaths(all, header, unit.Imports.Where(import => import.Import.Kind == "module")
+                    .Select(import => import.Import.Binding), plainNames: false);
+                WriteBracedModulesWithEnd(all, header);
                 var modules = new List<(string Name, int Start, int End)>();
                 int at = header;
                 while (unit.Entry && ModuleEnd(all, at, out string name) is int end)
@@ -136,6 +139,27 @@ public static partial class OresStructuredParser
                     }
             }
             return scopes.ToArray();
+        }
+
+        // `define module M { ... }` means the same as `define module M as ... end`,
+        // so every later pass sees only the second form.
+        private static void WriteBracedModulesWithEnd(List<Token> all, int at)
+        {
+            for (; all[at].Text.Length != 0; at++)
+            {
+                if (all[at].Text != "{" || at < 3 || all[at - 2].Text != "module" || all[at - 3].Text is not ("define" or "pub")) continue;
+                int close = at, open = 0;
+                do
+                {
+                    if (all[close].Text.Length == 0)
+                        throw new FormatException($"NET_NOMINAL_SYNTAX: module {all[at - 1].Text} has no closing brace at offset {all[at].Offset}");
+                    open += all[close].Text == "{" ? 1 : all[close].Text == "}" ? -1 : 0;
+                    close++;
+                } while (open != 0);
+                all[at] = all[at] with { Text = "as" };
+                all[close - 1] = all[close - 1] with { Text = "end" };
+                at = close - 1;
+            }
         }
 
         // The index after a module's own `end`, when a module starts here. Bodies in
@@ -312,6 +336,26 @@ public static partial class OresStructuredParser
             if (!Take(text)) throw Error("SYNTAX", $"expected '{text}', found '{Current.Text}'");
         }
 
+        // A whole path is one token by now (JoinModulePaths). Each component has
+        // to be a name on its own.
+        private string ModuleName()
+        {
+            Token path = Current;
+            foreach (string component in path.Text.Split('.'))
+            {
+                tokens[index] = path with { Text = component };
+                Name();
+                index--;
+            }
+            tokens[index] = path;
+            index++;
+            return path.Text;
+        }
+
+        // Known module paths qualify names like any other module name.
+        private string QualifierOrName() =>
+            Current.Text.Contains('.') && currentScope.Imports.ContainsKey(Current.Text) ? tokens[index++].Text : Name();
+
         private string Name()
         {
             string word = Current.Text;
@@ -424,7 +468,7 @@ public static partial class OresStructuredParser
 
         private string NominalName()
         {
-            string name = Name();
+            string name = QualifierOrName();
             if (!Take(".")) return currentScope.Canonical(name);
             if (!currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) ||
                 imported.Import.Kind != "module")
@@ -1009,7 +1053,7 @@ public static partial class OresStructuredParser
                     if (Take("module"))
                     {
                         module = true;
-                        scope.ModuleName = Name();
+                        scope.ModuleName = ModuleName();
                         scope.PublicModule = publicModule;
                         Expect("as");
                     }
@@ -2910,7 +2954,7 @@ public static partial class OresStructuredParser
                 return new Value(new NominalType(method.Owner), Access.Borrow, "this", selfBinding,
                     method.MutableReceiver);
             }
-            string identifier = Name();
+            string identifier = QualifierOrName();
             if (Current.Text == "(" && scopes.Any(scope => scope.TryGetValue(identifier, out Binding? local) && local.Type.Function))
                 return BindingPlace(Lookup(identifier));
             if (Current.Text == "." && !scopes.Any(scope => scope.ContainsKey(identifier)) && FindEnum(identifier) is { } declaredEnum)
