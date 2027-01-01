@@ -57,7 +57,7 @@ susp fnc closing(): int {
 // A failed task that nobody awaits fails the function that started it.
 susp fnc unseen(): int {
   val Future<int> bad = task { throw! new Error("unseen"); };
-  await sleep(5);
+  await sleep(400);
   return 1;
 }
 
