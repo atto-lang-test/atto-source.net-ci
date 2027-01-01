@@ -20,6 +20,10 @@ public sealed record SourceActorContract(string Name, ActorKind Kind, bool Seria
     IReadOnlyList<string>? Messages, IReadOnlyList<SourceActorField> Fields,
     IReadOnlyList<IReadOnlyList<SourceActorField>> UpgradesFrom, IReadOnlyList<IReadOnlyList<SourceActorField>> DowngradesTo)
 {
+    /// <summary>What an HTTP actor has for <see cref="Messages"/>: a unary one returns its answer, another claims the exchange.</summary>
+    public static IReadOnlyList<string> Requests(bool unary) => [unary ? "HttpRequest" : "HttpExchange"];
+    private string Work => Messages is ["HttpRequest" or "HttpExchange"] ? Messages[0] : "";
+
     /// <summary>Every reason why a live actor of this version cannot become
     /// <paramref name="next"/>. Empty means that it can.</summary>
     public IReadOnlyList<string> RefusalsTo(SourceActorContract next)
@@ -32,6 +36,7 @@ public sealed record SourceActorContract(string Name, ActorKind Kind, bool Seria
             Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "the actor kind changed");
         if (Messages is null || next.Messages is null)
             Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "it receives a message type that cannot be compared");
+        if (next.Work != Work) Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "it handles requests in another way");
         // A restart uses the first arguments again.
         if (!Initial.SequenceEqual(next.Initial)) Refuse("E_UPGRADE_SEAM_INCOMPATIBLE", "the init parameters changed");
         if (reasons.Count != 0 || BlockTo(next) is not null) return reasons;

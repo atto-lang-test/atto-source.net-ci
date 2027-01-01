@@ -36,6 +36,16 @@ public sealed class SourceHttpEnvironment
     private SourceActorDeploy? _deploy;
     private volatile bool _succeeded; // main returned 0
     internal List<SourceMailActorRef> MailActorList => _mailActors;
+    /// <summary>The cohort of a compiled HTTP actor of the current program, if it can be deployed to.</summary>
+    internal static SourceHttpCohort? HttpCohort(string? name) => name is null ? null : CurrentEnvironment.Value?._deploy?.HttpCohort(name);
+
+    /// <summary>Whether a general actor runs code of this image, or is about to.</summary>
+    internal bool Runs(SourceActorImage image)
+    {
+        bool Uses(SourceActorVersion? version) => version is not null && image.Versions.Any(known => ReferenceEquals(known, version));
+        lock (_mailActors)
+            return _mailActors.Any(actor => actor.Observe() is { } state && (Uses(state.Version) || Uses(state.Next)));
+    }
     private readonly SourceMailQuiescence _mailQuiescence = new();
     private long _nextMailActor;
     private readonly List<ISourceChildTask> _childTasks = [];
@@ -1365,13 +1375,20 @@ public sealed class SourceHttpExchange
 public sealed class SourceHttpHandler
 {
     internal ActorHttpEndpoint Endpoint { get; }
+    /// <summary>Chooses the code of its actors, if the program can be deployed to.</summary>
+    internal SourceHttpCohort? Cohort { get; }
     internal int PoolSize { get; private set; }
     private long _created, _reused;
     private readonly object _poolGate = new();
     private SourceHttpActorPool? _pool;
     private ActorHttpServer? _poolOwner;
 
-    public SourceHttpHandler(ActorHttpEndpoint endpoint) => Endpoint = endpoint;
+    public SourceHttpHandler(ActorHttpEndpoint endpoint)
+    {
+        Endpoint = endpoint;
+        Cohort = SourceHttpEnvironment.HttpCohort(endpoint.SourceName);
+    }
+
     public bool Isolated => Endpoint.Kind == ActorKind.Private;
     public long Created => Interlocked.Read(ref _created);
     public long Reused => Interlocked.Read(ref _reused);

@@ -125,11 +125,11 @@ public static partial class OresStructuredParser
 
         // A start hook or a method it calls may replace a field's literal. An
         // upgrade runs neither, so such a literal is not what the field starts from.
-        private HashSet<string> StartMayAssign(LocalActor actor)
+        private HashSet<string> StartMayAssign(IReadOnlyDictionary<string, Method> helpers, params Method?[] starts)
         {
             var assigned = new HashSet<string>(StringComparer.Ordinal);
             var seen = new HashSet<Method>(ReferenceEqualityComparer.Instance);
-            var work = new Stack<Method>(new[] { actor.Init, actor.Start }.OfType<Method>());
+            var work = new Stack<Method>(starts.OfType<Method>());
             while (work.TryPop(out Method? body))
             {
                 if (!seen.Add(body)) continue;
@@ -137,7 +137,7 @@ public static partial class OresStructuredParser
                 for (int at = body.BodyStart; at + 1 < body.BodyEnd; at++)
                 {
                     string next = source[at + 1].Text;
-                    if (next == "(" && actor.Helpers.TryGetValue(source[at].Text, out Method? helper)) work.Push(helper);
+                    if (next == "(" && helpers.TryGetValue(source[at].Text, out Method? helper)) work.Push(helper);
                     if (at > 0 && source[at - 1].Text == "." && (next is "=" or "<-" or "++" or "--" ||
                         source[Math.Min(at + 2, source.Count - 1)].Text == "=")) assigned.Add(source[at].Text);
                 }
@@ -355,7 +355,7 @@ public static partial class OresStructuredParser
 
         private void EmitMailVersion(LocalActor actor, string kind, string behavior)
         {
-            HashSet<string> replaced = StartMayAssign(actor);
+            HashSet<string> replaced = StartMayAssign(actor.Helpers, actor.Init, actor.Start);
             List<MailMigration> blocks = mailMigrations.GetValueOrDefault(actor.Key) ?? [];
             foreach (MailMigration block in blocks) EmitMailMigration(actor, block, replaced);
             string FieldCode(Field field, bool starts) => $"new(\"{field.Name}\", \"{Definition(field.Type)}\"{(starts ? ", true" : "")})";
@@ -420,11 +420,29 @@ public static partial class OresStructuredParser
 
         private void EmitMailVersions()
         {
-            if (mailActorKeys.Count == 0) return;
+            if (mailActorKeys.Count == 0 && httpActors.Count == 0) return;
             Line(0, "public static class ProgramActors");
             Line(0, "{");
             Line(1, $"public static IReadOnlyList<SourceActorVersion> Versions {{ get; }} = [{string.Join(", ", localActors.Values
                 .Where(actor => actor.Mail is not null).Select(actor => "NominalProgram." + VersionIdentifier(actor.Key)))}];");
+            if (httpActors.Count != 0)
+            {
+                Line(1, "public static IReadOnlyList<SourceHttpVersion> HttpVersions { get; } =");
+                Line(1, "[");
+                foreach (HttpActor actor in httpActors.Values)
+                {
+                    string name = "\"" + System.Text.Json.JsonEncodedText.Encode(actor.Key) + "\"";
+                    HashSet<string> replaced = StartMayAssign(actor.Helpers, actor.OnStart);
+                    SourceActorField[] known = [.. (actor.State?.Fields ?? []).Select(field =>
+                        new SourceActorField(field.Name, Definition(field.Type), !replaced.Contains(field.Name)))];
+                    string fields = string.Join(", ", known.Select(field => $"new(\"{field.Name}\", \"{field.Type}\"{(field.Starts ? ", true" : "")})"));
+                    actorContracts[actor.Key] = new(actor.Key, actor.Isolated ? ActorKind.Private : ActorKind.Shared, actor.Serial, [],
+                        SourceActorContract.Requests(actor.Unary), known, [], []);
+                    Line(2, $"new({name}, ActorKind.{(actor.Isolated ? "Private" : "Shared")}, {(actor.Serial ? "true" : "false")}, " +
+                        $"{(actor.Unary ? "true" : "false")}, [{fields}], static () => NominalProgram.BindHttpActor({name})),");
+                }
+                Line(1, "];");
+            }
             Line(0, "}");
         }
     }
