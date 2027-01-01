@@ -25,6 +25,7 @@ public sealed record NamedIntegerPow(Expression Left, Expression Right) : Expres
 // Closed-world CLR intrinsic: exact System.Math.Abs(Int64), no dynamic binding.
 public sealed record DotnetMathAbsI64(Expression Value) : Expression;
 public sealed record DotnetMathMaxI64(Expression Left, Expression Right) : Expression;
+public sealed record DotnetMathMinI64(Expression Left, Expression Right) : Expression;
 
 // Shared by the scalar and structured frontends so unsupported mutable sharing
 // cannot be diagnosed differently before native CIL lowering exists.
@@ -184,6 +185,7 @@ public static partial class OresParser
         for (;;)
         {
             var token = lexer.Read();
+            SingletonAdmission.Check(token.Text, token.Offset, back => back <= tokens.Count ? tokens[^back].Text : "");
             // Protocol declarations are not executable in the shipping NativeAOT scalar profile.
             // Recognize tokens, never comments or quoted source. Reject before body lowering.
             if (token.Text == "protocol" && tokens.Count > 0 &&
@@ -684,6 +686,25 @@ public static partial class OresParser
                 throw new FormatException(
                     $"WITH_BACKEND_UNSUPPORTED: immutable with requires checked rt copy/take, "
                     + $"owned field layout/drop and Native AOT reconstruction at offset {_i}");
+            // Retired named tilde factories are invalid before any later
+            // projection/indexing token can mask their removal diagnostic.
+            // Scan only after quote and trivia handling, and require the
+            // complete factory identifier followed by an opening parenthesis.
+            if (ch == '~')
+            {
+                int nameStart = SkipTrivia(text, start + 1);
+                int nameEnd = nameStart;
+                while (nameEnd < text.Length &&
+                    (char.IsAsciiLetterOrDigit(text[nameEnd]) || text[nameEnd] == '_'))
+                    nameEnd++;
+                string factory = text[nameStart..nameEnd];
+                int next = SkipTrivia(text, nameEnd);
+                if (factory is ("tuple" or "record" or "entry" or "pair" or "map" or
+                                "array" or "list" or "vector" or "set") &&
+                    next < text.Length && text[next] == '(')
+                    throw new FormatException(
+                        $"E_COLLECTION_FACTORY_REMOVED: '~' denotes structural typing, not a collection constructor; use Type.of(...) at offset {start}");
+            }
             // No unchecked array access can enter the shipping scalar CIL path.
             // Exception: the package-scope brackets of a file-level `export pub[pkg]`
             // are export syntax, not collection access (validated by StripFileExports).
@@ -761,6 +782,8 @@ public static partial class OresParser
                     if (after >= text.Length || text[after] is not (' ' or '\t' or '\r' or '\n' or '\v' or '\f'))
                         throw new FormatException($"E_BANG_KEYWORD_WHITESPACE: whitespace required after bang keyword at offset {start}");
                 }
+                int pipeEnd = ActorPipeAdmission.ReadBang(text, word, _i);
+                if (pipeEnd != _i) { _i = pipeEnd; word += "!"; }
                 if (word == "nb" && StaticSelectAdmission.FollowedByRetiredSelect(text, _i))
                     throw StaticSelectAdmission.Retired(start);
                 if (word == "select" &&
@@ -1628,6 +1651,7 @@ public static partial class OresParser
             while (Current.Text is "*" or "/")
             {
                 char op = Current.Text[0];
+                if (op == '/' && unsignedScalar) throw IntDivision.Refuse(Current.Offset);
                 // A quantity slash has an exact signed-i64 profile. Plain
                 // int/int keeps the existing source rule; checked int/int
                 // division remains unsupported in this i64-only bootstrap.
@@ -1636,7 +1660,7 @@ public static partial class OresParser
                         "Checked integer division requires typed guest error lowering; unsupported in the i64 source subset");
                 _index++;
                 var rhs = ParseIdentityCast(depth + 1);
-                left = op == '/' && !unsignedScalar
+                left = op == '/'
                     ? new QuantityDivision(left, rhs)
                     : new Binary(op, left, rhs);
             }
@@ -1778,6 +1802,17 @@ public static partial class OresParser
                     var inner = ParseAdd(depth + 1);
                     Expect(")");
                     return inner;
+                }
+                // Integer.div_trunc on two u64 values gives a u64 (the spec's
+                // sized-integer-division decision, rule 4).
+                if (Take("Integer"))
+                {
+                    Expect("."); Expect("div_trunc"); Expect("(");
+                    var dividend = ParseAdd(depth + 1);
+                    Expect(",");
+                    var divisor = ParseAdd(depth + 1);
+                    Expect(")");
+                    return new Binary('/', dividend, divisor);
                 }
                 string unsignedRaw = Current.Text;
                 string digits = unsignedRaw.Replace("_", "", StringComparison.Ordinal);
@@ -1924,8 +1959,17 @@ public static partial class OresParser
                     Expect(")");
                     return new DotnetMathMaxI64(left, right);
                 }
+                if (Take("Min"))
+                {
+                    Expect("(");
+                    var left = ParseXor(depth + 1);
+                    Expect(",");
+                    var right = ParseXor(depth + 1);
+                    Expect(")");
+                    return new DotnetMathMinI64(left, right);
+                }
                 throw new FormatException(
-                    $"DOTNET_INTEROP_UNSUPPORTED: only Math.Abs(i64) and Math.Max(i64,i64) are allowlisted at offset {Current.Offset}");
+                    $"DOTNET_INTEROP_UNSUPPORTED: only Math.Abs(i64), Math.Max(i64,i64) and Math.Min(i64,i64) are allowlisted at offset {Current.Offset}");
             }
             // The scalar subset admits only this one typed Integer intrinsic.
             // Parser-owned name resolution rejects arbitrary Integer.* calls.

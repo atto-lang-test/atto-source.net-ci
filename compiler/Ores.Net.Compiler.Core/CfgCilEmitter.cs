@@ -38,6 +38,19 @@ internal static class CfgCilEmitter
             throw new FormatException("CFG Option<int> ABI metadata mismatch");
     }
 
+    // Identity includes the ordered host member names: metadata tokens alone
+    // can be identical for different methods with the same signature.
+    internal static string HostCallIdentity(VerifiedCfgFunction graph) => string.Join(",",
+        graph.Blocks.SelectMany(block => block.Instructions)
+            .Where(op => op.Opcode is CfgOpcode.DotnetMathMinI64 or CfgOpcode.DotnetMathMaxI64 or CfgOpcode.DotnetMathAbsI64)
+            .Select(op => op.Opcode switch
+            {
+                CfgOpcode.DotnetMathMinI64 => "Min(i64,i64)",
+                CfgOpcode.DotnetMathMaxI64 => "Max(i64,i64)",
+                CfgOpcode.DotnetMathAbsI64 => "Abs(i64)",
+                _ => throw new FormatException("Unknown CFG Math member")
+            }));
+
     public static void EmitLibrary(VerifiedCfgFunction graph, string outputFile)
     {
         ArgumentNullException.ThrowIfNull(graph);
@@ -50,14 +63,16 @@ internal static class CfgCilEmitter
             throw new FormatException("Guest Result requires module CIL emission");
         MemberReferenceHandle refinementViolation = default;
         CilEmitter.EmitLibraryCore(outputFile, (metadata, bodies) =>
-            WriteMethod(graph, metadata, bodies, null, null, ref refinementViolation));
+            WriteMethod(graph, metadata, bodies, null, null, ref refinementViolation),
+            hostCallIdentity: HostCallIdentity(graph));
     }
 
-    public static void EmitLibrary(VerifiedCfgModule module, string outputFile)
+    public static void EmitLibrary(VerifiedCfgModule module, string outputFile,
+        IReadOnlyDictionary<string, string>? exportedNames = null)
     {
         ArgumentNullException.ThrowIfNull(module);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputFile);
-        CilEmitter.PublishLibraryBytes(outputFile,BuildLibrary(module));
+        CilEmitter.PublishLibraryBytes(outputFile, BuildLibrary(module, exportedNames));
     }
 
     private static MemberReferenceHandle AddRefinementViolationConstructor(MetadataBuilder metadata)
@@ -91,13 +106,30 @@ internal static class CfgCilEmitter
         return metadata.AddMemberReference(owner, metadata.GetOrAddString(name), metadata.GetOrAddBlob(signature));
     }
 
-    internal static byte[] BuildLibrary(VerifiedCfgModule module)
+    internal static byte[] BuildLibrary(VerifiedCfgModule module,
+        IReadOnlyDictionary<string, string>? exportedNames = null)
     {
         ArgumentNullException.ThrowIfNull(module);
         MemberReferenceHandle refinementViolation = default;
         return CilEmitter.BuildLibraryModuleCore(module,
             (graph, metadata, bodies, handles, guest) =>
-                WriteMethod(graph, metadata, bodies, handles, guest, ref refinementViolation));
+                WriteMethod(graph, metadata, bodies, handles, guest, ref refinementViolation), exportedNames);
+    }
+
+    // A separate experimental entry point for untrusted loop-capable code.
+    // It does NOT suspend, schedule or grant lifetime fuel; it traps after
+    // bounded block visits. Recursion and calls stay denied by admission.
+    public static void EmitMeteredUntrustedPrototypeLibrary(
+        VerifiedCfgFunction graph, string outputFile)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputFile);
+        if (graph.Parameters.Count != 0 || graph.ResultType != IrValueType.I64)
+            throw new FormatException("Untrusted metered CIL requires parameterless i64 Run");
+        UntrustedLoopFreeCfgAdmission.RequireMetered(graph);
+        MemberReferenceHandle refinementViolation = default;
+        CilEmitter.EmitLibraryCore(outputFile, (metadata, bodies) =>
+            WriteMethod(graph, metadata, bodies, null, null, ref refinementViolation, metered: true));
     }
 
     private static (int BodyOffset, BlobBuilder Code, BlobBuilder? Locals) WriteMethod(
@@ -105,21 +137,35 @@ internal static class CfgCilEmitter
         MethodBodyStreamEncoder bodies,
         IReadOnlyDictionary<string, MethodDefinitionHandle>? handles,
         CfgGuestResultEmitter? guest,
-        ref MemberReferenceHandle refinementViolation)
+        ref MemberReferenceHandle refinementViolation,
+        bool metered = false)
     {
             var blocks = graph.Blocks;
             int valueCount = blocks.Sum(b => b.Parameters.Count + b.Instructions.Count);
             int scratchCount = blocks.Sum(b => b.Parameters.Count);
+            // Local operands have at most a 16-bit index. Enforce a conservative
+            // total slot cap before allocating or converting the combined count.
+            // Scratch slots are counted within the verified SSA definitions too.
+            long localCount = (long)valueCount + scratchCount;
             if ((valueCount == 0 && graph.ResultType != IrValueType.Void) ||
                 valueCount > OresCfgVerifier.MaxValues ||
-                scratchCount > OresCfgVerifier.MaxValues)
+                scratchCount > OresCfgVerifier.MaxValues ||
+                scratchCount > valueCount || localCount > ushort.MaxValue)
                 throw new FormatException("CFG CIL local slot budget exceeded");
 
             // First part of the local table is indexed by global dense SSA ID.
             // The second part reserves *target-typed* edge scratch slots.
             // Capturing all source values before touching block parameters
             // makes edge assignments simultaneous, including swaps.
-            var types = new IrValueType[valueCount + scratchCount];
+            int originalLocals = (int)localCount;
+            var types = new IrValueType[originalLocals + (metered ? 2 : 0)];
+            int countdownSlot = originalLocals;
+            int hardFuelSlot = originalLocals + 1;
+            if (metered)
+            {
+                types[countdownSlot] = IrValueType.I64;
+                types[hardFuelSlot] = IrValueType.I64;
+            }
             var targetScratch = new Dictionary<string, int[]>(StringComparer.Ordinal);
             var targetParameters = new Dictionary<string, IReadOnlyList<CfgParameter>>(
                 StringComparer.Ordinal);
@@ -140,7 +186,7 @@ internal static class CfgCilEmitter
                 targetScratch.Add(block.Name, slots);
                 targetParameters.Add(block.Name, block.Parameters);
             }
-            if (nextScratch != types.Length)
+            if (nextScratch != originalLocals)
                 throw new FormatException("CFG local layout is inconsistent");
 
             var signatureBlob = new BlobBuilder();
@@ -176,15 +222,82 @@ internal static class CfgCilEmitter
             MemberReferenceHandle deferredStdout = default;
             MemberReferenceHandle coverageHit = default;
             MemberReferenceHandle coverageHitUnless = default;
+            var mathMembers = new Dictionary<CfgOpcode, MemberReferenceHandle>();
+            TypeReferenceHandle mathType = default;
+            MemberReferenceHandle MathMember(CfgOpcode opcode)
+            {
+                if (mathMembers.TryGetValue(opcode, out var cached)) return cached;
+                // Both CIL entry points reserve System.Runtime as AssemblyRef 1.
+                if (mathType.IsNil)
+                    mathType = metadata.AddTypeReference(MetadataTokens.AssemblyReferenceHandle(1),
+                        metadata.GetOrAddString("System"), metadata.GetOrAddString("Math"));
+                string name = opcode switch
+                {
+                    CfgOpcode.DotnetMathAbsI64 => "Abs",
+                    CfgOpcode.DotnetMathMinI64 => "Min",
+                    CfgOpcode.DotnetMathMaxI64 => "Max",
+                    _ => throw new FormatException("Unknown CFG Math member")
+                };
+                var blob = new BlobBuilder();
+                int arity = opcode == CfgOpcode.DotnetMathAbsI64 ? 1 : 2;
+                new BlobEncoder(blob).MethodSignature().Parameters(arity,
+                    result => result.Type().Int64(), parameters =>
+                    {
+                        for (int i = 0; i < arity; i++) parameters.AddParameter().Type().Int64();
+                    });
+                var member = metadata.AddMemberReference(mathType,
+                    metadata.GetOrAddString(name), metadata.GetOrAddBlob(blob));
+                mathMembers.Add(opcode, member);
+                return member;
+            }
             foreach (var block in blocks)
                 labels.Add(block.Name, il.DefineLabel());
             var protectedBlock = blocks.SingleOrDefault(b => b.OverflowTarget is not null);
             var tryStart = protectedBlock is null ? default : il.DefineLabel();
             var handlerEnd = protectedBlock is null ? default : il.DefineLabel();
 
+            if (metered)
+            {
+                // Both counters are compiler-private CIL local slots, never
+                // addressable from the guest CFG. Fairness and hard fuel use
+                // distinct slots. No host call on the hot block-entry path.
+                il.LoadConstantI8(128);
+                il.StoreLocal(countdownSlot);
+                il.LoadConstantI8(4096);
+                il.StoreLocal(hardFuelSlot);
+            }
+
             // The input list is not required to put its entry block first.
             // A jump to the entry is explicit; there is no implicit fallthrough.
             il.Branch(ILOpCode.Br, labels[graph.Entry]);
+
+            void MeterBlockEntry()
+            {
+                // One decrement/branch per verified CFG block visitation.
+                // This charges cycles, including nested CFG loops; not a
+                // source-level "every 128 backedges" parity claim. Once per
+                // 128 visits update the hard per-call quota. At depletion,
+                // throw null: CLR raises NullReferenceException and does
+                // NOT expose an unowned resumable guest stack to a scheduler.
+                var continueEntry = il.DefineLabel();
+                il.LoadLocal(countdownSlot);
+                il.LoadConstantI8(1);
+                il.OpCode(ILOpCode.Sub);
+                il.StoreLocal(countdownSlot);
+                il.LoadLocal(countdownSlot);
+                il.Branch(ILOpCode.Brtrue, continueEntry);
+                il.LoadConstantI8(128);
+                il.StoreLocal(countdownSlot);
+                il.LoadLocal(hardFuelSlot);
+                il.LoadConstantI8(128);
+                il.OpCode(ILOpCode.Sub);
+                il.StoreLocal(hardFuelSlot);
+                il.LoadLocal(hardFuelSlot);
+                il.Branch(ILOpCode.Brtrue, continueEntry);
+                il.OpCode(ILOpCode.Ldnull);
+                il.OpCode(ILOpCode.Throw);
+                il.MarkLabel(continueEntry);
+            }
 
             void Transfer(string destination, IReadOnlyList<int> arguments, bool leave = false)
             {
@@ -212,6 +325,8 @@ internal static class CfgCilEmitter
                 il.MarkLabel(labels[block.Name]);
                 bool isProtected = block.OverflowTarget is not null;
                 bool isHandler = protectedBlock?.OverflowTarget == block.Name;
+                // Outside the protected range, so a depleted quota is never caught there.
+                if (metered && !isHandler) MeterBlockEntry();
                 if (isProtected)
                 {
                     // Ordinary branches land just outside the protected range.
@@ -219,6 +334,7 @@ internal static class CfgCilEmitter
                     il.MarkLabel(tryStart);
                 }
                 if (isHandler) il.OpCode(ILOpCode.Pop);
+                if (metered && isHandler) MeterBlockEntry();
                 foreach (var op in block.Instructions)
                 {
                     switch (op.Opcode)
@@ -227,6 +343,7 @@ internal static class CfgCilEmitter
                             il.LoadArgument(checked((int)op.I64Constant!.Value));
                             break;
                         case CfgOpcode.Call:
+                        case CfgOpcode.CallVoid:
                         case CfgOpcode.TrapCall:
                             if (handles is null || op.Target is null ||
                                 !handles.TryGetValue(op.Target, out var callee) ||
@@ -241,6 +358,17 @@ internal static class CfgCilEmitter
                             foreach (int argument in op.Arguments)
                                 il.LoadLocal(argument);
                             il.Call(callee);
+                            if (op.Opcode == CfgOpcode.CallVoid) continue; // nothing to store
+                            break;
+                        case CfgOpcode.DotnetMathAbsI64:
+                            il.LoadLocal(op.Left!.Value);
+                            il.Call(MathMember(op.Opcode));
+                            break;
+                        case CfgOpcode.DotnetMathMinI64:
+                        case CfgOpcode.DotnetMathMaxI64:
+                            il.LoadLocal(op.Left!.Value);
+                            il.LoadLocal(op.Right!.Value);
+                            il.Call(MathMember(op.Opcode));
                             break;
                         case CfgOpcode.ConstantI64:
                             il.LoadConstantI8(op.I64Constant!.Value);
@@ -536,7 +664,7 @@ internal static class CfgCilEmitter
             // stores its result immediately. Only multi-operand calls exceed
             // two stack slots; control-flow edges never merge stacks.
             int maxStack = Math.Max(2, blocks.SelectMany(b => b.Instructions)
-                .Where(op => op.Opcode is CfgOpcode.Call or CfgOpcode.TrapCall or CfgOpcode.GuestTextReplaceLiteral)
+                .Where(op => op.Opcode is CfgOpcode.Call or CfgOpcode.CallVoid or CfgOpcode.TrapCall or CfgOpcode.GuestTextReplaceLiteral)
                 .Select(op => op.Arguments!.Count).DefaultIfEmpty(0).Max());
             int offset = bodies.AddMethodBody(il, maxStack: maxStack,
                 localVariablesSignature: signature,

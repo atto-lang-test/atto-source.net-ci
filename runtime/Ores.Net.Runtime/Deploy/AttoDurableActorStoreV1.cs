@@ -19,6 +19,15 @@ public sealed record AttoDurableRecordV1(string Id, byte[] Payload);
 public sealed record AttoDurableActivationV1(long Epoch, AttoDurableSnapshotV1 Snapshot,
     IReadOnlyList<AttoDurableRecordV1> Inbox, IReadOnlyList<AttoDurableRecordV1> Outbox);
 
+/// <summary>How many actors were saved with one state schema, and the state of one of them.</summary>
+public sealed record AttoDurableSavedStatesV1(string Schema, long Actors, byte[] Sample);
+
+/// <summary>
+/// How many messages that wait to run start with the same payload byte, and the
+/// greatest of their payloads, compared as unsigned bytes.
+/// </summary>
+public sealed record AttoDurableWaitingMessagesV1(long Messages, byte[] Greatest);
+
 /// <summary>
 /// Storage for <see cref="AttoDurableKeyedActorsV1"/>. Every call is one
 /// transaction and blocks until it is on disk. Calls fail with
@@ -34,9 +43,18 @@ public interface IAttoDurableActorStoreV1
     /// <summary>Become the key's owner. Every earlier owner's writes are refused from now on.</summary>
     AttoDurableActivationV1 Activate(AttoDurableAddressV1 address);
     /// <summary>Consume the oldest message, and save the next state and the outputs with it.</summary>
+    /// <param name="convertedFrom">The schema of the stored state if <paramref name="next"/> has another one.</param>
     void Commit(AttoDurableAddressV1 address, long epoch, string consumed, AttoDurableSnapshotV1 next,
-        IReadOnlyList<AttoDurableRecordV1> outputs);
+        IReadOnlyList<AttoDurableRecordV1> outputs, string? convertedFrom = null);
     void Acknowledge(AttoDurableAddressV1 address, long epoch, string outputId);
+    /// <summary>The stored actors of one type, by state schema. Only reads.</summary>
+    IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string tenant, string domain, string actorType);
+    /// <summary>The unconsumed messages of one actor type, by first payload byte. Only reads.</summary>
+    IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string tenant, string domain, string actorType);
+    /// <summary>Up to <paramref name="limit"/> keys after <paramref name="after"/>, in order, saved with another schema. Only reads.</summary>
+    IReadOnlyList<string> SavedByOthers(string tenant, string domain, string actorType, string schema, string after, int limit);
+    /// <summary>Replace the state by the same state in another schema, without consuming a message. Otherwise like Commit.</summary>
+    void Convert(AttoDurableAddressV1 address, long epoch, AttoDurableSnapshotV1 next, string convertedFrom);
 }
 
 /// <summary>
@@ -115,7 +133,7 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
     }
 
     public bool Bootstrap(AttoDurableAddressV1 a, string schema, byte[] state) => Transaction(() =>
-            Change(
+        Change(
                 "INSERT OR IGNORE INTO durable_actors "
                 + "(tenant,workflow,run,node,format_version,schema_version,code_generation,state_version,state,state_sha256) "
                 + "VALUES (?1,?2,?3,?4,0,0,?5,0,?6,?7)",
@@ -152,15 +170,12 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
             At(a, limit), row => new AttoDurableRecordV1(row.Text(0), row.Blob(1)));
 
     public void Commit(AttoDurableAddressV1 a, long epoch, string consumed, AttoDurableSnapshotV1 next,
-        IReadOnlyList<AttoDurableRecordV1> outputs) => Transaction(() => {
+        IReadOnlyList<AttoDurableRecordV1> outputs, string? convertedFrom = null) => Transaction(() => {
         RequireOwner(a, epoch);
         if (Inbox(a, 1) is not [var oldest] || oldest.Id != consumed)
             throw new InvalidOperationException("not the oldest pending delivery: " + consumed);
         Change($"UPDATE durable_inbox SET consumed=1, payload=x'' WHERE {Key} AND delivery_id=?5", At(a, consumed));
-        if (Change($"UPDATE durable_actors SET state_version=?5, state=?6, state_sha256=?7 "
-            + $"WHERE {Key} AND state_version=?5-1 AND code_generation=?8",
-            At(a, next.Version, Checked(next.State), Digest(next.State), next.Schema)) != 1)
-            throw new InvalidOperationException("the saved state is not the one this turn began with");
+        Replace(a, next, convertedFrom ?? next.Schema);
         foreach (var output in outputs)
             Change(
                 "INSERT INTO durable_outbox (tenant,workflow,run,node,intent_id,idempotency_key,payload) "
@@ -176,6 +191,47 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
             : throw new InvalidOperationException("no output waits for a receipt: " + outputId);
     });
 
+    public IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string tenant, string domain, string actorType)
+    {
+        lock (_gate)
+            return Query("SELECT a.code_generation, g.actors, a.state FROM durable_actors a JOIN ("
+                + "SELECT max(rowid) AS id, count(*) AS actors FROM durable_actors "
+                + "WHERE tenant=?1 AND workflow=?2 AND run=?3 GROUP BY code_generation) g ON a.rowid=g.id "
+                + "ORDER BY a.code_generation",
+                [tenant, domain, actorType], row => new AttoDurableSavedStatesV1(row.Text(0), row.Int(1), row.Blob(2)));
+    }
+
+    public IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string tenant, string domain, string actorType)
+    {
+        lock (_gate)
+            return Query("SELECT count(*), max(payload) FROM durable_inbox "
+                + "WHERE tenant=?1 AND workflow=?2 AND run=?3 AND consumed=0 "
+                + "GROUP BY substr(payload,1,1) ORDER BY substr(payload,1,1)",
+                [tenant, domain, actorType], row => new AttoDurableWaitingMessagesV1(row.Int(0), row.Blob(1)));
+    }
+
+    private void Replace(AttoDurableAddressV1 a, AttoDurableSnapshotV1 next, string savedSchema)
+    {
+        if (Change("UPDATE durable_actors SET state_version=?5, state=?6, state_sha256=?7, code_generation=?8 "
+            + $"WHERE {Key} AND state_version=?5-1 AND code_generation=?9",
+            At(a, next.Version, Checked(next.State), Digest(next.State), next.Schema, savedSchema)) != 1)
+            throw new InvalidOperationException("the saved state is not the one that was read");
+    }
+
+    public void Convert(AttoDurableAddressV1 a, long epoch, AttoDurableSnapshotV1 next, string convertedFrom) => Transaction(() => {
+        RequireOwner(a, epoch);
+        Replace(a, next, convertedFrom);
+        return true;
+    });
+
+    public IReadOnlyList<string> SavedByOthers(string tenant, string domain, string actorType, string schema, string after, int limit)
+    {
+        lock (_gate)
+            return Query("SELECT node FROM durable_actors WHERE tenant=?1 AND workflow=?2 AND run=?3 AND node>?4 "
+                + "AND code_generation<>?5 ORDER BY node LIMIT ?6",
+                [tenant, domain, actorType, after, schema, (long)limit], row => row.Text(0));
+    }
+
     private void RequireOwner(AttoDurableAddressV1 a, long epoch)
     {
         if (Query($"SELECT 1 FROM durable_actors WHERE {Key} AND epoch=?5 AND active=1", At(a, epoch), _ => true).Count != 1)
@@ -188,7 +244,7 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
     private static byte[] Checked(byte[] bytes) => bytes.Length <= MaxPayloadBytes ? bytes
         : throw new ArgumentException("durable actor payload exceeds 16 MiB");
 
-    private static string Digest(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+    private static string Digest(byte[] bytes) => System.Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     private T Transaction<T>(Func<T> operation)
     {

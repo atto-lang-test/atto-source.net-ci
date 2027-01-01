@@ -27,6 +27,9 @@ public static partial class OresStructuredCfgLowering
     public static (VerifiedCfgModule Module, int Count) LowerProjectedWrapperModule(string source)
         => ScalarProjectedWrapperElision.Rewrite(LowerModule(source));
 
+    public static VerifiedCfgModule LowerModule(string source, DotnetHostImportPolicy policy)
+        => LowerModule(OresStructuredParser.Parse(source, policy), policy: policy);
+
     public static VerifiedCfgModule? TryLowerGuardedModule(string source)
         => OresStructuredParser.HasGuardToken(source)
             ? LowerModule(OresStructuredParser.ParseProduction(source))
@@ -37,7 +40,8 @@ public static partial class OresStructuredCfgLowering
             ? LowerModule(OresStructuredParser.ParseProduction(source, allowDeferredStdout))
             : null;
 
-    internal static VerifiedCfgModule LowerModule(StructuredProgram program, CoveragePlanV1? coverage = null)
+    internal static VerifiedCfgModule LowerModule(StructuredProgram program, CoveragePlanV1? coverage = null,
+        DotnetHostImportPolicy? policy = null)
     {
         var helperSignatures = new Dictionary<string, CfgCallSignature>(StringComparer.Ordinal);
         var methods = new List<VerifiedCfgFunction>();
@@ -68,7 +72,7 @@ public static partial class OresStructuredCfgLowering
 
         void AddHelper(StructuredFunction helper)
         {
-            var verified = new Builder(emitCalls: true, OutlineTrap, coverage)
+            var verified = new Builder(emitCalls: true, OutlineTrap, coverage, policy)
                 .LowerHelper(helper, declarations, helperSignatures);
             if (methods.Count >= 64)
                 throw new FormatException("Structured helper and trap method budget exceeded");
@@ -86,7 +90,7 @@ public static partial class OresStructuredCfgLowering
             // earlier, already verified signatures.
             AddHelper(helper);
         }
-        var main = new Builder(emitCalls: true, OutlineTrap, coverage).Lower(program, helperSignatures);
+        var main = new Builder(emitCalls: true, OutlineTrap, coverage, policy).Lower(program, helperSignatures);
         return new VerifiedCfgModule(main, methods.AsReadOnly(), program.Protocols, program.ProtocolActors);
     }
 
@@ -111,7 +115,8 @@ public static partial class OresStructuredCfgLowering
 
     private sealed partial class Builder(bool emitCalls = false,
         Func<StructuredExpr, IReadOnlyList<StructuredParameter>, string>? outlineTrap = null,
-        CoveragePlanV1? coverage = null)
+        CoveragePlanV1? coverage = null,
+        DotnetHostImportPolicy? hostPolicy = null)
     {
         private readonly List<Block> blocks = new();
         private IReadOnlyDictionary<string, StructuredFunction> functions =
@@ -151,7 +156,7 @@ public static partial class OresStructuredCfgLowering
                 throw new FormatException("Typed helper has unterminated return path");
             return OresCfgVerifier.Verify(new CfgFunction(helper.Name, helper.ResultType,
                 entry.Name, blocks.Select(b => b.Freeze()).ToArray(),
-                slots), signatures);
+                slots), signatures, hostPolicy);
         }
 
         public VerifiedCfgFunction Lower(StructuredProgram program,
@@ -179,7 +184,7 @@ public static partial class OresStructuredCfgLowering
                 throw new FormatException("Structured CFG has an unterminated return path");
             return OresCfgVerifier.Verify(new CfgFunction(program.Name,
                 IrValueType.I64, entry.Name, blocks.Select(b => b.Freeze()).ToArray()),
-                signatures);
+                signatures, hostPolicy);
         }
 
         // With unless, counts only when that condition is false.
@@ -518,6 +523,20 @@ public static partial class OresStructuredCfgLowering
                     return Emit(block, CfgOpcode.OptionOrI64, IrValueType.I64,
                         left: option.Tag, right: option.Payload,
                         arguments: new[] { fallback });
+                }
+                case StructuredDotnetMathAbs abs:
+                {
+                    (hostPolicy ?? DotnetHostImportPolicy.DenyAll).RequireMathI64();
+                    int operand = Expression(abs.Argument, ref block, variables);
+                    return Emit(block, CfgOpcode.DotnetMathAbsI64, IrValueType.I64, left: operand);
+                }
+                case StructuredDotnetMathBinary host:
+                {
+                    (hostPolicy ?? DotnetHostImportPolicy.DenyAll).RequireMathI64();
+                    int left = Expression(host.Left, ref block, variables);
+                    int right = Expression(host.Right, ref block, variables);
+                    return Emit(block, host.IsMin ? CfgOpcode.DotnetMathMinI64 : CfgOpcode.DotnetMathMaxI64,
+                        IrValueType.I64, left: left, right: right);
                 }
                 case StructuredCall call:
                 {
@@ -863,6 +882,17 @@ public static partial class OresStructuredCfgLowering
                     case StructuredDeferredStdout stdout:
                         Emit(current, CfgOpcode.DeferredStdoutLiteral, IrValueType.Bool, text: stdout.Text);
                         break;
+                    case StructuredCallVoid called:
+                    {
+                        if (!emitCalls || called.Call.Type != IrValueType.Void)
+                            throw new FormatException("Void call requires the independent MethodDef ABI");
+                        Block evalBlock = current;
+                        var (_, _, slots) = PrepareCall(called.Call, ref evalBlock, variables);
+                        Emit(evalBlock, CfgOpcode.CallVoid, IrValueType.Bool,
+                            target: called.Call.Name, arguments: slots);
+                        current = evalBlock;
+                        break;
+                    }
                     case StructuredInlineCooperate:
                         Emit(current, CfgOpcode.InlineCooperate, IrValueType.Bool);
                         break;

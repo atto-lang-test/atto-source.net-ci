@@ -26,10 +26,10 @@ public sealed class TenantVMException(string action, TenantVMStatus status)
     public TenantVMStatus Status { get; } = status;
 }
 
-/// <summary>The C API of libtenantvm, version 2. None of the calls suppress the GC transition, because most can block.</summary>
+/// <summary>The C API of libtenantvm, version 3. None of the calls suppress the GC transition, because most can block.</summary>
 internal static partial class TenantVMCore
 {
-    private const uint RequiredApiVersion = 2;
+    private const uint RequiredApiVersion = 3;
     private const string Library = "tenantvm";
     private static readonly Lock Gate = new();
     private static string? _path;
@@ -68,8 +68,12 @@ internal static partial class TenantVMCore
     internal static partial nint GuestLoad(string path, string sha256);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_guest_free")]
     internal static partial void GuestFree(nint guest);
-    [LibraryImport(Library, EntryPoint = "ores_vm_c_open_guest", StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint OpenGuest(HostHandle host, string tenant, GuestHandle guest, uint deadlineMs, out TenantVMStatus status);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_default_limits")]
+    internal static partial void DefaultLimits(out TenantLimits limits);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_open_guest_limited", StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint OpenGuest(HostHandle host, string tenant, GuestHandle guest, in TenantLimits limits, out TenantVMStatus status);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_usage")]
+    internal static partial TenantVMStatus Usage(nint host, VmHandle vm, out TenantUsage usage);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_vm_free")]
     internal static partial void VmFree(nint vm);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_spawn")]
