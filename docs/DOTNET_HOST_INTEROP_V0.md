@@ -1,4 +1,4 @@
-# AttoLang .NET host imports: closed-world Math.Abs / Math.Max v0
+# AttoLang .NET host imports: closed-world Math.Abs / Math.Min / Math.Max v0
 
 Status: **compiler code and executed-test workflow authored, no stepful exact-head
 compiler or Native AOT execution yet.** This is NOT general CLR import parity.
@@ -8,9 +8,12 @@ import dotnet "System.Math" as Math;
 pub fnc main() -> int { return Math.Max(Math.Abs(-42), 10); }
 ```
 
-Only two exact scalar signatures are admitted:
-`System.Math.Abs(System.Int64) -> System.Int64` and
+Only three exact scalar signatures are admitted:
+`System.Math.Abs(System.Int64) -> System.Int64`,
+`System.Math.Min(System.Int64, System.Int64) -> System.Int64` and
 `System.Math.Max(System.Int64, System.Int64) -> System.Int64`.
+Calls can be nested; operands are evaluated left to right. `examples/interop`
+has a nested call and three refused programs.
 All other types, overloads, allocations, instances, mutable collections,
 reflection, unsafe pointers and network/file/process host APIs fail closed.
 
@@ -36,8 +39,8 @@ Without the flag, source checking and compilation reject the import even when
 the library/type string is spelled correctly. It is the responsibility of
 the trusted build invoker to authenticate which source units may be built with
 this capability. It does not grant runtime file, network or reflection access.
-The permit cannot be supplied to `check-structured`, `compile-modules`,
-`static-facts` or managed-source emitter modes.
+`check-structured` and `compile-structured` accept it too. It cannot be supplied
+to `compile-modules`, `static-facts` or managed-source emitter modes.
 
 ## Compiler and codegen contract
 
@@ -61,7 +64,7 @@ The permit cannot be supplied to `check-structured`, `compile-modules`,
 
 ## Safety and production boundaries
 
-Both allowed calls accept and return an i64 scalar. They do not transfer host
+All three calls accept and return an i64 scalar. They do not transfer host
 references, heap allocations, actor ownership, callbacks or handles.
 `Abs(Int64.MinValue)` throws on CLR overflow; full guest exception/effect
 parity requires separate work. Arbitrary .NET library imports may allocate on

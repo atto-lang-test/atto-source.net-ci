@@ -35,6 +35,22 @@ if (args.Length == 1 && args[0] == "--isolate-smoke")
     await Console.Out.WriteLineAsync("native-aot-isolate-smoke: 5 statically linked CIL guest calls passed");
     return 0;
 }
+if (args.Length == 1 && args[0] == "--worker")
+{
+    try
+    {
+        var settings = WorkerRuntimeSettings.FromEnvironment(Environment.GetEnvironmentVariable);
+        await using var input = Console.OpenStandardInput();
+        await using var output = Console.OpenStandardOutput();
+        return await WorkerRuntime.RunAsync(Oreslang.Generated.OresProgram.Run,
+            input, output, Console.Error, settings: settings);
+    }
+    catch (Exception ex) when (ex is FormatException or ArgumentOutOfRangeException)
+    {
+        await Console.Error.WriteLineAsync("oreslang worker: invalid runtime settings");
+        return WorkerRuntime.ProtocolFailureExitCode;
+    }
+}
 bool allowDeferredStdout = args.Length == 1 && args[0] == "--allow-deferred-stdout";
 if (args.Length != 0 && !allowDeferredStdout)
 {

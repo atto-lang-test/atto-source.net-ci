@@ -5,6 +5,8 @@ on:
       - 'compiler/Atto.Cil.Compiler/**'
       - 'tests/Atto.Cil.Guest.Host/**'
       - 'contracts/atto-parity-v1/vrtl_admission.atto'
+      - 'fixtures/cil/policy/**'
+      - 'stdlib/std/fs_text_policy.atto'
       - 'scripts/test-direct-typed-scalar.sh'
       - 'scripts/test-pure-conditionals.py'
       - 'tests/fixtures/pure-conditionals-scalar-v1.json'
