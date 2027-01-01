@@ -302,13 +302,14 @@ internal static class Checks
     // Who notices the end first differs between rounds.
     private static async Task EndedRuntimes(string file)
     {
-        var refused = 0;
-        for (var round = 0; round < 20; round++) refused += await EndedRuntime($"{file}-{round}", others: round % 2 == 0);
-        That(refused > 0, "the runtime ended while commands waited");
+        var rounds = new List<(Status Wrote, int Committed, int Unknown, int Refused)>();
+        for (var round = 0; round < 20; round++) rounds.Add(await EndedRuntime($"{file}-{round}", others: round % 2 == 0));
+        // Often storage has got nothing for the first refused command, and then the answer must say so.
+        That(rounds.Any(round => round is { Wrote: Status.Committed, Unknown: 0, Refused: > 0 }), "an exact refusal in " + string.Join(' ', rounds));
+        Console.WriteLine("written, waiting commands stored, unknown, refused: " + string.Join(' ', rounds));
     }
 
-    /// <summary>Gives the number of waiting commands that were not stored.</summary>
-    private static async Task<int> EndedRuntime(string file, bool others)
+    private static async Task<(Status Wrote, int Committed, int Unknown, int Refused)> EndedRuntime(string file, bool others)
     {
         var host = new Host(file);
         var (ada, bob) = (await host.Open("ada"), await host.Open("bob"));
@@ -347,7 +348,7 @@ internal static class Checks
         That(stored >= committed && stored <= committed + unknown, $"{stored} are stored, {committed} and maybe {unknown} should be");
         Is(await again.SubmitAsync("d", Deposit(3)), Status.Committed, 3, duplicate: true);
         for (var i = 0; i < queued.Length; i++) Is(await again.SubmitAsync($"e-{i}", Deposit(4)), Status.Committed, 4 + i, duplicate: i < stored);
-        return waited.Length - committed - unknown;
+        return (wrote, committed, unknown, waited.Length - committed - unknown);
     }
 
     private static async Task CannotStart(string file)
