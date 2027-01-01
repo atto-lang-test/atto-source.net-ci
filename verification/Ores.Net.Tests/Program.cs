@@ -901,6 +901,11 @@ Require(OresParser.Parse(
 
 SingletonDeclarationAdmissionTests.Run();
 SingletonStage0Tests.Run();
+IsolationPolicySelfTest.Run();
+WorkerProtocolSelfTest.Run();
+WorkerOutputIsolationSelfTest.Run();
+WorkerTextAbiSelfTest.Run();
+LambdaTextSourceSelfTest.Run();
 ExecutionCallbackContextTests.Run();
 ExecutionCallbackSourceGateTests.Run();
 SuiteLedger.Run("ClosedAggregateSpreadPlanTests.Run", () => ClosedAggregateSpreadPlanTests.Run()); // closed inferred struct/record spread plans
