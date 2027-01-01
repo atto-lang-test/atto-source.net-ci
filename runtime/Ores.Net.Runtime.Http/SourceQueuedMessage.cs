@@ -17,41 +17,12 @@ internal abstract class SourceMessageCodec
 
     private SourceEnumVariants? _variants;
     /// <summary>Null unless the message is an enum.</summary>
-    internal SourceEnumVariants? Variants => !Definition.StartsWith("enum ", StringComparison.Ordinal) ? null
-        : _variants ??= new SourceEnumVariants(Definition);
+    internal SourceEnumVariants? Variants => _variants ??= SourceEnumVariants.Of(Definition);
 
     // The text of an enum value is the position of its variant and that variant's payload.
     internal virtual int Variant(ReadOnlySpan<char> text) => throw new NotSupportedException();
     internal virtual string Payload(string text) => throw new NotSupportedException();
     internal virtual string OfVariant(int variant, string payload) => throw new NotSupportedException();
-}
-
-/// <summary>The variants of an enum message, each with the full definition of
-/// its payload. Two programs share the variants that are written alike,
-/// wherever they stand.</summary>
-internal sealed class SourceEnumVariants
-{
-    internal string Name { get; }
-    internal IReadOnlyList<string> Texts { get; }
-
-    internal SourceEnumVariants(string definition)
-    {
-        int open = definition.IndexOf('{');
-        Name = definition[..open];
-        var texts = new List<string>();
-        int start = open + 1, depth = 0;
-        for (int at = start; at < definition.Length - 1; ++at)
-            switch (definition[at])
-            {
-                case '{' or '(' or '<': ++depth; break;
-                case '}' or ')' or '>': --depth; break;
-                case ';' when depth == 0:
-                    texts.Add(definition[start..at]);
-                    start = at + 1;
-                    break;
-            }
-        Texts = texts;
-    }
 }
 
 internal sealed class SourceTextCodec : SourceMessageCodec
