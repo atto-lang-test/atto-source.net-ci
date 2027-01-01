@@ -110,6 +110,8 @@ internal sealed class Suite
         Throws<ArgumentOutOfRangeException>("no deadline", () => _host.Open("a", _guest, TimeSpan.Zero));
         Throws<InvalidOperationException>("a second core", () => new TenantVMHost(corePath + "2", 1, 1));
 
+        CheckCoreScheduling(corePath);
+
         // Disposing a tenant ends it, also while an actor is still held and its name can be used again.
         TenantVM vm = _host.Open("disposed", _guest, TimeSpan.FromSeconds(60));
         TenantActor held = vm.Spawn(0);
@@ -146,6 +148,26 @@ internal sealed class Suite
             catch (TenantVMException e) when (e.Status == TenantVMStatus.DuplicateTenant && i < 500) { Thread.Sleep(10); }
         }
         NeighbourUnharmed("host checks");
+    }
+
+    // The core's own test shows that it works. Here, that the question and the answer get through.
+    private void CheckCoreScheduling(string corePath)
+    {
+        if (_host.BesideGuests != BesideGuests.NotAsked) Fail("the host scheduled cores without being asked");
+        Throws<ArgumentOutOfRangeException>("an unknown mode", () => new TenantVMHost(corePath, 1, 1, (CoreScheduling)3));
+        using var host = new TenantVMHost(corePath, 2, 1, CoreScheduling.IfPossible);
+        Console.WriteLine($"  beside a guest: {host.BesideGuests}");
+        if (host.BesideGuests == BesideGuests.Unavailable)
+            Throws<InvalidOperationException>("required core scheduling", () => new TenantVMHost(corePath, 1, 1, CoreScheduling.Required));
+        else
+        {
+            using var required = new TenantVMHost(corePath, 1, 1, CoreScheduling.Required);
+            if (host.BesideGuests is not (BesideGuests.Nothing or BesideGuests.NotNeeded) || required.BesideGuests != host.BesideGuests)
+                Fail($"core scheduling: {host.BesideGuests} if possible, {required.BesideGuests} if required");
+        }
+        using TenantVM vm = host.Open("alone", _guest, TimeSpan.FromSeconds(5));
+        using TenantActor actor = vm.Spawn(0);
+        if (Turn(actor, 0, 5, 0, out long reply) != TenantVMStatus.Ok || reply != 5) Fail("no turn on a host that schedules cores");
     }
 
     // That each limit and each number lands in the property with its name. What the limits do is tested in the core.

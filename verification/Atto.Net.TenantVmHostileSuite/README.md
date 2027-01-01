@@ -93,3 +93,19 @@ thread in `TenantDeploy.Poll`. `docs/ATTO_DEPLOY_CONTROL_V1.md` in `atto-source.
 ```sh
 dotnet run -c Release -- deploy core/libtenantvm.so GUESTS
 ```
+
+## What runs beside a guest
+
+Two hardware threads of one core share its caches, so what runs on one can measure the other. On Linux 5.14 and later the system
+can keep the second one idle while a guest runs. The last argument of `TenantVMHost` asks for that, and `BesideGuests` says what it got. It costs throughput, so it is off by default. In a virtual machine the
+hypervisor has to do the same, or other machines can still run there.
+
+## AttoAssembly, experimental
+
+`AttoSuite.cs` also runs `tests/tenant-vm/assembly/cases.tsv`, with a guest that `atto-lower-assembly` of `atto-source.llvm` made from
+AttoAssembly programs. That tool writes the same folder as `atto-lower-guest`, so this library needs nothing else to load it.
+AttoAssembly is not an approved format for untrusted code. Load such guests only as reviewed ones:
+
+```sh
+dotnet run -c Release -- atto core/libtenantvm.so GUESTS ASSEMBLY_CASES_TSV
+```
