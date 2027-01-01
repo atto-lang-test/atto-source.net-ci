@@ -68,11 +68,29 @@ public static partial class OresActorDeclarationParser
         if (schema.Count == 0) throw Error("E_INIT_SCHEMA");
         Sequence("let int");
         var field = Name();
+        // Every actor reaches its state through handle_state, on_start included.
+        for (int k = i; k + 2 < tokens.Count; k++)
+            if (tokens[k].Text == "self" && tokens[k + 1].Text == "." && tokens[k + 2].Text == field)
+                throw new FormatException($"E_SEALED: state '{field}' of actor '{actor}' cannot be read or written " +
+                    $"directly at {tokens[k].Start}; use self.handle_state");
+        // self.handle_state(critical-MODE |s| -> ; the guarded field must follow.
+        string Guard(string mode, string taken)
+        {
+            Sequence("self . handle_state ( critical - " + mode + " |");
+            var loan = Name();
+            if (loan == taken || loan == field) throw Error("E_DUPLICATE");
+            Need("|");
+            if (!Take("->")) Sequence("- >");
+            return loan;
+        }
+        void GuardedField(string loan) { Need(loan); Need("."); Need(field); }
         Sequence("; on_start ( ) : void {");
         if (!Take("const") && !Take("val")) throw Error("E_INIT_TAKE");
         var data = Name();
-        Sequence("= self . take_init ( ) ; self .");
-        Need(field);
+        Sequence("= self . take_init ( ) ;");
+        var write = Guard("write", data);
+        Need("{");
+        GuardedField(write);
         Need("=");
         var initial = Expr(() =>
         {
@@ -81,11 +99,11 @@ public static partial class OresActorDeclarationParser
             if (!schema.TryGetValue(Name(),out var slot)) throw Error("E_INIT_UNKNOWN");
             return $"data[{slot}]";
         });
-        Sequence("; return ; } receive ( ActorMail < String >");
-        Name();
-        Sequence(") : void { self . send ( self .");
-        Need(field);
-        Sequence(") ; self . end ( ) ; return ; } end pub async routine main ( ) : void {");
+        Sequence("; } ) ; return ; } receive ( ActorMail < String >");
+        var mail = Name();
+        Sequence(") : void { self . send (");
+        GuardedField(Guard("read", mail));
+        Sequence(") ) ; self . end ( ) ; return ; } end pub async routine main ( ) : void {");
         var body = new StringBuilder();
         var locals = new Dictionary<string,string>();
         var actors = new List<string>();

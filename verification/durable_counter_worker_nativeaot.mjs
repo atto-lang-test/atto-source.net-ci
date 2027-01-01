@@ -22,7 +22,7 @@ function run(cmd,args) {
 try {
   writeFileSync(join(dir,'transition.atto'),`define durable actor Counter as
     state count: int = 0;
-    receive(ActorMail<int> mail) -> void { self.count = self.count + mail.value; }
+    receive(ActorMail<int> mail) -> void { self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; }); }
 end`);
   writeFileSync(join(dir,'schema.atto'),`define durable actor Counter as state count: int = 0; state limit: int = 1000; end`);
   run(compiler,['emit-durable-counter-v1',join(dir,'transition.atto'),'--out',join(dir,'Transition.g.cs')]);
