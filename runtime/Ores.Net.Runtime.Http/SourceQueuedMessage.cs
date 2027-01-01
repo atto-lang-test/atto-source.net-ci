@@ -14,6 +14,15 @@ internal abstract class SourceMessageCodec
     internal abstract string Encode(object value);
     internal abstract object Decode(string text);
     internal abstract string Definition { get; }
+
+    private SourceEnumVariants? _variants;
+    /// <summary>Null unless the message is an enum.</summary>
+    internal SourceEnumVariants? Variants => _variants ??= SourceEnumVariants.Of(Definition);
+
+    // The text of an enum value is the position of its variant and that variant's payload.
+    internal virtual int Variant(ReadOnlySpan<char> text) => throw new NotSupportedException();
+    internal virtual string Payload(string text) => throw new NotSupportedException();
+    internal virtual string OfVariant(int variant, string payload) => throw new NotSupportedException();
 }
 
 internal sealed class SourceTextCodec : SourceMessageCodec
@@ -30,6 +39,9 @@ internal sealed class SourceTagCodec<T> : SourceMessageCodec where T : ISourceFr
     internal override string Encode(object value) => ((T)value).Tag.ToString(CultureInfo.InvariantCulture);
     internal override object Decode(string text) => T.FromTag(long.Parse(text, CultureInfo.InvariantCulture));
     internal override string Definition => T.Definition;
+    internal override int Variant(ReadOnlySpan<char> text) => int.Parse(text, CultureInfo.InvariantCulture);
+    internal override string Payload(string text) => "";
+    internal override string OfVariant(int variant, string payload) => variant.ToString(CultureInfo.InvariantCulture);
 }
 
 internal sealed class SourceCellsCodec<T> : SourceMessageCodec where T : ISourceFrameCells<T>
@@ -38,6 +50,15 @@ internal sealed class SourceCellsCodec<T> : SourceMessageCodec where T : ISource
     internal override string Encode(object value) => ((T)value).Encode();
     internal override object Decode(string text) => T.Decode(text);
     internal override string Definition => T.Definition;
+
+    private const int Cell = sizeof(long) / sizeof(char);
+    internal override int Variant(ReadOnlySpan<char> text) => checked((int)MemoryMarshal.Read<long>(MemoryMarshal.AsBytes(text[..Cell])));
+    internal override string Payload(string text) => text[Cell..];
+    internal override string OfVariant(int variant, string payload)
+    {
+        long cell = variant;
+        return string.Concat(MemoryMarshal.Cast<long, char>(new ReadOnlySpan<long>(in cell)), payload);
+    }
 }
 
 /// <summary>A String, enum or class message that waits for its receiver. It is in
@@ -64,14 +85,23 @@ internal sealed unsafe class SourceQueuedMessage
     internal static SourceMessageCodec? CodecOf(object message) =>
         message is string ? SourceTextCodec.Instance : (message as ISourceMessageValue)?.Codec;
 
-    internal static SourceQueuedMessage Store(object message, SourceMessageCodec codec, ActorRuntime runtime) =>
-        new(codec, codec.Encode(message), runtime);
+    internal static SourceQueuedMessage Store(string text, SourceMessageCodec codec, ActorRuntime runtime) =>
+        new(codec, text, runtime);
+
+    internal bool ReadableBy(SourceActorVersion receiver) => receiver.Reads(_codec, new ReadOnlySpan<char>(_text, _length));
 
     /// <summary>The value, in memory of the receiver's own and as the type of
     /// the code it runs now. Ends the wait.</summary>
     internal object Take(SourceActorVersion? receiver)
     {
-        try { return (receiver?.CodecFor(_codec) ?? _codec).Decode(_length == 0 ? "" : new string((char*)_text, 0, _length)); }
+        try
+        {
+            string text = _length == 0 ? "" : new string((char*)_text, 0, _length);
+            if (receiver is null) return _codec.Decode(text);
+            if (receiver.CodecFor(_codec, text, out int variant) is not { } codec)
+                throw new InvalidOperationException("Actor mail has a type that its receiver cannot read");
+            return codec.Decode(variant < 0 ? text : codec.OfVariant(variant, _codec.Payload(text)));
+        }
         finally { Free(); }
     }
 

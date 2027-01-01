@@ -11,6 +11,34 @@ public sealed class GuestError
     internal string? OriginalText { get; }
     public string Name { get; }
     public string Message { get; }
+
+    /// <summary>Everything this value says: name and message, then the same of
+    /// the error it was made from, and so on. An odd last part is the String
+    /// that the last one was made from.</summary>
+    public string[] Parts()
+    {
+        var parts = new List<string>();
+        for (GuestError? error = this; error is not null; error = error.OriginalError)
+        {
+            parts.Add(error.Name);
+            parts.Add(error.Message);
+            if (error.OriginalError is null && error.OriginalText is { } text) parts.Add(text);
+        }
+        return [.. parts];
+    }
+
+    public static GuestError OfParts(string[] parts)
+    {
+        ArgumentNullException.ThrowIfNull(parts);
+        GuestError? error = null;
+        string? text = parts.Length % 2 == 1 ? parts[^1] : null;
+        for (int at = parts.Length / 2 * 2 - 2; at >= 0; at -= 2)
+        {
+            error = new(parts[at], parts[at + 1], error, text);
+            text = null;
+        }
+        return error ?? throw new ArgumentException("an error has a name and a message", nameof(parts));
+    }
 }
 
 public abstract class GuestSignal : Exception
@@ -49,6 +77,7 @@ public readonly struct GuestResultI64
 public static class GuestResults
 {
     public static GuestError CreateError(string message) => new("Error", message);
+    public static GuestError CreateError(string message, string name) => new(name, message);
     public static Exception Throw(GuestError error) => new GuestThrowSignal(error);
     public static Exception Panic(GuestError error) => new GuestPanicSignal(error);
     public static Exception Raise(GuestError error) => new GuestRaiseSignal(error);
