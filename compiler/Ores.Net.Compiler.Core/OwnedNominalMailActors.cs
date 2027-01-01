@@ -139,7 +139,7 @@ public static partial class OresStructuredParser
 
         private bool IsMailActorDeclaration(int cursor, out int name)
         {
-            if (tokens[cursor].Text is "isolated" or "shared" or "serial") cursor++;
+            while (tokens[cursor].Text is "isolated" or "shared" or "serial" or "durable" or "persistent") cursor++;
             name = cursor + 1;
             if (cursor + 2 >= tokens.Count || tokens[cursor].Text != "actor") return false;
             int body = cursor + 2;
@@ -185,7 +185,7 @@ public static partial class OresStructuredParser
 
         private void ReadForwardActor()
         {
-            if (Current.Text is "isolated" or "shared" or "serial") index++;
+            while (Current.Text is "isolated" or "shared" or "serial" or "durable") index++;
             Expect("actor");
             int at = index;
             forwardActors.TryAdd(currentScope.Canonical(Name()), (currentScope, at));
@@ -268,20 +268,51 @@ public static partial class OresStructuredParser
         private bool IsMailActorReference(NominalType type) =>
             type.ActorReference && mailActorKeys.Contains(type.Name["ActorRef:".Length..]);
 
+        // At a declaration with one of these modifiers, which must be an actor.
+        private bool AtStoredActor()
+        {
+            int at = index;
+            bool stored = false;
+            for (; tokens[at].Text is "isolated" or "shared" or "serial" or "unary" or "durable" or "persistent"; at++)
+                stored |= tokens[at].Text is "durable" or "persistent";
+            if (stored && tokens[at].Text != "actor") throw Error("ACTOR", "E_ACTOR_PERSISTENCE_MODIFIER: 'durable' and 'persistent' are only for actors");
+            return stored;
+        }
+
+        private bool TakeDurable()
+        {
+            bool durable = Take("durable");
+            if (!durable && !Take("persistent")) return false;
+            if (Current.Text is "durable" or "persistent")
+                throw Error("ACTOR", "E_ACTOR_PERSISTENCE_MODIFIER: an actor has at most one of 'persistent' and 'durable'");
+            if (!durable) throw Error("ACTOR", "persistent actors, with their own load_state and save_state, are not supported yet; the runtime stores the state of a 'durable actor'");
+            return true;
+        }
+
+        // Spec chapter 22: a durable actor never falls back to memory.
+        private void RequireNotDurable(LocalActor actor)
+        {
+            if (actor.Durable) throw Error("ACTOR", "E_PERSISTENCE_IO: spawn has no storage for the durable actor " + QualifiedName(actor.Key, actor.Unit) + "; the host runs it, one actor per key");
+        }
+
         private void ReadMailActor(bool isPublic)
         {
+            bool durable = TakeDurable();
             bool isolated = Take("isolated");
             bool serial = !isolated && Take("serial");
             if (!isolated && !serial) Take("shared");
+            if (TakeDurable())
+                durable = !durable ? true : throw Error("ACTOR", "E_ACTOR_PERSISTENCE_MODIFIER: an actor has at most one of 'persistent' and 'durable'");
             Expect("actor");
             string name = Name(), key = currentScope.Canonical(name);
             NominalType? receives = Take("receives") ? ReadType() : null;
             Expect("as");
             Class? state = null;
+            bool looseFields = false;
             Method? init = null, start = null, receive = null, tearDown = null;
             while (!Take("end"))
             {
-                if (Current.Text is "let" or "val") ReadMailStateField(state ??= NewMailState(name));
+                if (Current.Text is "let" or "val") { looseFields = true; ReadMailStateField(state ??= NewMailState(name)); }
                 else if (AtMigration) ReadMailMigration(key);
                 else if (Take("state"))
                 {
@@ -296,6 +327,8 @@ public static partial class OresStructuredParser
                     bool suspend = Take("susp") || Take("suspends") || Take("async");
                     if (!Take("fnc")) Take("mtd");
                     string member = Current.Text;
+                    if (durable && member is "load_state" or "save_state")
+                        throw Error("ACTOR", "E_DURABLE_HOOK_OVERRIDE: the runtime stores the state of a durable actor; remove " + member);
                     bool hook = member is "init" or "on_start" or "tear_down";
                     Method declaration = ReadMethod(null, false, suspend: suspend, actorKey: key, actorHook: hook);
                     if (member == "receive")
@@ -317,13 +350,14 @@ public static partial class OresStructuredParser
                     else AddMailHelper(key, name, declaration);
                 }
             }
+            if (durable && looseFields) throw Error("ACTOR", "a durable actor keeps its fields in a state block: state { let int count = 0; }");
             if (receive is null || receive.Parameters.Count != 1 || receive.Parameters[0].Type.Name != "ActorMail" || !receive.Result.Void)
                 throw Error("ACTOR", "receive requires one ActorMail<T> parameter and a void result");
             NominalType message = receive.Parameters[0].Type.Argument!;
             if (receives is not null && receives != message) throw Error("TYPE", "receive does not match the declared receives type");
             var messages = Alternatives(message).ToDictionary(type => type, _ => Void);
             if (!localActors.TryAdd(key, new LocalActor(key, currentScope.Unit.Identity, isPublic, isolated, false,
-                messages, state, init, receive, tearDown, MailHelpers(key), Mail: message, Serial: serial, Start: start)))
+                messages, state, init, receive, tearDown, MailHelpers(key), Mail: message, Serial: serial, Start: start, Durable: durable)))
                 throw Error("DUPLICATE", "actor " + name);
             usesLocalActors = true;
         }
@@ -345,6 +379,10 @@ public static partial class OresStructuredParser
                     if (actor.State is not null) throw Error("DUPLICATE", "actor has inline and attached state");
                     localActors[actor.Key] = actor = actor with { State = attached };
                 }
+                if (actor.Durable && (actor.State is null || actor.State.Fields.Count == 0))
+                    throw Error("ACTOR", "a durable actor needs a state block: state { let int count = 0; }");
+                if (actor.Durable && actor.State!.Fields.FirstOrDefault(field => field.Type.ActorReference || field.Type.Targets) is { } live)
+                    throw Error("STATE", "E_NON_PERSISTABLE_STATE: an ActorRef cannot be stored, because the actor it names may be gone: " + live.Name);
                 if (actor.State is { } state)
                 {
                     if (!classes.TryAdd(state.Name, state)) throw Error("DUPLICATE", "actor state " + state.Name);
@@ -375,6 +413,7 @@ public static partial class OresStructuredParser
         private Value ReadMailSpawn(LocalActor actor, bool awaitOperand)
         {
             if (inStateGuard) throw Error("EFFECT", "actor spawn cannot run under a state guard");
+            RequireNotDurable(actor);
             RequireNoOutput(actor);
             spawnArguments = true;
             string args = Arguments(actor.Init?.Parameters ?? []);
