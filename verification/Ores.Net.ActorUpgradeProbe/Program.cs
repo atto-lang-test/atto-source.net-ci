@@ -30,9 +30,14 @@ internal static class Child
         Assembly program = Assembly.LoadFrom(path);
         var own = (IReadOnlyList<SourceActorVersion>)program.GetType("Oreslang.Generated.ProgramActors")!.GetProperty("Versions")!.GetValue(null)!;
         var run = (Func<Task<long>>)program.GetType("Oreslang.Generated.NominalProgram")!.GetMethod("RunAsync")!.CreateDelegate(typeof(Func<Task<long>>));
+        // A path, or "service:NAME:DIRECTORY".
+        string[] service = control is not null && control.StartsWith("service:", StringComparison.Ordinal) ? control.Split(':', 3) : [];
+        if (service.Length != 0) Environment.SetEnvironmentVariable("ATTO_DEPLOY_DIR", service[2]);
+        TimeSpan limit = TimeSpan.FromMilliseconds(drain);
         var actorOperator = new SourceActorOperator
         {
-            Deploy = control is null ? null : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = TimeSpan.FromMilliseconds(drain) }
+            Deploy = control is null ? null : service.Length != 0 ? SourceActorDeploy.ForService(service[1], own, SourceActorImage.LoadAsync, limit)
+                : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = limit }
         };
         actorOperator.Deploy?.Add("Broken", "Broken", new BrokenTarget());
         _ = Task.Run(() => ServeAsync(socket, actorOperator, own));
@@ -143,6 +148,7 @@ internal sealed class App : IAsyncDisposable
         return await errors;
     }
 
+    internal int Id => _process.Id;
     internal async Task Kill() { _process.Kill(); await _process.WaitForExitAsync(); }
 
     internal static async Task<App> StartAsync(string program, string? control = null, int drain = 0)
