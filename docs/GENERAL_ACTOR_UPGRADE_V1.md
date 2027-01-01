@@ -111,6 +111,8 @@ SourceActorUpgradeResult result = await actors.UpgradeAsync(
 - One actor at a time. There is no rollout by type, canary, or control socket
   yet, so `atto deploy` does not reach .NET programs.
 - State fields are `int`, `bool`, `String`, enums and `ActorRef`.
+- An enum stores at most 1,024 values, counting every case and the enums inside it.
+  The written-out definition of a message or state type has at most 65,536 characters.
 - HTTP actors cannot be upgraded or have blocks.
 
 `ci/test-general-actor-upgrade.sh` compiles the versions and switches live

@@ -66,7 +66,11 @@ for case in \
   signed-min-underflow:E_LITERAL \
   float-result-in-int-return:E_RETURN_TYPE \
   float-result-as-int-arg:E_RETURN_TYPE \
-  unsupported-float-addition:E_RETURN_TYPE; do
+  unsupported-float-addition:E_RETURN_TYPE \
+  result-unsupported:E_LEX \
+  int-parse-unsupported:E_NAME \
+  question-unsupported:E_LEX \
+  trap-unsupported:E_NAME; do
   name="$(echo "$case" | cut -d: -f1)"
   diagnostic="$(echo "$case" | cut -d: -f2)"
   rm -f artifacts/Rejected.dll
@@ -82,7 +86,7 @@ for case in \
   }
   test ! -e artifacts/Rejected.dll || { echo "NEGATIVE_ARTIFACT_LEAK case=$name"; exit 1; }
 done
-echo "ATTO_DIRECT_CIL_NEGATIVE_PASS checks=25"
+echo "ATTO_DIRECT_CIL_NEGATIVE_PASS checks=29"
 
 # Ownership-qualified channel sends are not implemented by this direct-CIL
 # scalar compiler. Exercise actual compiler rejection and absence of an
