@@ -15,6 +15,7 @@ internal static class DotnetHostImportTests
         SimultaneousCfgEdgeTransfers();
         StructuredOverflowRegions();
         StructuredOverflowDifferential();
+        PublishedInteropExamples();
         const string source =
             "import dotnet \"System.Math\" as HostMath; " +
             "pub fnc main() -> int { return HostMath.Abs(-42); }";
@@ -758,6 +759,22 @@ internal static class DotnetHostImportTests
             }
         }
         Console.WriteLine("NET_STRUCTURED_OVERFLOW_DIFFERENTIAL_PASS cases=" + values.Count * 2);
+    }
+
+    private static void PublishedInteropExamples()
+    {
+        static string Example(string name) =>
+            File.ReadAllText(Path.Combine("examples", "interop", name + ".atto"));
+        foreach (var name in new[] { "dotnet-math-abs", "dotnet-math-nested" })
+        {
+            var module = OresStructuredCfgLowering.LowerModule(Example(name), DotnetHostImportPolicy.MathI64V0);
+            var result = System.Reflection.Assembly.Load(CilEmitter.BuildLibrary(module))
+                .GetType("Oreslang.Generated.OresProgram", throwOnError: true)!.GetMethod("Run")!.Invoke(null, null);
+            Check(result is 42L, "example " + name + " gives 42");
+            Reject(() => OresStructuredCfgLowering.LowerModule(Example(name)), "example " + name + " without the grant");
+        }
+        foreach (var name in new[] { "reject-alias-shadow", "reject-math-overload", "reject-unauthorized-file" })
+            Reject(() => OresStructuredCfgLowering.LowerModule(Example(name), DotnetHostImportPolicy.MathI64V0), "example " + name);
     }
 
     private static void Check(bool ok, string description)
