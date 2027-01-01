@@ -257,6 +257,7 @@ SuiteLedger.Run("ActorSlabHeapSelfTest.Run", () => ActorSlabHeapSelfTest.Run());
 SuiteLedger.Run("DeclaredActorReceiveSyntaxTests.Run", () => DeclaredActorReceiveSyntaxTests.Run());
 SuiteLedger.Run("AttoCallableLanguageVersionTests.Run", () => AttoCallableLanguageVersionTests.Run());
 SuiteLedger.Run("MtdReceiverAdmissionTests.Run", () => MtdReceiverAdmissionTests.Run());
+SuiteLedger.Run("StructuredReceiverMethodTests.Run", () => StructuredReceiverMethodTests.Run());
 SuiteLedger.Run("ActorForwardNamespaceAdmissionTests.Run", () => ActorForwardNamespaceAdmissionTests.Run());
 
 static void Require(bool value, string why)
@@ -286,6 +287,11 @@ static void InvalidSend(Action action, string why)
     throw new Exception("Expected mailbox rejection: " + why);
 }
 
+// Host-only contract. This is not proof of compiler-injected untrusted CIL.
+AmortizedCooperationQuantumTests.Run();
+UntrustedLoopFreeCfgAdmissionTests.Run();
+// Independent verified source->CIL trap-only checkpoint proof (not actor cooperation).
+UntrustedMeteredCfgTests.Run();
 // Reconcile legacy PR #183 onto current main: both .NET source parsers
 // already deny raw ESC/DEL before comment/string parsing. Test the
 // rejection without overwriting the newer main validation logic.
@@ -887,6 +893,8 @@ Require(OresParser.Parse(
     "fnc main():int{return 1;} /* enum Color /* enum Mode */ end */") is Literal,
     "nested block-comment enum words must not trigger overload admission");
 
+ExecutionCallbackContextTests.Run();
+ExecutionCallbackSourceGateTests.Run();
 SuiteLedger.Run("ClosedAggregateSpreadPlanTests.Run", () => ClosedAggregateSpreadPlanTests.Run()); // closed inferred struct/record spread plans
 SuiteLedger.Run("PortableScalarV1Tests.Run", () => PortableScalarV1Tests.Run());
 SuiteLedger.Run("NativeScalarZeroTests.Run", () => NativeScalarZeroTests.Run()); // 5 pinned .ores zero assertions: typed IR + emitted CIL, not NativeAOT

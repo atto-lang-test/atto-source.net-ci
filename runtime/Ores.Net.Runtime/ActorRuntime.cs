@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Ores.Net.Runtime.Net;
 
 namespace Ores.Net.Runtime;
 
@@ -118,12 +119,14 @@ public sealed class ActorContext
     private List<(Action Commit, Action Discard)>? _hostSends;
     private readonly ActorIoEnvelope _io;
     private int _ioInputRecordsRead;
+    private readonly ActorNativeQuicResources _nativeQuic;
 
     internal int IoInputRecordsRead => _ioInputRecordsRead;
 
     internal ActorContext(ActorRef self, ActorKind kind,
         ActorArena arena, ActorArenaTurn turn,
-        ActorExecutionContext execution, ActorIoEnvelope io)
+        ActorExecutionContext execution, ActorIoEnvelope io,
+        ActorNativeQuicResources nativeQuic)
     {
         Self = self;
         Kind = kind;
@@ -132,6 +135,7 @@ public sealed class ActorContext
         _stack = execution.Stack;
         Execution = execution;
         _io = io;
+        _nativeQuic = nativeQuic;
     }
 
     public ActorRef Self { get; }
@@ -174,6 +178,9 @@ public sealed class ActorContext
     // Host capability providers must enforce the same physical-turn authority
     // as actor memory access. A retained context is not a reusable credential.
     internal void ValidateActiveTurn() => _arena.ValidateActiveTurn(_turn);
+
+    internal ActorArena OwnerArena => _arena;
+    internal ActorQuicOperation RegisterQuicOperation() => _nativeQuic.Register(this);
 
     // A trusted typed unary transport stages a private reply during the
     // current receive. Validation and physical turn exit happen before the
@@ -460,7 +467,7 @@ public sealed class ActorContext
 /// its actor-domain token performs finalization after the current physical
 /// turn. Root/provider continuations may use a distinct control pool.
 /// </summary>
-public sealed class ActorRuntime : IDisposable
+public sealed class ActorRuntime : IDisposable, IAsyncDisposable
 {
     [ThreadStatic]
     private static ActorRuntime? s_currentRuntime;
@@ -499,6 +506,8 @@ public sealed class ActorRuntime : IDisposable
     // not merely observe the _closed admission flag and return prematurely.
     private readonly object _disposeGate = new();
     private readonly Dictionary<ulong, ActorCell> _actors = new();
+    private readonly HashSet<Task> _retiringQuic = new();
+    private Exception? _quicRetirementFailure;
     private readonly ActorRuntimeOptions _options;
     private ActorWorkersSupervisor? _workersSupervisor;
     private readonly ActorArenaBudget _nativeBudget;
@@ -571,6 +580,7 @@ public sealed class ActorRuntime : IDisposable
         // Stop() remains a distinct immediate abort that scrubs pending data.
         internal bool Draining;
         internal int Finalized;
+        internal ActorNativeQuicResources NativeQuic { get; } = new();
         internal TaskCompletionSource Terminated { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -1021,7 +1031,63 @@ public sealed class ActorRuntime : IDisposable
         return completion;
     }
 
-    public void Stop(ActorRef actor)
+    /// <summary>
+    /// Proof that one stopped actor is physically gone, usable after the
+    /// actor has left the registry. Each open native QUIC connection pins the
+    /// actor's arena, so termination already waits for its disposal.
+    /// </summary>
+    public sealed class ActorRetirementReceipt
+    {
+        private readonly ActorCell _cell;
+
+        internal ActorRetirementReceipt(ActorRuntime owner, object cell)
+        {
+            Owner = owner;
+            _cell = (ActorCell)cell;
+        }
+
+        internal ActorRuntime Owner { get; }
+
+        public async Task<bool> WaitAsync(CancellationToken cancellationToken = default)
+        {
+            Owner.RejectRetirementWaitFromActor();
+            // A disposal failure is reported here, never as a clean stop.
+            await _cell.NativeQuic.Retired.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // A faulted actor is still physically retired.
+            await ((Task)_cell.Terminated.Task).WaitAsync(cancellationToken)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            cancellationToken.ThrowIfCancellationRequested();
+            return _cell.Arena.IsReclaimed;
+        }
+    }
+
+    private void RejectRetirementWaitFromActor()
+    {
+        if (ReferenceEquals(s_currentRuntime, this) || s_actorOrigin.Value)
+            throw new InvalidOperationException(
+                "An actor carrier cannot wait for its own physical retirement");
+    }
+
+    public Task<bool> StopAndDrainQuicAsync(ActorRef actor,
+        CancellationToken cancellationToken = default)
+    {
+        RejectRetirementWaitFromActor();
+        return StopWithReceipt(actor).WaitAsync(cancellationToken);
+    }
+
+    /// <summary>Await a receipt captured when the actor was stopped.</summary>
+    public Task<bool> StopAndDrainQuicAsync(ActorRetirementReceipt receipt,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        if (!ReferenceEquals(receipt.Owner, this))
+            throw new InvalidOperationException("Foreign actor retirement receipt");
+        return receipt.WaitAsync(cancellationToken);
+    }
+
+    public void Stop(ActorRef actor) => _ = StopWithReceipt(actor);
+
+    public ActorRetirementReceipt StopWithReceipt(ActorRef actor)
     {
         ActorCell cell = Lookup(actor);
         bool finalizeNow;
@@ -1037,6 +1103,7 @@ public sealed class ActorRuntime : IDisposable
 
         if (finalizeNow)
             FinalizeCell(cell);
+        return new ActorRetirementReceipt(this, cell);
     }
 
     /// <summary>
@@ -1092,7 +1159,49 @@ public sealed class ActorRuntime : IDisposable
         _domains.RecordHttpActorWake(context.Kind);
     }
 
+    /// <summary>
+    /// Cannot wait for native QUIC connections to close, because that would
+    /// block on asynchronous work. It reports them instead of hiding them;
+    /// await <see cref="DisposeAsync"/> when actors use QUIC.
+    /// </summary>
     public void Dispose()
+    {
+        CloseAndJoin();
+        lock (_gate)
+        {
+            if (_retiringQuic.Count != 0)
+                throw new InvalidOperationException(
+                    "Native QUIC connections are still closing; await DisposeAsync");
+            ThrowIfQuicRetirementFailedLocked();
+        }
+    }
+
+    /// <summary>
+    /// Completes only when every actor has stopped and every native QUIC
+    /// connection is disposed; a failed disposal is thrown, not hidden.
+    /// </summary>
+    public ValueTask DisposeAsync()
+    {
+        // Joins the carriers on the calling thread, exactly as Dispose does.
+        CloseAndJoin();
+        return new ValueTask(NativeQuicRetirement());
+    }
+
+    private async Task NativeQuicRetirement()
+    {
+        Task[] pending;
+        lock (_gate) pending = _retiringQuic.ToArray();
+        await Task.WhenAll(pending).ConfigureAwait(false);
+        lock (_gate) ThrowIfQuicRetirementFailedLocked();
+    }
+
+    private void ThrowIfQuicRetirementFailedLocked()
+    {
+        if (_quicRetirementFailure is { } failure)
+            throw new InvalidOperationException("Prior native QUIC actor retirement failed", failure);
+    }
+
+    private void CloseAndJoin()
     {
         if (ReferenceEquals(s_currentRuntime, this) || s_actorOrigin.Value)
             throw new InvalidOperationException(
@@ -1294,7 +1403,7 @@ public sealed class ActorRuntime : IDisposable
                         execution.Stack.Begin(turn);
                         context = new ActorContext(
                             cell.Reference, cell.Kind, cell.Arena, turn, execution,
-                            cell.Io);
+                            cell.Io, cell.NativeQuic);
                         s_currentTurn = context;
                         try
                         {
@@ -1444,6 +1553,7 @@ public sealed class ActorRuntime : IDisposable
         // waiting for mailbox slots, and physical I/O scrub remains deferred
         // until all in-flight actor turns have quiesced.
         cell.PendingIoSignals = 0;
+        cell.NativeQuic.Stop(); // deny and cancel; never waits on a carrier
         cell.Mailbox.Stop();
         cell.Arena.Retire();
     }
@@ -1465,6 +1575,7 @@ public sealed class ActorRuntime : IDisposable
             if (_actors.TryGetValue(cell.Reference.Id, out ActorCell? current) &&
                 ReferenceEquals(current, cell))
                 _actors.Remove(cell.Reference.Id);
+            TrackQuicRetirementLocked(cell.NativeQuic.Retired);
         }
         // Logical retirement frees the registry slot. External owners may
         // still hold the native arena, so gate the terminal outcome on its
@@ -1474,6 +1585,23 @@ public sealed class ActorRuntime : IDisposable
             CompleteRetirement(cell);
         else
             _ = PublishAfterReclamationAsync(cell);
+    }
+
+    // Disposal must still wait for a connection whose actor already left the
+    // registry. Entries are dropped as soon as they finish.
+    private void TrackQuicRetirementLocked(Task retired)
+    {
+        if (retired.IsCompletedSuccessfully) return;
+        Task observed = null!;
+        observed = retired.ContinueWith(done =>
+        {
+            lock (_gate)
+            {
+                _quicRetirementFailure ??= done.Exception?.GetBaseException();
+                _retiringQuic.Remove(observed);
+            }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        _retiringQuic.Add(observed);
     }
 
     private async Task PublishAfterReclamationAsync(ActorCell cell)
