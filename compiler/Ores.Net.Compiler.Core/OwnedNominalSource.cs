@@ -122,6 +122,7 @@ public static partial class OresStructuredParser
                 }
                 all = JoinModulePaths(all, header, unit.Imports.Where(import => import.Import.Kind == "module")
                     .Select(import => import.Import.Binding), plainNames: false);
+                all = QualifyImportedTypes(all, header, unit.Imports);
                 WriteBracedModulesWithEnd(all, header);
                 var modules = new List<(string Name, int Start, int End)>();
                 int at = header;
@@ -158,6 +159,34 @@ public static partial class OresStructuredParser
             }
             return scopes.ToArray();
         }
+
+        // Writes an imported type `C` as `C.C`, which every later pass reads like `module.C`.
+        private static List<Token> QualifyImportedTypes(List<Token> all, int header, IReadOnlyList<ResolvedSourceImport> imports)
+        {
+            var types = new Dictionary<string, SourceImport>(StringComparer.Ordinal);
+            foreach (ResolvedSourceImport resolved in imports.Where(import => import.Import.SelectsType))
+                if (!types.TryAdd(resolved.Import.Name, resolved.Import))
+                    throw new FormatException("NET_NOMINAL_IMPORT: duplicate import " + resolved.Import.Name);
+            if (types.Count == 0) return all;
+            List<Token> written = all[..header];
+            for (int at = header; at < all.Count; at++)
+            {
+                Token token = all[at];
+                string before = at == header ? "" : all[at - 1].Text;
+                written.Add(token);
+                if (before == "." || !types.TryGetValue(token.Text, out SourceImport? import)) continue;
+                if (before is "class" or "enum" or "interface" or "type" or "module" or "fnc")
+                    throw new FormatException($"NET_NOMINAL_IMPORT: {token.Text} is declared here and also imported at offset {token.Offset}");
+                written.Add(token with { Text = "." });
+                written.Add(token with { Text = import.ExportedName ?? import.Name });
+            }
+            return written;
+        }
+
+        private bool HasPublicType(string kind, string name) =>
+            templates.TryGetValue(name, out Template? template) ? template.Public && template.Kind.ToString().Equals(kind, StringComparison.OrdinalIgnoreCase)
+            : enums.TryGetValue(name, out EnumDeclaration? choice) ? choice.Public && kind == "enum"
+            : classes.TryGetValue(name, out Class? type) && type.Public && type.Interface == (kind == "interface") && kind != "enum";
 
         // `define module M { ... }` means the same as `define module M as ... end`,
         // so every later pass sees only the second form.
@@ -1245,7 +1274,10 @@ public static partial class OresStructuredParser
                         if (!functions.TryGetValue(target.Canonical(exported), out Method? function) || !function.Public)
                             throw Error("VISIBILITY", "import does not select a public function " + exported);
                     }
-                    else throw Error("IMPORT", "unsupported nominal import selector " + import.Kind);
+                    else if (!import.SelectsType)
+                        throw Error("IMPORT", "unsupported nominal import selector " + import.Kind);
+                    else if (!HasPublicType(import.Kind, target.Canonical(exported)))
+                        throw Error("VISIBILITY", $"import does not select a public {import.Kind} {exported}");
                 }
             }
             foreach (var (name, template) in templates)
