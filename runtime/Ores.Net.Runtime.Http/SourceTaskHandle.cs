@@ -60,7 +60,9 @@ public sealed class SourceTaskHandle<T> : ISourceChildTask
 {
     private readonly CancellationTokenSource _cancellation;
     private readonly Task<T> _task;
-    private int _joined, _disposed;
+    // The result is handed out once. Until someone has looked at it, a failure
+    // belongs to the scope.
+    private int _joined, _observed, _disposed;
     private readonly bool _discarded;
 
     internal SourceTaskHandle(HostContinuationScheduler scheduler, Func<Task<T>> operation, CancellationToken parent, long identity, Func<long, Task>? retire = null, bool discard = false)
@@ -99,11 +101,21 @@ public sealed class SourceTaskHandle<T> : ISourceChildTask
 
     public Task<T> JoinAsync()
     {
-        if (Interlocked.Exchange(ref _joined, 1) != 0) throw new InvalidOperationException("Task result already consumed");
+        ClaimResult();
+        Volatile.Write(ref _observed, 1);
         return _task;
     }
 
-    public SourceTaskReady<T> GetReady() => new(JoinAsync());
+    private void ClaimResult()
+    {
+        if (Interlocked.Exchange(ref _joined, 1) != 0) throw new InvalidOperationException("Task result already consumed");
+    }
+
+    public SourceTaskReady<T> GetReady()
+    {
+        ClaimResult();
+        return new(_task, Cancel, () => Volatile.Write(ref _observed, 1));
+    }
 
     public void Cancel()
     {
@@ -116,7 +128,7 @@ public sealed class SourceTaskHandle<T> : ISourceChildTask
 
     bool ISourceChildTask.TryRetireJoined()
     {
-        if (!_task.IsCompleted || Volatile.Read(ref _joined) == 0 && !(_discarded && _task.IsCompletedSuccessfully)) return false;
+        if (!_task.IsCompleted || Volatile.Read(ref _observed) == 0 && !(_discarded && _task.IsCompletedSuccessfully)) return false;
         ReleaseCancellation();
         return true;
     }
@@ -130,8 +142,46 @@ public sealed class SourceTaskHandle<T> : ISourceChildTask
     {
         try { await _task; }
         catch (OperationCanceledException) when (_cancellation.IsCancellationRequested) { }
-        catch (Exception) when (Volatile.Read(ref _joined) != 0) { }
+        catch (Exception) when (Volatile.Read(ref _observed) != 0) { }
         finally { ReleaseCancellation(); }
+    }
+}
+
+/// <summary>A read or write that started without waiting. A failure that nobody
+/// reads is dropped with its receipt: it is not a failed task.</summary>
+internal sealed class SourcePendingOperation<T> : ISourceChildTask
+{
+    private readonly CancellationTokenSource _cancellation;
+    private readonly Task<T> _task;
+    private int _disposed;
+    internal SourceTaskReady<T> Receipt { get; }
+
+    internal SourcePendingOperation(Func<CancellationToken, Task<T>> operation, CancellationToken parent)
+    {
+        _cancellation = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        _task = operation(_cancellation.Token);
+        Receipt = new SourceTaskReady<T>(_task, Cancel);
+    }
+
+    public void Cancel()
+    {
+        try { if (!_task.IsCompleted) _cancellation.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    public bool TryRetireJoined()
+    {
+        if (!_task.IsCompleted) return false;
+        _ = _task.Exception;
+        if (Interlocked.Exchange(ref _disposed, 1) == 0) _cancellation.Dispose();
+        return true;
+    }
+
+    public async Task RetireAsync()
+    {
+        try { await _task; }
+        catch (Exception) { /* Whoever holds the receipt sees it. */ }
+        TryRetireJoined();
     }
 }
 
@@ -140,24 +190,61 @@ public sealed class SourceTaskHandle<T> : ISourceChildTask
 public sealed class SourceTaskReady<T>
 {
     private readonly Task<T> _task;
+    private readonly Action? _cancel, _observe;
     private int _taken;
-    internal SourceTaskReady(Task<T> task) => _task = task;
+    internal SourceTaskReady(Task<T> task, Action? cancel = null, Action? observe = null)
+    {
+        _task = task;
+        _cancel = cancel;
+        _observe = observe;
+    }
     public static SourceTaskReady<T> FromTask(Task<T> task) => new(task);
 
     public Task<T> TakeAsync()
     {
         if (Interlocked.Exchange(ref _taken, 1) != 0) throw new InvalidOperationException("Task result receipt already consumed");
+        _observe?.Invoke();
         return _task;
+    }
+
+    /// <summary>Asks the task or the pending operation to stop. Another Future
+    /// cannot be cancelled.</summary>
+    public void Cancel()
+    {
+        if (_cancel is null)
+            throw GuestResults.Throw(new GuestError("TaskCancelTargetError", "E_TASK_CANCEL_TARGET: this Future does not come from a task"));
+        _cancel();
     }
 
     internal async Task<ISourceSelectionReservation> ReserveAsync(CancellationToken cancellation)
     {
-        T value = await _task.WaitAsync(cancellation);
+        T value;
+        try { value = await _task.WaitAsync(cancellation); }
+        catch when (_task.IsFaulted) { _observe?.Invoke(); throw; }
         return new SourceSelectionReservation(() =>
         {
             cancellation.ThrowIfCancellationRequested();
             if (Interlocked.Exchange(ref _taken, 1) != 0) throw new InvalidOperationException("Task result receipt already consumed");
+            _observe?.Invoke();
             return value!;
         }, () => { });
     }
 }
+
+/// <summary>A `Future&lt;void&gt;`. Runtime operations return a Task, which becomes one.</summary>
+public sealed class SourceVoidReady
+{
+    private readonly Task? _task;
+    private readonly SourceTaskReady<bool>? _ready;
+    public SourceVoidReady(Task task) => _task = task;
+    public SourceVoidReady(SourceTaskReady<bool> ready) => _ready = ready;
+    public static implicit operator SourceVoidReady(Task task) => new(task);
+    public static implicit operator Task(SourceVoidReady ready) => ready.TakeAsync();
+    public System.Runtime.CompilerServices.TaskAwaiter GetAwaiter() => TakeAsync().GetAwaiter();
+    public Task TakeAsync() => _task ?? _ready!.TakeAsync();
+    public void Cancel()
+    {
+        (_ready ?? SourceTaskReady<bool>.FromTask(Task.FromResult(true))).Cancel();
+    }
+}
+

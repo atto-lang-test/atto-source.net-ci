@@ -561,8 +561,8 @@ public static partial class OresStructuredParser
             { Name: "Result", Argument: { } success, Error: { } failure } =>
                 $"GuestResult<{(success.Void ? "GuestUnit" : TypeCode(success))}, {TypeCode(failure)}>",
             { Name: "Future", Argument: { } payload } => payload.Void
-                ? "System.Threading.Tasks.Task" : $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>",
-            { Name: "TaskFuture", Argument: { } payload } => $"SourceTaskHandle<{TypeCode(payload)}>",
+                ? "Ores.Net.Runtime.Http.SourceVoidReady" : $"Ores.Net.Runtime.Http.SourceTaskReady<{TypeCode(payload)}>",
+            { Name: "TaskFuture", Argument: { } payload } => $"SourceTaskHandle<{TaskPayloadCode(payload)}>",
             { Name: "TryWriteResult", Argument: { } payload } => $"SourceTryWriteResult<{TypeCode(payload)}>",
             { Name: "Channel", Argument: { } payload } => $"SourceChannel<{TypeCode(payload)}>",
             { Name: "HttpExchange" } => "SourceHttpExchange",
@@ -1341,10 +1341,13 @@ public static partial class OresStructuredParser
             usesProcessIo |= usesNetwork;
             usesOutboundHttp |= sourceScopes.Any(scope => scope.Imports.Values.Any(imported => imported.TargetIdentity == HttpClientModule));
             usesProcessIo |= usesOutboundHttp;
-            usesTasks |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text == "task"));
+            usesTasks |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "task" or "nb" or "nb!"));
             usesProcessIo |= functions.Values.Concat(classes.Values.SelectMany(owner =>
                 owner.Methods.Values.SelectMany(overloads => overloads))).Any(declaration =>
                 declaration.Suspend && !declaration.SignatureOnly && HasCooperationCheckpoint(declaration));
+            usesProcessIo |= sourceScopes.Any(scope => !functions.ContainsKey(scope.Canonical("sleep")) &&
+                Enumerable.Range(1, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "sleep" &&
+                    scope.Tokens[at - 1].Text != "." && scope.Tokens[at + 1].Text == "("));
             usesProcessIo |= sourceScopes.Any(scope => scope.Tokens.Any(token => token.Text is "readch" or "writech" or "Channel" or "sleep_async") ||
                 Enumerable.Range(0, Math.Max(0, scope.Tokens.Count - 2)).Any(at => scope.Tokens[at].Text == "stdio" &&
                     scope.Tokens[at + 1].Text == "." && scope.Tokens[at + 2].Text is "in" or "out" or "err" or "meta") ||
@@ -1829,9 +1832,8 @@ public static partial class OresStructuredParser
             Line(1, "{");
             if (MayRecurse(declaration))
                 Line(2, "System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();");
-            if (declaration.Suspend && declaration.ActorKey is null && Enumerable.Range(declaration.BodyStart,
-                Math.Max(0, declaration.BodyEnd - declaration.BodyStart)).Any(at => tokens[at].Text == "task"))
-                Line(2, "await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();");
+            int scopeOutput = output.Length;
+            startsTasks = false;
             bool returns;
             if (declaration.NamedLifetime is { } selector)
             {
@@ -1864,6 +1866,9 @@ public static partial class OresStructuredParser
             if (index != declaration.BodyEnd || !returns && !declaration.Result.Void)
                 throw Error("RETURN", "callable requires its declared terminal return");
             Line(1, "}");
+            // A function that returns a Future leaves its tasks to its caller.
+            if (startsTasks && declaration.Suspend && declaration.ActorKey is null && !ContainsFuture(declaration.Result))
+                output.Insert(scopeOutput, "        await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();" + Environment.NewLine);
             CompleteSavedAwaits(bodyOutput);
             if (!returns) borrowObserver?.Return(ActiveLocalLoans, Current.Offset);
             borrowObserver?.Accept(Current.Offset);
@@ -1971,8 +1976,12 @@ public static partial class OresStructuredParser
                     }
                     if (taskCaptureScope >= 0 && i < taskCaptureScope)
                     {
-                        if (lambdas.Count != 0) return CaptureInLambda(binding, i);
-                        if (!binding.Type.Copy || binding.Mutable) return CaptureMovedTaskOwner(binding, i);
+                        bool intoLambda = lambdas.Count != 0 && i < lambdas[^1].Scope;
+                        if (intoLambda) binding = CaptureInLambda(binding, i);
+                        if (i >= taskBodyScope || intoLambda && taskBodyScope < lambdas[^1].Scope) return binding;
+                        if (binding.Type.Copy && binding.Mutable)
+                            throw Error("OWNERSHIP", $"a task cannot use `{name}`, which can change outside it: give the task a `val` copy");
+                        if (!binding.Type.Copy) return CaptureMovedTaskOwner(binding, i);
                         RequireOneTask(binding.Type);
                     }
                     if (inStateGuard && i < stateGuardScope && binding.Type.Owned &&
@@ -2140,7 +2149,7 @@ public static partial class OresStructuredParser
                     }
                     if (method!.Constructor) RequireCompleteConstructor();
                     RequireLocalActorInitialization();
-                    if (method.Result == UnknownType && Current.Text == ";") method = method with { Result = Void };
+                    if (method.Result == UnknownType && Current.Text == ";") InferResult(Void);
                     if (method.Result.Void)
                     {
                         RequireWholeSelf();
@@ -2150,7 +2159,7 @@ public static partial class OresStructuredParser
                     else
                     {
                         Value result = Expression(expected: method.Result == UnknownType ? null : method.Result);
-                        if (method.Result == UnknownType) method = method with { Result = result.Type };
+                        if (method.Result == UnknownType) InferResult(result.Type);
                         RequireWholeSelf();
                         // `return p` gives away what the local owns, as `return take! p` does.
                         if (result.Mode == Access.Place && result.Path.Length == 0 && result.Type == method.Result && !CopyableSum(result.Type))
@@ -2522,6 +2531,7 @@ public static partial class OresStructuredParser
             bool arrow = Take("<-");
             if (!arrow) Expect("=");
             Value value = arrow ? ArrowValue(annotation) : Expression(expected: annotation);
+            if (annotation is not null) value = TaskReceipt(value, annotation);
             RequireRetainableValue(value);
             NominalType type = annotation ?? value.Type;
             if (value.Type.Row && type == ElementOf(value.Type)) type = value.Type;
@@ -2845,6 +2855,7 @@ public static partial class OresStructuredParser
                 Expect("stdio"); Expect("."); Expect("in");
                 return new Value(new NominalType("Option", LineResultType), Access.Owned, "GuestProcessIo.TryReadLine()", Writable: true);
             }
+            if (Take("nb") || Take("nb!")) return ReadPendingChannelOperation();
             if (Take("readch"))
             {
                 borrowObserver?.Unavailable("channel read graph requires its typed receipt");
@@ -3052,8 +3063,11 @@ public static partial class OresStructuredParser
             {
                 if (inStateGuard || method!.ActorKey is not null)
                     throw Error("EFFECT", "source channel creation requires root capability");
+                // `Channel<T>.bounded(n)` and `Channel.new<T>(n)` are the same.
+                bool made = Take(".");
+                if (made) Expect("new");
                 Expect("<"); NominalType payload = ReadType(); ValidateType(payload); Expect(">");
-                Expect("."); Expect("bounded");
+                if (!made) { Expect("."); Expect("bounded"); }
                 string capacity = Arguments([new Parameter("capacity", Int, ParameterMode.Value)]);
                 return new Value(new NominalType("Channel", payload), Access.Value,
                     $"SourceHttpEnvironment.CreateChannel<{TypeCode(payload)}>({capacity})");
@@ -3158,15 +3172,23 @@ public static partial class OresStructuredParser
                 return EnumLiteral(declaredEnum);
             if (identifier == "http" && Current.Text == "." && !currentScope.Imports.ContainsKey(identifier))
                 return HttpIntrinsic();
-            if (identifier == "sleep" && mailActorKeys.Count != 0 && Current.Text == "(" && !functions.ContainsKey(currentScope.Canonical("sleep")) &&
+            if (identifier == "sleep" && Current.Text == "(" && !functions.ContainsKey(currentScope.Canonical("sleep")) &&
                 !currentScope.Imports.ContainsKey(identifier) && !(method!.ActorKey is { } own && ActorHelpers(own).ContainsKey("sleep")))
             {
                 if (inStateGuard) throw Error("STATE", "a state guard cannot suspend");
                 if (!method.Suspend || method.ActorKey is not null && !InMailActor) throw Error("EFFECT", "sleep requires a suspending callable");
-                Expect("(");
-                long delay = ReadDuration();
-                Expect(")");
-                return new Value(ResponseFuture, Access.Owned, $"SourceHttpEnvironment.SleepAsync({delay.ToString(CultureInfo.InvariantCulture)}L)",
+                // `sleep(20ms)`, or a number of milliseconds.
+                string delay;
+                Token amount = tokens[index + 1], unit = tokens[index + 2];
+                if (amount.Text is [>= '0' and <= '9', ..] && (amount.Text[^1] == 's' ||
+                    unit.Text is "ms" or "s" && unit.Offset == amount.Offset + amount.Text.Length))
+                {
+                    Expect("(");
+                    delay = ReadDuration().ToString(CultureInfo.InvariantCulture) + "L";
+                    Expect(")");
+                }
+                else delay = Arguments([new Parameter("milliseconds", Int, ParameterMode.Value)]);
+                return new Value(ResponseFuture, Access.Owned, $"SourceHttpEnvironment.SleepAsync({delay})",
                     IndependentScalarTimer: true, ReportOwner: borrowObserver?.InitializeTemporary(ResponseFuture, Current.Offset) ?? 0);
             }
             if (identifier == "process" && Current.Text == "." && !currentScope.Imports.ContainsKey(identifier))
@@ -3738,6 +3760,7 @@ public static partial class OresStructuredParser
                 code = OutputAwait(code, mail);
                 if (!target.Result.Void) code = "(" + code + ")";
             }
+            startsTasks |= ContainsFuture(target.Result);
             NominalType result = target.Suspend ? new NominalType("Future", target.Result) : target.Result;
             if (target.Suspend && !target.Result.Void) code = FutureExpression(target.Result, code);
             return new Value(result, result.Owned ? Access.Owned : Access.Value, code,
@@ -3916,6 +3939,7 @@ public static partial class OresStructuredParser
 
         private Value CheckArgument(Value value, NominalType type, ParameterMode mode)
         {
+            value = TaskReceipt(value, type);
             RequireType(value, type);
             RequireRetainableValue(value);
             if (mode is ParameterMode.Take or ParameterMode.ImplicitTake && value.Mode is Access.Place or Access.Borrow && CopyableSum(value.Type))

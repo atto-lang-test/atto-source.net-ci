@@ -646,7 +646,9 @@ public static partial class OresStructuredParser
             if (yes.Type.Void || yes.Type.Owned && (yes.Mode != Access.Owned || no.Mode != Access.Owned))
                 throw Error("OWNERSHIP", "the parts of an if value must give a copy or a new value");
             Join(after, LiveBindings());
-            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({(negated ? "!" : "")}({test.Code}) ? {yes.Code} : {no.Code})",
+            // One part can be a Task that the runtime made, and the other a receipt.
+            string shared = yes.Type is { Future: true, Argument.Void: true } ? $"({TypeCode(yes.Type)})" : "";
+            return new Value(yes.Type, yes.Type.Owned ? Access.Owned : Access.Value, $"({(negated ? "!" : "")}({test.Code}) ? {shared}{yes.Code} : {shared}{no.Code})",
                 Writable: yes.Type.Owned && !yes.Type.Shared);
         }
 

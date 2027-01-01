@@ -1594,7 +1594,7 @@ try
         ("5 + 6 ^^ 4", 15),
         ("11 ^^ 4 ^^ 7", 8),
         ("(12 ^^ 10) * 7", 42),
-        ("Integer.bitXor(12, 10)", 6)
+        ("Integer.bit_xor(12, 10)", 6)
     })
     {
         var xorAst = OresParser.Parse($"fnc main():int{{return {expression};}}");
@@ -1864,6 +1864,7 @@ SuiteLedger.Run("CfgCilStressTests.Run", () => CfgCilStressTests.Run());
 SuiteLedger.Run("NominalReceiverMethodSlotTests.Run", () => NominalReceiverMethodSlotTests.Run());
 SuiteLedger.Run("OwnedNominalCatchSelectTests.Run", () => OwnedNominalCatchSelectTests.Run());
 SuiteLedger.Run("OwnedNominalChannelImmediateTests.Run", () => OwnedNominalChannelImmediateTests.Run());
+SuiteLedger.Run("OwnedNominalTaskValueTests.Run", () => OwnedNominalTaskValueTests.Run());
 SuiteLedger.Run("GeneralActorMigrationBlockTests.Run", () => GeneralActorMigrationBlockTests.Run());
 SuiteLedger.Run("OwnedNominalSuspendingLoanTests.Run", () => OwnedNominalSuspendingLoanTests.Run());
 SuiteLedger.Run("OwnedNominalControlMoveTests.Run", () => OwnedNominalControlMoveTests.Run());
