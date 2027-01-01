@@ -9,7 +9,13 @@ public enum TenantVMStatus
     StaleHandle = 6, ForeignHandle = 7, NotRunning = 8, Busy = 9, PayloadTooLarge = 10, ActorQuota = 11,
     UnknownActor = 12, ActorStopping = 13, MailboxFull = 14, HeapBudget = 15, BadKind = 16, GuestError = 17,
     ReplyTooLarge = 18, TenantFailed = 19, HostClosed = 20, SignalHandlerLost = 21, ActorRestarted = 22,
-    ActorTerminated = 23, ConfidentialComputeUnavailable = 24
+    ActorTerminated = 23, ConfidentialComputeUnavailable = 24,
+    /// <summary>Only for an upgrade: one of the two guests does not say what its actors take and keep.</summary>
+    NoContract = 25,
+    /// <summary>Only for an upgrade: a kind of actor takes or answers something else, is gone, or has another number.</summary>
+    InterfaceChanged = 26,
+    /// <summary>Only for an upgrade: a live actor keeps its state in another form than the new code reads.</summary>
+    StateChanged = 27
 }
 
 /// <summary>Why a tenant VM ended. Frozen like <see cref="TenantVMStatus"/>.</summary>
@@ -19,17 +25,22 @@ public enum TenantVMEnd
     HostKill = 7, HostClosed = 8
 }
 
-/// <summary>The core refused to open a tenant or to start an actor.</summary>
-public sealed class TenantVMException(string action, TenantVMStatus status)
+/// <summary>The core refused to open a tenant, to start an actor, or to upgrade a tenant.</summary>
+public sealed class TenantVMException(string action, TenantVMStatus status, int? kind = null)
     : InvalidOperationException($"{action}: {status}")
 {
     public TenantVMStatus Status { get; } = status;
+    /// <summary>
+    /// The first actor kind in the way of an upgrade, for <see cref="TenantVMStatus.InterfaceChanged"/> and
+    /// <see cref="TenantVMStatus.StateChanged"/>.
+    /// </summary>
+    public int? Kind { get; } = kind;
 }
 
-/// <summary>The C API of libtenantvm, version 6. None of the calls suppress the GC transition, because most can block.</summary>
+/// <summary>The C API of libtenantvm, version 8. None of the calls suppress the GC transition, because most can block.</summary>
 internal static partial class TenantVMCore
 {
-    private const uint RequiredApiVersion = 7;
+    private const uint RequiredApiVersion = 8;
     private const string Library = "tenantvm";
     private static readonly Lock Gate = new();
     private static string? _path;
@@ -72,6 +83,8 @@ internal static partial class TenantVMCore
     internal static partial void DefaultLimits(out TenantLimits limits);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_open_guest_limited", StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint OpenGuest(HostHandle host, string tenant, GuestHandle guest, in TenantLimits limits, out TenantVMStatus status);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_upgrade")]
+    internal static partial TenantVMStatus Upgrade(nint host, VmHandle vm, GuestHandle next, uint patienceMs, out UpgradeResult result);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_usage")]
     internal static partial TenantVMStatus Usage(nint host, VmHandle vm, out TenantUsage usage);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_vm_free")]
@@ -137,6 +150,14 @@ internal static partial class TenantVMCore
     [LibraryImport(Library, EntryPoint = "ores_vm_c_from_frame")]
     internal static unsafe partial int FromFrame(ActorTypes.TypesHandle types, uint kind, byte* frame, ulong frameLength,
         byte* output, ulong outputCapacity, out ulong outputLength);
+
+    /// <summary>AttoVmCUpgrade</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct UpgradeResult
+    {
+        internal ulong CodeGeneration, Switched, Left;
+        internal uint Kind, Reserved;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TurnEnd

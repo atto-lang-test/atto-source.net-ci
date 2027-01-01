@@ -69,3 +69,15 @@ atto-tenant-run --core core/libtenantvm.so --kind 1 --http 0 --allow-net=example
 ```sh
 dotnet run -c Release -- http core/libtenantvm.so GUESTS
 ```
+
+## New code for a tenant that runs
+
+`TenantVM.Upgrade` gives the actors of a running tenant the code of another guest. They keep their references, their waiting
+messages and their state. Both guests have to be built with an `atto-nominal-wasm` that names the state of each actor, and
+the core refuses a guest whose messages or state have another form.
+
+`UpgradeSuite.cs` checks it with versions of `shop.atto` that the core's own tests build:
+
+```sh
+dotnet run -c Release -- upgrade core/libtenantvm.so GUESTS
+```
