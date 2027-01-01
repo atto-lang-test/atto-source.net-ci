@@ -1594,7 +1594,7 @@ try
         ("5 + 6 ^^ 4", 15),
         ("11 ^^ 4 ^^ 7", 8),
         ("(12 ^^ 10) * 7", 42),
-        ("Integer.bitXor(12, 10)", 6)
+        ("Integer.bit_xor(12, 10)", 6)
     })
     {
         var xorAst = OresParser.Parse($"fnc main():int{{return {expression};}}");

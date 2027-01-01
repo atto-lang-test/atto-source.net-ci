@@ -52,6 +52,11 @@ start pair2-next counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by =
 start pair3 counter "$pair" 's/(int, int) by/(int, int, int) by/' 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[2];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2, 3)))/'
 start counter-init counter 's/init(int first)/init(int first, bool again)/' 's/Counter(5)/Counter(5, true)/'
 start counter-serial counter 's/define actor/define serial actor/'
+start lists lists
+start lists-next lists 's/"one"/"two"/'
+# The columns are other ones now, so the old elements do not fit.
+start lists-row lists 's/pub let bool even;/pub let bool odd;/; s/self\.even/self.odd/; s/row\.even/row.odd/'
+start lists-more lists 's/^  let Array<int> seen.*/&\n  let Array<int> extra = new Array<int>();/'
 start counter-retyped counter "s/$label/let int label = 1;/" 's/+ label +/+ to_string(label) +/'
 start counter-renamed counter 's/label/title/g'
 start counter-wrong-block counter 's/label/title/g' 's/  init(int first)/  upgrade from (int count, String name) as |old, s| -> { s.title = old.name; }\n&/'
@@ -71,6 +76,7 @@ jobs=('s/"v1 worker/"v2 worker/' 's/s\.jobs/s.done/g')
 up='upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'
 down='downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'
 start crew-state crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up $down/"
+start crew-state4 crew "${jobs[@]}" 's/"v2 worker/"v4 worker/' "s/let int jobs = 0;/let int done = 0;/"
 start crew-one-way crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up/"
 start crew-fails crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; ${up/old.jobs;/Integer.div_trunc(old.jobs, old.jobs - old.jobs);} $down/"
 # Takes over from crew-fails, but not from crew.
