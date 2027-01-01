@@ -32,7 +32,20 @@ start relay1 relay 's/VERSION/v1/'
 start relay2 relay 's/VERSION/v2/'
 start counter counter
 start counter-more counter "s/$label/let int extra = 40; &/" 's/println("one " + label + " " + to_string(count))/println("one " + label + " " + to_string(count) + " " + to_string(self.handle_state(critical-write |s| -> { set s.extra <- s.extra + 1; return s.extra; })))/'
-start counter-message counter 's/ActorMail<int>/ActorMail<String>/' 's/val by = mail.value;/val by = 1;/' 's/counter.send(1)/counter.send("x")/'
+waits='s/  receive(ActorMail/  susp receive(ActorMail/; s/define actor/define serial actor/; s/val by = mail.value;/& await process.sleep_async(100);/'
+start numbers counter "$waits"
+start numbers-text counter "$waits" 's/ActorMail<int>/ActorMail<String>/' 's/val by = mail.value;/val by = 1;/' 's/counter.send(1)/counter.send("x")/'
+# The desk and the till with other messages. In `variants` Old is gone, Fresh is
+# new and the others moved.
+next='s/desk1/desk2/; s/till1/till2/'
+start desk desk
+start desk-variants desk "$next" 's/^define enum Step .*/define enum Step { Fresh { a: String, b: int, c: String }, Quiet, Add { by: int, note: String }, Sale { ms: int, text: String }, Wait { ms: int } }/' '/ on Old {/d' 's/ on Quiet ->/ on Fresh { a, b, c } -> { stdio.println(a + c + to_string(b)); }\n     &/' 's/Step.Old { text: text }/Step.Quiet/'
+start desk-payload desk "$next" 's/Add { by: int, note: String }/Add { by: int, note: bool }/' 's/to_string(by) + note/to_string(by) + (note ? "yes" : "no")/' 's/note: "!"/note: true/'
+start desk-name desk "$next" 's/Step/Phase/g'
+start till-field desk "$next" 's/int scale;/int digits;/' 's/cost\.scale/cost.digits/'
+start till-type desk "$next" 's/int scale;/bool scale;/' 's/to_string(mail.value.cost.scale)/(mail.value.cost.scale ? "yes" : "no")/' 's/new Money(5, 2)/new Money(5, true)/'
+start till-order desk "$next" 's/pub val int scale;/pub val int SWAP;/; s/pub val int amount;/pub val int scale;/; s/SWAP/amount/'
+start till-class desk "$next" 's/Entry/Record/g'
 pair="s/^define actor Counter/define class Step as pub val (int, int) by; end\n&/"
 start pair2 counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[0];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2)))/'
 start pair2-next counter "$pair" 's/ActorMail<int>/ActorMail<Step>/' 's/val by = mail.value;/val by = mail.value.by[1];/' 's/counter.send(1)/counter.send(new Step(tuple(1, 2)))/' 's/"one "/"two "/'
@@ -51,4 +64,31 @@ start level-inplace counter "s/^define actor Counter/define enum Level { Low, Mi
 # The old enum stays as it was, and the block converts to a new one.
 start level2 counter "s/^define actor Counter/$level\ndefine enum Height { Flat, Peak { size: int, rest: int } }\n&/" "s/$label/let Height height = Height.Flat;/" 's/  init(int first)/  upgrade from (int count, Level level) as |old, s| -> { s.height = match old.level over on Level.Low -> Height.Flat, on Level.High { size } -> Height.Peak { size: size, rest: 0 } end; }\n&/' 's/val label = .*/val height = self.handle_state(critical-read |s| -> s.height);/' 's/"one " + label +/"two " + (match height over on Height.Flat -> "flat", on Height.Peak { size, rest } -> "peak" + to_string(size) + "\/" + to_string(rest) end) +/'
 for pid in "${pids[@]}"; do wait "$pid"; done
+# What the compiler says before an upgrade. The probe compares it with the live answer.
+check() { # OLDER NEWER EXPECTED_STATUS
+  local status=0
+  dotnet "$work/compiler/oresnet.dll" check-actor-upgrade "$work/source/$1/program.atto" "$work/source/$2/program.atto" \
+    > "$work/$2.allowed" 2> "$work/$2.refused" || status=$?
+  [[ $status == "$3" ]] || { echo "check $1 $2: status $status" >&2; cat "$work/$2.refused" >&2; return 1; }
+}
+pids=()
+for name in init serial retyped renamed wrong-block started; do check counter "counter-$name" 1 & pids+=($!); done
+check counter counter-more 0 & pids+=($!)
+check desk desk-variants 0 & pids+=($!)
+check desk till-field 0 & pids+=($!)
+check counter relay1 1 & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+echo "E_UPGRADE_ACTOR_REMOVED: actor Counter: not defined by this version" | diff - "$work/relay1.refused"
+diff - "$work/desk-variants.allowed" <<'END'
+actor Till: can be upgraded while it runs
+actor Desk: can be upgraded while it runs
+actor Desk: the old code finishes queued Step.Old messages; later ones are refused with CLOSED, so upgrade their senders too
+actor Desk: Step.Fresh messages are refused until it has switched, so upgrade it before their senders
+END
+diff - "$work/till-field.allowed" <<'END'
+actor Till: can be upgraded while it runs
+actor Till: the old code finishes queued Entry messages; later ones are refused with CLOSED, so upgrade their senders too
+actor Till: Entry messages are refused until it has switched, so upgrade it before their senders
+actor Desk: can be upgraded while it runs
+END
 dotnet "$work/probe/Ores.Net.ActorUpgradeProbe.dll" "$work"

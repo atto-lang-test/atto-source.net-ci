@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Ores.Net.Runtime.Http;
 
 namespace Ores.Net.Compiler;
 
@@ -21,14 +22,19 @@ public static partial class OresStructuredParser
     }
 
     public sealed record OwnedNominalModuleCompilation(string CSharp,
-        IReadOnlyList<SourceUnitIdentity> Sources, string GraphSha256);
+        IReadOnlyList<SourceUnitIdentity> Sources, string GraphSha256)
+    {
+        /// <summary>The general actors of the program, as a live upgrade compares them.</summary>
+        public IReadOnlyList<SourceActorContract> Actors { get; init; } = [];
+    }
 
     public static OwnedNominalModuleCompilation EmitOwnedNominalModules(string entrypoint,
         IReadOnlyList<string> sourceRoots, bool allowLibrary = false)
     {
         ResolvedSourceGraph graph = OresSourceModuleCompiler.LoadGraph(entrypoint, sourceRoots, ownedNominal: true);
-        return new OwnedNominalModuleCompilation(new NominalSourceReader(graph.Units).Emit(allowLibrary),
-            graph.Witnesses, graph.GraphSha256);
+        var reader = new NominalSourceReader(graph.Units);
+        return new OwnedNominalModuleCompilation(reader.Emit(allowLibrary), graph.Witnesses, graph.GraphSha256)
+            { Actors = reader.ActorContracts };
     }
 
     private static List<Token> LexOwnedNominal(string source)
