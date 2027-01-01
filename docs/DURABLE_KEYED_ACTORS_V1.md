@@ -38,8 +38,8 @@ await table.TellAsync("order-7", "message-1", "add two apples");
 await table.DispatchNextAsync(table.ShardOf("order-7"));   // in a loop, for each shard
 ```
 
-`MoveAsync` is `Move` for both kinds, without holding a thread while the shard's
-message finishes.
+`Move` answers `Busy` if the shard is running a message. `MoveAsync` waits for that
+message, without holding a thread. Both work for both kinds.
 
 For a general actor:
 
@@ -81,8 +81,8 @@ can still fail on some of them.
 
 Trying a version on some shards first, the automatic rollout
 (`AttoDurableCanaryV1`) and `ConvertIdle` for keys that get no messages work as in
-Java. One difference: `Tick` moves shards itself, so it can wait for a message that
-another carrier is running, at most the table's drain deadline.
+Java. `Tick` never waits: a shard that is running a message starts no other one for a
+moment, and the next `Tick` moves it.
 
 ## Changing the versions of a running table
 

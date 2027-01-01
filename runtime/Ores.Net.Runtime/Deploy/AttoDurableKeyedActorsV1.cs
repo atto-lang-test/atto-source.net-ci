@@ -198,7 +198,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     /// order, at epoch 1. A node with another version gets shards by <see cref="Move"/>.
     /// </summary>
     /// <param name="sink">Receives the key, the reply's id, which is the same each time it is delivered, and the output: a long, bool, double or string.</param>
-    /// <param name="drainDeadline">How long a move waits for a message that is running on another carrier.</param>
+    /// <param name="drainDeadline">How long <see cref="MoveAsync"/> waits for a running message, if it is not told.</param>
     /// <param name="newer">
     /// When going back to an earlier version: the version that ran before, whose
     /// <c>downgrade to</c> block continues the keys it saved.
@@ -268,7 +268,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     ///
     /// <para>Busy if it owns a shard or still runs a message of one, or if there
     /// are actors whose saved state the remaining versions can only read through
-    /// this version's <c>downgrade to</c> block. <see cref="ConvertIdle(string?, int, TimeSpan?)"/>
+    /// this version's <c>downgrade to</c> block. <see cref="ConvertIdleAsync"/>
     /// converts those.</para>
     /// </summary>
     public AttoDurableRemovedV1 RemoveNode(string name)
@@ -429,8 +429,14 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private T Now<T>(Func<ValueTask<T>> call)
     {
         if (_waits) throw new InvalidOperationException("these actors can wait: use the method that ends in Async");
-        var done = call();
-        return done.IsCompleted ? done.Result : throw new InvalidOperationException("an actor waited that cannot");
+        return Completed(call());
+    }
+
+    /// <summary>Reads the result of a call that has ended. It never waits for one.</summary>
+    private static T Completed<T>(ValueTask<T> call)
+    {
+        var awaiter = call.GetAwaiter();
+        return awaiter.IsCompleted ? awaiter.GetResult() : throw new InvalidOperationException("the call has not ended");
     }
 
     /// <summary>
@@ -449,7 +455,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         var s = _shards[shard];
         Tenure tenure;
         lock (s) tenure = s.Tenure;
-        if (Environment.TickCount64 < Volatile.Read(ref tenure.HeldUntil) || !tenure.Turn.Wait(0)) return new(AttoDurableStatusV1.Busy);
+        if (Environment.TickCount64 < Volatile.Read(ref tenure.HeldUntil) || !await tenure.Turn.WaitAsync(0).ConfigureAwait(false))
+            return new(AttoDurableStatusV1.Busy);
         try { return await RunAsync(s, tenure).ConfigureAwait(false); }
         finally { tenure.Turn.Release(); }
     }
@@ -640,20 +647,19 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     }
 
     /// <summary>
-    /// Change the shard's owner once its running message is saved. Busy, and
-    /// nothing changes, if that takes longer than the drain deadline or the call
-    /// comes from inside one of the shard's own turns. After Busy the shard
-    /// starts no message for up to a second, so that trying again helps.
+    /// Change the shard's owner now. Busy, and nothing changes, if it is running
+    /// a message. After Busy the shard starts no message for up to a second, so
+    /// that trying again helps.
     /// </summary>
-    /// <param name="wait">How long to wait instead of the drain deadline.</param>
-    public AttoDurableMoveV1 Move(int shard, string target, long expectedEpoch, TimeSpan? wait = null) =>
-        MoveAsync(shard, target, expectedEpoch, wait ?? _drainDeadline, block: true).Result; // complete, because it blocks
+    public AttoDurableMoveV1 Move(int shard, string target, long expectedEpoch) =>
+        Completed(MoveAsync(shard, target, expectedEpoch, TimeSpan.Zero));
 
-    /// <summary>The same, but it holds no thread while it waits for the message.</summary>
-    public ValueTask<AttoDurableMoveV1> MoveAsync(int shard, string target, long expectedEpoch, TimeSpan? wait = null) =>
-        MoveAsync(shard, target, expectedEpoch, wait ?? _drainDeadline, block: false);
-
-    private async ValueTask<AttoDurableMoveV1> MoveAsync(int shard, string target, long expectedEpoch, TimeSpan wait, bool block)
+    /// <summary>
+    /// The same once the shard's running message is saved. Busy if that takes
+    /// longer than the wait, or at once if the sink calls it for its own shard.
+    /// </summary>
+    /// <param name="wait">How long to wait instead of the drain deadline. It holds no thread.</param>
+    public async ValueTask<AttoDurableMoveV1> MoveAsync(int shard, string target, long expectedEpoch, TimeSpan? wait = null)
     {
         var to = Find(target);
         var s = _shards[shard];
@@ -665,16 +671,13 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
             if (from.Owner == to) return new(AttoDurableStatusV1.Ok, from.Epoch);
         }
         if (inSink) return new(AttoDurableStatusV1.Busy, from.Epoch);
-        if (!await TakeAsync(from, wait, block).ConfigureAwait(false)) {
+        if (!await from.Turn.WaitAsync(wait ?? _drainDeadline).ConfigureAwait(false)) {
             Volatile.Write(ref from.HeldUntil, Environment.TickCount64 + HoldMilliseconds);
             return new(AttoDurableStatusV1.Busy, from.Epoch);
         }
         try { return TakeOver(shard, target, expectedEpoch); }
         finally { from.Turn.Release(); }
     }
-
-    private static ValueTask<bool> TakeAsync(Tenure tenure, TimeSpan wait, bool block) =>
-        block ? new(tenure.Turn.Wait(wait)) : new(tenure.Turn.WaitAsync(wait));
 
     /// <summary>
     /// Make <paramref name="target"/> the owner now. A message the old owner was
@@ -729,15 +732,11 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     /// Going back then needs its <c>downgrade to</c> block for every key.</para>
     /// </summary>
     /// <param name="after">The previous call's <c>Last</c>; null to start.</param>
+    public AttoDurableConvertedV1 ConvertIdle(string? after, int limit) => Now(() => ConvertIdleAsync(after, limit, TimeSpan.Zero));
+
+    /// <summary>The same for every kind of actor.</summary>
     /// <param name="wait">How long to wait for a shard's running message, instead of the drain deadline. Its keys are left out then.</param>
-    public AttoDurableConvertedV1 ConvertIdle(string? after, int limit, TimeSpan? wait = null) =>
-        Now(() => ConvertIdleAsync(after, limit, wait ?? _drainDeadline, block: true));
-
-    /// <summary>The same for every kind of actor. It holds no thread while it waits.</summary>
-    public ValueTask<AttoDurableConvertedV1> ConvertIdleAsync(string? after, int limit, TimeSpan? wait = null) =>
-        ConvertIdleAsync(after, limit, wait ?? _drainDeadline, block: false);
-
-    private async ValueTask<AttoDurableConvertedV1> ConvertIdleAsync(string? after, int limit, TimeSpan wait, bool block)
+    public async ValueTask<AttoDurableConvertedV1> ConvertIdleAsync(string? after, int limit, TimeSpan? wait = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         var running = _shards.Select(s => { lock (s) return s.Tenure.Owner.Schema; }).Distinct().ToArray();
@@ -746,20 +745,20 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         var converted = 0;
         var stopped = new List<string>();
         foreach (var key in keys)
-            switch (await ConvertIdleAsync(key, wait, block).ConfigureAwait(false)) {
+            switch (await ConvertAsync(key, wait ?? _drainDeadline).ConfigureAwait(false)) {
                 case Outcome.Converted: converted++; break;
                 case Outcome.Stopped: stopped.Add(key); break;
             }
         return new(keys.Count < limit ? null : keys[^1], converted, stopped);
     }
 
-    private async ValueTask<Outcome> ConvertIdleAsync(string key, TimeSpan wait, bool block)
+    private async ValueTask<Outcome> ConvertAsync(string key, TimeSpan wait)
     {
         var s = _shards[ShardOf(key)];
         if (Monitor.IsEntered(s)) return Outcome.NothingToDo; // called by the sink
         Tenure tenure;
         lock (s) tenure = s.Tenure;
-        if (!await TakeAsync(tenure, wait, block).ConfigureAwait(false)) return Outcome.NothingToDo;
+        if (!await tenure.Turn.WaitAsync(wait).ConfigureAwait(false)) return Outcome.NothingToDo;
         try { return await ConvertAsync(s, tenure, key).ConfigureAwait(false); }
         finally { tenure.Turn.Release(); }
     }
