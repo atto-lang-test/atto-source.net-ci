@@ -54,14 +54,18 @@ internal static class Workload
         await using var host = new Host(file);
         var collector = await host.Open("collector");
         await collector.SubmitAsync("open", new Command.Open { owner = "collector" });
-        await Task.WhenAll(Enumerable.Range(0, count).Select(i => Task.Run(() => AccountAsync($"account-{i}"))));
+        var names = Enumerable.Range(0, count).Select(i => $"account-{i}").ToArray();
+        var accounts = await Task.WhenAll(names.Select(host.Open));
+        // The driver counts lines before it kills, so these come first.
+        foreach (var (name, account) in names.Zip(accounts)) Console.WriteLine($"open {name} {Done(account)} {account.State.balance}");
+        await Task.WhenAll(names.Zip(accounts, (name, account) => Task.Run(() => AccountAsync(name, account))));
 
-        async Task AccountAsync(string name)
+        // The event type is stored with the first command, so that one ends at version 2.
+        static long Done(Bank account) => Math.Max(account.Version - 1, 0);
+
+        async Task AccountAsync(string name, Bank account)
         {
-            var account = await host.Open(name);
-            // The event type is stored with the first command, so that one ends at version 2.
-            var done = Math.Max(account.Version - 1, 0);
-            Console.WriteLine($"open {name} {done} {account.State.balance}");
+            var done = Done(account);
             var sent = SendAsync(account, Task.CompletedTask);
             while (commands)
             {
@@ -298,30 +302,40 @@ internal static class Checks
     // Who notices the end first differs between rounds.
     private static async Task EndedRuntimes(string file)
     {
-        for (var round = 0; round < 20; round++) await EndedRuntime($"{file}-{round}");
+        var refused = 0;
+        for (var round = 0; round < 20; round++) refused += await EndedRuntime($"{file}-{round}", others: round % 2 == 0);
+        That(refused > 0, "the runtime ended while commands waited");
     }
 
-    private static async Task EndedRuntime(string file)
+    /// <summary>Gives the number of waiting commands that were not stored.</summary>
+    private static async Task<int> EndedRuntime(string file, bool others)
     {
         var host = new Host(file);
         var (ada, bob) = (await host.Open("ada"), await host.Open("bob"));
         await ada.SubmitAsync("open", Opening("Ada"));
-        Task<Reply> writing, queued, other;
+        Task<Reply> writing, other = Task.FromResult(default(Reply)!);
+        Task<Reply>[] queued;
         Task ended;
         using (new Gate("d"))
         {
             writing = ada.SubmitAsync("d", Deposit(3));
             await Gate.Held();
-            (queued, other) = (ada.SubmitAsync("e", Deposit(4)), bob.SubmitAsync("open", Opening("Bob")));
+            queued = [.. Enumerable.Range(0, 50).Select(i => ada.SubmitAsync($"e-{i}", Deposit(4)))];
+            // Keeps storage busy after the first one.
+            if (others) other = bob.SubmitAsync("open", Opening("Bob"));
             ended = Task.Factory.StartNew(host.Runtime.Dispose, TaskCreationOptions.LongRunning);
             await Task.Delay(50);
         }
         await ended;
         // Everybody gets an answer, and it is true.
-        var (wrote, waited) = ((await writing).Status, (await queued).Status);
+        var wrote = (await writing).Status;
+        var waited = (await Task.WhenAll(queued)).Select(reply => reply.Status).ToArray();
         await other;
-        That(wrote is Status.Committed or Status.OutcomeUnknown, "the command that was written");
-        That(waited is Status.Committed or Status.OutcomeUnknown or Status.Unavailable, "the command behind it");
+        That(wrote is Status.Committed or Status.OutcomeUnknown, $"the command that was written, but {wrote}");
+        var committed = waited.TakeWhile(status => status == Status.Committed).Count();
+        var unknown = waited.Skip(committed).TakeWhile(status => status == Status.OutcomeUnknown).Count();
+        That(unknown <= (wrote == Status.Committed ? 1 : 0) && (committed == 0 || wrote == Status.Committed)
+            && waited.Skip(committed + unknown).All(status => status == Status.Unavailable), $"{wrote}, then {string.Join(' ', waited)}");
         var late = await ada.SubmitAsync("f", Deposit(1));
         That(late.Status == Status.Unavailable && late.Detail == "STOPPED", $"nothing is accepted any more, but {late}");
         await host.Service.DisposeAsync();
@@ -329,10 +343,11 @@ internal static class Checks
 
         await using var next = new Host(file);
         var again = await next.Open("ada");
-        That(again.Version == 4 ? waited != Status.Unavailable : again.Version == 3 && waited != Status.Committed, $"{waited} at {again.Version}");
-        var stored = again.Version == 4;
+        var stored = again.Version - 3;
+        That(stored >= committed && stored <= committed + unknown, $"{stored} are stored, {committed} and maybe {unknown} should be");
         Is(await again.SubmitAsync("d", Deposit(3)), Status.Committed, 3, duplicate: true);
-        Is(await again.SubmitAsync("e", Deposit(4)), Status.Committed, 4, duplicate: stored);
+        for (var i = 0; i < queued.Length; i++) Is(await again.SubmitAsync($"e-{i}", Deposit(4)), Status.Committed, 4 + i, duplicate: i < stored);
+        return waited.Length - committed - unknown;
     }
 
     private static async Task CannotStart(string file)
