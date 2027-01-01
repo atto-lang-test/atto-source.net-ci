@@ -46,15 +46,15 @@ internal static class AttoLibrariesV1SelfTest
 
     private static readonly Dictionary<string, string> PinnedLayeredSources = new(StringComparer.Ordinal)
     {
-        ["@atto.core/num.atto"] = "42b0adc66e34c44918538e71b3b6de935ee2c48e0b047ac443191db35614e1e3",
+        ["@atto.core/num.atto"] = "6957d368bab112e85351171ff28aeea13e82693a9e33ebdb2b96da35dfde0941",
         ["@atto.core/cmp.atto"] = "9ada8e44b82a199638ed8ed0d591e47a4f62b4a8cfba536de6ad7e3a326d0a8d",
-        ["@atto.core/mem.atto"] = "8450235b9d7194f44910423738dfb395ab15753860e78bb7abee36d51b094fe4",
+        ["@atto.core/mem.atto"] = "68fc25df29f43c70ba10aead8d30969363ea5f0be2aaf1e98d07db0352c27a83",
         ["@atto.core/byte_budget.atto"] = "df8cfecf73c5db1271d1274f9ea18b7d796fee70fb3ebd0dbe79a156c33a5876",
         ["@atto.core/borrow_ranges.atto"] = "012d4cf9bcda5c7dc383d8a578116b808fb13a7af982d67a7f8348767c6eae44",
         ["@atto.core/arena_limits.atto"] = "c472fde2c33e6abcd43d62709e1825bb1a1bb22ff13a2669413cf28b3252df5c",
         ["@atto.alloc/arena_lifecycle.atto"] = "6524664ceecad25ff5d61569ef207950b413be4f7712f59dc5e666faf79ce804",
-        ["@atto.alloc/capacity_plan.atto"] = "1091afb10d0438ff19cbdde38c1a643543f45fe6dec275819063a12f09a2e428",
-        ["@atto.std/stream_watermarks.atto"] = "5b1fcb6adfe8918843d7b631763433072e5518d9d1b66e640251268668f41a41",
+        ["@atto.alloc/capacity_plan.atto"] = "3864bcc57dbca72cc0c3a0031293452cc895ce1b15c994f1264c85014eb7f248",
+        ["@atto.std/stream_watermarks.atto"] = "19eb0c17bcba90c38da1aa68289294d4cac883bc7ebb0c35a433c3510a318ca5",
         ["@atto.std/fs_text_policy.atto"] = "38b20ee2f06f4bfa785e17f62e67c41b3ed00f5595ce0fe779a5b55cc280175d"
     };
 
