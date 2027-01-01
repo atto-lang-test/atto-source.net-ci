@@ -10,6 +10,13 @@ namespace Ores.Net.Runtime.Http;
 public sealed class SourceActorDeploy(string socketPath, IReadOnlyList<SourceActorVersion> versions,
     Func<string, string, Task<SourceActorImage>> load)
 {
+    private bool _service;
+
+    /// <summary>For processes that <c>atto-deploy --service NAME</c> finds by
+    /// the name of their service, without a path.</summary>
+    public static SourceActorDeploy ForService(string service, IReadOnlyList<SourceActorVersion> versions, Func<string, string, Task<SourceActorImage>> load, TimeSpan? drain = null) =>
+        new(service, versions, load) { _service = true, Drain = drain ?? TimeSpan.FromSeconds(30) };
+
     private readonly List<(string Name, string Type, IAttoDeployTargetV1 Target)> _others = [];
     // Read under the lock of the program's actor list.
     private Dictionary<string, SourceActorCohort> _cohorts = [];
@@ -24,7 +31,8 @@ public sealed class SourceActorDeploy(string socketPath, IReadOnlyList<SourceAct
     internal async Task<AttoDeployEndpointV1> OpenAsync(SourceHttpEnvironment environment, SocketReadinessReactor reactor,
         HostContinuationScheduler scheduler, Action<string> report)
     {
-        var endpoint = await AttoDeployEndpointV1.OpenAsync(socketPath, reactor, scheduler, report).ConfigureAwait(false);
+        var endpoint = await (_service ? AttoDeployEndpointV1.OpenServiceAsync(socketPath, reactor, scheduler, report)
+            : AttoDeployEndpointV1.OpenAsync(socketPath, reactor, scheduler, report)).ConfigureAwait(false);
         var cohorts = versions.ToDictionary(version => version.Name, version => new SourceActorCohort(environment, version, load, Drain), StringComparer.Ordinal);
         foreach (var (name, type, target) in cohorts.Select(known => (known.Key, known.Key, (IAttoDeployTargetV1)known.Value)).Concat(_others))
             if (!endpoint.TryAdd(name, type, target))
