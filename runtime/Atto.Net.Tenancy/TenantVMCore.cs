@@ -37,10 +37,10 @@ public sealed class TenantVMException(string action, TenantVMStatus status, int?
     public int? Kind { get; } = kind;
 }
 
-/// <summary>The C API of libtenantvm, version 8. None of the calls suppress the GC transition, because most can block.</summary>
+/// <summary>The C API of libtenantvm, version 9. None of the calls suppress the GC transition, because most can block.</summary>
 internal static partial class TenantVMCore
 {
-    private const uint RequiredApiVersion = 8;
+    private const uint RequiredApiVersion = 9;
     private const string Library = "tenantvm";
     private static readonly Lock Gate = new();
     private static string? _path;
@@ -147,6 +147,18 @@ internal static partial class TenantVMCore
     [LibraryImport(Library, EntryPoint = "ores_vm_c_http_open")]
     internal static unsafe partial nint HttpOpen(HttpHandle http, VmHandle vm, uint kind, ActorTypes.TypesHandle types, nint* grant,
         out TenantVMStatus status, byte* why, uint whyCapacity);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_deploy_new")]
+    internal static unsafe partial nint DeployNew(HostHandle host, nint* options, out TenantVMStatus status, byte* why, uint whyCapacity);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_deploy_free")]
+    internal static partial void DeployFree(nint deploy);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_deploy_offer", StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial TenantVMStatus DeployOffer(DeployHandle deploy, string name, GuestHandle builtIn, byte* why, uint whyCapacity);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_deploy_open", StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint DeployOpen(DeployHandle deploy, string name, string tenant, in TenantLimits limits, out TenantVMStatus status);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_deploy_poll")]
+    internal static partial int DeployPoll(DeployHandle deploy, uint timeoutMs);
+    [LibraryImport(Library, EntryPoint = "atto_vm_c_deploy_started")]
+    internal static partial TenantVMStatus DeployStarted(DeployHandle deploy);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_from_frame")]
     internal static unsafe partial int FromFrame(ActorTypes.TypesHandle types, uint kind, byte* frame, ulong frameLength,
         byte* output, ulong outputCapacity, out ulong outputLength);
