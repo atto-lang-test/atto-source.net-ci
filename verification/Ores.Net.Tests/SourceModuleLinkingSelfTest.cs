@@ -263,6 +263,53 @@ internal static class SourceModuleLinkingSelfTest
             Write("bad.atto", "define pub module foo as pub fnc one(): int { return 1; } }");
             Reject(CompileDotted, "an `as` module must close with end");
 
+            // Modules beside other declarations of the same file, in either body form.
+            void Runs(string source, string reason)
+            {
+                DottedMain(source);
+                Require(RunDotted() == 42, reason);
+            }
+            void Refuses(string source, string reason, string expected = "")
+            {
+                DottedMain(source);
+                Reject(CompileDotted, reason, expected);
+            }
+            foreach (var (open, close) in new[] { ("as", "end"), ("{", "}") })
+            {
+                Runs("define module foo " + open + " pub fnc one(): int { return 41; } " + close +
+                    " pub fnc main(): int { return foo.one() + 1; }", "a file-local module, " + open);
+                Runs("define module a.b.c.d.e.f.g.h " + open + " fnc half(int n): int { if n == 1 { return 2; } return 21; } pub fnc one(): int { return half(3) * 2; } " +
+                    close + " pub fnc main(): int { return a.b.c.d.e.f.g.h.one(); }", "a file-local dotted module, " + open);
+            }
+            const string local = "define module foo.bar { fnc hidden(): int { return 1; } pub fnc one(): int { return foo.bar.hidden(); } }\n";
+            const string plain = "define module foo { pub fnc bar(): int { return 40; } }\n";
+            Runs(dottedImports.Replace("import module foo.bar from \"./braced.atto\";", "", StringComparison.Ordinal)
+                    .Replace("import module foo from \"./plain.atto\";", "", StringComparison.Ordinal) + local + plain +
+                "pub fnc main(): int { return foo.bar() + foo.bar.one() * 2 + foo.bar.baz.twice(0); }",
+                "imported, dotted and plain modules with a common prefix");
+            Runs("fnc help(): int { return 1; } define module foo { fnc help(): int { return 41; } pub fnc one(): int { return help(); } } " +
+                "define module other { pub fnc main(): int { return foo.one(); } } pub fnc main(): int { return other.main() + help(); }",
+                "a member comes before an outside function, and a module may call an earlier one");
+            Runs(local + "fnc foo(): int { return 41; } pub fnc main(): int { return foo() + foo.bar.one(); }", "a function may share the first component");
+            Runs(local + "fnc other(int foo): int { return foo; } pub fnc main(): int { return other(41) + foo.bar.one(); }", "a dotted name is free where its path is unused");
+            Runs(plain + "fnc other(int foo): int { return foo; } pub fnc main(): int { return other(2) + foo.bar(); }", "a plain name is free where its path is unused");
+            Refuses(local + "pub fnc main(): int { val int foo = 41; return foo + foo.bar.one(); }", "a local shares a used dotted path", "E_MODULE_PATH_AMBIGUOUS");
+            Refuses(plain + "fnc other(int foo): int { return foo + foo.bar(); } pub fnc main(): int { return other(2); }", "a parameter shares a used plain path", "E_MODULE_PATH_AMBIGUOUS");
+            Refuses(local + "pub fnc main(): int { return foo.bar.hidden(); }", "a file-local module keeps its private members");
+            Refuses(local + "pub fnc main(): int { return hidden(); }", "a member needs its module name outside");
+            Refuses(local + local + "pub fnc main(): int { return foo.bar.one(); }", "a module is declared once", "Duplicate module");
+            Refuses("import module foo from \"./plain.atto\";\n" + plain + "pub fnc main(): int { return foo.bar(); }", "a module is declared or imported", "Duplicate module");
+            Refuses("define module foo { define module bar { pub fnc one(): int { return 1; } } } pub fnc main(): int { return 1; }", "modules do not nest", "inside another module");
+            Refuses("define module foo { pub fnc one(): int { return 1; } end pub fnc main(): int { return foo.one(); }", "a braced file-local module closes with a brace");
+            Refuses("define module foo as pub fnc one(): int { return 1; } } pub fnc main(): int { return foo.one(); }", "an `as` file-local module closes with end");
+            Refuses("define module a.b.c.d.e.f.g.h.i { pub fnc one(): int { return 1; } } pub fnc main(): int { return 1; }", "a file-local name has at most eight components", "eight components");
+            // A library keeps the modules beside its functions to itself.
+            Write("mixed.atto", local + "pub fnc seven(): int { return foo.bar.one() * 7; }");
+            Runs("import fnc seven from \"./mixed.atto\"; pub fnc main(): int { return seven() * 6; }", "a library uses its own module");
+            Refuses("import module foo.bar from \"./mixed.atto\"; pub fnc main(): int { return foo.bar.one(); }", "a module beside other code is not exported", "does not match declared module");
+            Write("whole.atto", "define module app.start as fnc help(): int { return 42; } pub fnc main(): int { return help(); } end");
+            Require(OresSourceModuleCompiler.Compile(Path.Combine(root, "whole.atto"), new[] { root }).Module.Helpers.Count == 1, "a module that fills the entry file may hold main");
+
             // std/env is staged but is NOT yet compiler-linked on .NET.
             // Reserved library roots MUST fail before consulting project files,
             // including a locally planted, same-named shadow module.
