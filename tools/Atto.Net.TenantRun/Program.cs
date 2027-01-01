@@ -44,13 +44,21 @@ static bool Run(Options options)
         using ActorTypes? types = ReadTypes(host, folder.FullName, sha256);
         using TenantVM vm = host.Open("run", guest, options.Deadline);
         using TenantActor actor = vm.Spawn(options.Kind);
-        byte[][] messages = [.. options.Messages.Select(text => Message(types, options.Kind, text))];
+        using var service = new TenantFiles(host, 1);
+        using TenantActor? files = OpenFiles(options, service, vm, types);
+        TenantActor[] actors = files is null ? [] : [files];
+        byte[][] messages = [.. options.Messages.Select(text => Message(types, options.Kind, text, actors))];
         bool answered = true;
         foreach (byte[] message in messages)
         {
             TenantTurn turn = actor.CallAsync(message).GetAwaiter().GetResult();
             answered &= turn.Status == TenantVMStatus.Ok;
             Console.WriteLine(Describe(types, options.Kind, turn));
+            if (files is not null && !vm.WaitIdle(TimeSpan.FromSeconds(10)))
+            {
+                Console.Error.WriteLine("its work is not done after 10 seconds");
+                answered = false;
+            }
         }
         vm.BeginShutdown();
         TenantVMEnd end = vm.WaitClosed();
@@ -63,6 +71,16 @@ static bool Run(Options options)
     }
 }
 
+// Null without --files.
+static TenantActor? OpenFiles(Options options, TenantFiles service, TenantVM vm, ActorTypes? types)
+{
+    if (options.Files is not int kind) return null;
+    if (types is null) throw new InvalidOperationException("--files needs an actor with typed messages");
+    var root = new DirectoryInfo(Path.GetFullPath(options.FilesRoot ?? "."));
+    if (!root.Exists) throw new FormatException("no folder " + root.FullName);
+    return service.Open(vm, kind, types, new FileGrant(root.ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? root.FullName, options.Scopes));
+}
+
 // Null if the actors take plain integers.
 static ActorTypes? ReadTypes(TenantVMHost host, string folder, string sha256)
 {
@@ -72,14 +90,14 @@ static ActorTypes? ReadTypes(TenantVMHost host, string folder, string sha256)
     catch (ValueRefusedException error) { throw new InvalidDataException("actors.json: " + error.Message, error); }
 }
 
-static byte[] Message(ActorTypes? types, int kind, string text)
+static byte[] Message(ActorTypes? types, int kind, string text, TenantActor[] actors)
 {
     if (text == "empty") return [];
     if (text.StartsWith("bytes:", StringComparison.Ordinal)
         && ushort.TryParse(text.AsSpan(6), NumberStyles.None, CultureInfo.InvariantCulture, out ushort length)) return new byte[length];
     if (types is not null)
     {
-        try { return text.StartsWith("init:", StringComparison.Ordinal) ? types.Arguments(kind, text[5..]) : types.Message(kind, text); }
+        try { return text.StartsWith("init:", StringComparison.Ordinal) ? types.Arguments(kind, text[5..], actors) : types.Message(kind, text, actors); }
         catch (ValueRefusedException error) { throw new FormatException($"not a message: {text}\n{error.Message}", error); }
     }
     if (!long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long value))
@@ -137,6 +155,13 @@ internal sealed class Options
           --deadline-ms N     CPU time for one message (1000)
           --lower-guest FILE  the build tool from atto-source.llvm, tools/tenant-vm/lower-guest (atto-lower-guest)
 
+        Files, for an actor that asks for them by messages. It can reach none, unless these allow it:
+          --files N           this kind of actor reads and writes the files. The messages can give it to others, as
+                              {"ActorRef": 0}. Each message is then sent after all work of the one before it is done
+          --files-root FOLDER all paths are relative to it, and cannot leave it (.)
+          --allow-read[=PATH], --allow-write[=PATH]   this folder or file, or everything
+          --deny-read=PATH, --deny-write=PATH         wins over what is allowed
+
         Exit status: 0 every message was answered, 1 one was not, 2 wrong arguments, 3 the program was refused
         """;
 
@@ -147,6 +172,9 @@ internal sealed class Options
     public TimeSpan Deadline { get; private set; } = TimeSpan.FromSeconds(1);
     public List<string> Messages { get; } = [];
     public string[] LowerOptions { get; private set; } = [];
+    public int? Files { get; private set; }
+    public string? FilesRoot { get; private set; }
+    public FileScopes Scopes { get; private set; } = new();
 
     public static Options Read(string[] args)
     {
@@ -165,6 +193,7 @@ internal sealed class Options
                 else options.Messages.Add(argument);
                 continue;
             }
+            if (options.Permission(argument)) continue;
             if (++i == args.Length) throw new FormatException(argument + " needs a value");
             string value = args[i];
             switch (argument)
@@ -173,12 +202,39 @@ internal sealed class Options
                 case "--kind": options.Kind = Number(argument, value); break;
                 case "--deadline-ms": options.Deadline = TimeSpan.FromMilliseconds(Number(argument, value)); break;
                 case "--lower-guest": options.LowerGuest = value; break;
+                case "--files": options.Files = Number(argument, value); break;
+                case "--files-root": options.FilesRoot = value; break;
                 default: throw new FormatException("bad option: " + argument);
             }
         }
         if (options.File.Length == 0) throw new FormatException("no file");
         if (options.Core.Length == 0) throw new FormatException("no --core");
+        if (options.Files is null && (options.FilesRoot is not null || options.Scopes != new FileScopes()))
+            throw new FormatException("permissions for files need --files");
         return options;
+    }
+
+    // Whether it is one.
+    private bool Permission(string argument)
+    {
+        int equals = argument.IndexOf('=', StringComparison.Ordinal);
+        string name = equals < 0 ? argument : argument[..equals];
+        string? before;
+        switch (name)
+        {
+            case "--allow-read": before = Scopes.AllowRead; Scopes = Scopes with { AllowRead = Scope() }; break;
+            case "--allow-write": before = Scopes.AllowWrite; Scopes = Scopes with { AllowWrite = Scope() }; break;
+            case "--deny-read": before = Scopes.DenyRead; Scopes = Scopes with { DenyRead = Scope() }; break;
+            case "--deny-write": before = Scopes.DenyWrite; Scopes = Scopes with { DenyWrite = Scope() }; break;
+            default: return false;
+        }
+        return before is null ? true : throw new FormatException(name + " can be given only once");
+
+        string Scope()
+        {
+            if (equals < 0) return name.StartsWith("--allow", StringComparison.Ordinal) ? "*" : throw new FormatException(name + " needs =PATH");
+            return equals + 1 < argument.Length ? argument[(equals + 1)..] : throw new FormatException(name + " has no path");
+        }
     }
 
     private static int Number(string name, string value) =>

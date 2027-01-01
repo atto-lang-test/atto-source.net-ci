@@ -21,6 +21,14 @@ public sealed class TenantVMHost : IDisposable
 {
     private readonly HostHandle _handle;
     private volatile bool _disposed; // the handle itself stays open for as long as a tenant uses it
+    internal HostHandle Handle
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _handle;
+        }
+    }
 
     /// <param name="corePath">Absolute path of libtenantvm. A process can use only one.</param>
     /// <param name="carriers">Threads that run guests.</param>
@@ -129,7 +137,7 @@ public sealed class TenantVM : IDisposable
     private readonly VmHandle _handle;
     private int _disposed; // the handle itself stays open for as long as an actor uses it
     internal TenantVM(VmHandle handle) => _handle = handle;
-    private VmHandle Handle
+    internal VmHandle Handle
     {
         get
         {
@@ -158,6 +166,17 @@ public sealed class TenantVM : IDisposable
             TenantVMStatus status = TenantVMCore.Usage(Handle.Host, _handle, out TenantUsage usage);
             return status == TenantVMStatus.Ok ? usage : throw new TenantVMException("cannot read the usage", status);
         }
+    }
+
+    /// <summary>
+    /// Blocks until the tenant has nothing to do, or has ended: no turn runs, no message waits, and no request is open at a
+    /// service. False if that takes longer than the timeout.
+    /// </summary>
+    public bool WaitIdle(TimeSpan timeout)
+    {
+        double milliseconds = timeout.TotalMilliseconds;
+        if (milliseconds is < 0 or > uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(timeout));
+        return TenantVMCore.WaitIdle(Handle.Host, _handle, (uint)milliseconds) == TenantVMStatus.Ok;
     }
 
     /// <summary>Ends the tenant now, also in the middle of a turn. Does not wait.</summary>
@@ -191,6 +210,7 @@ public sealed class TenantActor : IDisposable
 {
     private readonly ActorHandle _handle;
     internal TenantActor(ActorHandle handle) => _handle = handle;
+    internal ActorHandle Handle => _handle;
 
     /// <summary>Runs one turn and blocks until it ends. Both buffers are copied, so the guest never sees CLR memory.</summary>
     /// <param name="replyLength">
