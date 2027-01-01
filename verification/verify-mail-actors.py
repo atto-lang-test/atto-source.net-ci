@@ -59,6 +59,9 @@ EXPECTED = {
     "class-mail-reply": (0, {"answer 49", "asker has ended", "answer 81"}),
     "class-mail-containers": (0, ["-12 2b;falsefalse", "494500 3truetrue"]),
     "saved-owned-values": (0, ["1lent3lent:11high14,-1,3,3", "no 1 -1é1", "2lent3lent:12high24,-1,3,3", "ok 2 10é2"]),
+    "saved-errors": (0, {"1Errorfirsttrue", "2Errorfalse", "Error plain 1 -79é12true", "err no é1", "caught 1",
+                         "Error plain 2 -158é22true", "ok 2", "caught 2"}),
+    "saved-errors-off-gc-heap": (0, {"1", "2", "3", "4"}),
     "saved-large-array": (0, ["604999450000", "after"]),
     "saved-owned-off-gc-heap": (0, {str(n * 12500) for n in range(1, 5)}),
     "queued-class-off-gc-heap": (0, ["seen 400"]),
@@ -124,9 +127,13 @@ def main():
     parser.add_argument("--dotnet", default=os.environ.get("DOTNET", "dotnet"))
     parser.add_argument("--aot", metavar="RID", help="publish with Native AOT and run the native executable")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--only", default="", help="only programs with this text in their name")
     args = parser.parse_args()
     found = {kind: {path.stem for path in (PROGRAMS / kind).glob("*.atto")} for kind in ("pass", "reject")}
     assert found == {"pass": set(EXPECTED), "reject": set(REJECTED)}, "program list and expectations differ"
+    for table in (EXPECTED, REJECTED):
+        for name in [name for name in table if args.only not in name]:
+            del table[name]
     compiler = REPO / "compiler/Ores.Net.Compiler"
     subprocess.run([args.dotnet, "build", str(compiler), "-c", "Release", "-v", "q"], check=True)
 
@@ -175,10 +182,11 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(check, list(EXPECTED) * args.rounds))
         # A device that cannot be polled is still a place to write to.
-        with open(os.devnull, "wb") as sink:
-            result = subprocess.run(launch + ["text-state"], stdin=subprocess.DEVNULL, stdout=sink,
-                                    stderr=subprocess.PIPE, text=True, timeout=60)
-        assert result.returncode == 0, f"output to {os.devnull}: exit {result.returncode}\n{result.stderr}"
+        if "text-state" in EXPECTED:
+            with open(os.devnull, "wb") as sink:
+                result = subprocess.run(launch + ["text-state"], stdin=subprocess.DEVNULL, stdout=sink,
+                                        stderr=subprocess.PIPE, text=True, timeout=60)
+            assert result.returncode == 0, f"output to {os.devnull}: exit {result.returncode}\n{result.stderr}"
     print(f"ATTO_NET_MAIL_ACTORS_PASS mode={'nativeaot' if args.aot else 'coreclr'} programs={len(EXPECTED)} "
           f"rejected={len(REJECTED)} rounds={args.rounds}")
 
