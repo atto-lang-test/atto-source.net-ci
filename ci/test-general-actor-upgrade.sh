@@ -73,6 +73,8 @@ down='downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'
 start crew-state crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up $down/"
 start crew-one-way crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; $up/"
 start crew-fails crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0; ${up/old.jobs;/Integer.div_trunc(old.jobs, old.jobs - old.jobs);} $down/"
+# Takes over from crew-fails, but not from crew.
+start crew-after crew "${jobs[@]}" "s/let int jobs = 0;/let int done = 0;/"
 start crew-panics crew 's/stdio\.println("v1 worker.*/if jobs > 0 do panic! new Error("asked to fail"); fi/'
 start crew-other crew 's/let int jobs = 0;/let String jobs = "";/' 's/{ set s\.jobs <- s\.jobs + 1; return s\.jobs; }/{ set s.jobs <- "x"; return 1; }/'
 start crew-no-late crew 's/actor Late/actor Later/; s/spawn Late/spawn Later/'

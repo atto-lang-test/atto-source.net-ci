@@ -258,6 +258,7 @@ internal static class DeployScenarios
             await app.Work();
             await app.Stage(0, "crew-fails");
             await app.Worker(1, "canary", "--steps", "100", "--samples", "1000", "--step-timeout", "60");
+            Same((await app.Inspect())["canary_failures"] == "0", false, "nothing failed");
             Same(await app.Work(), All("v1"), "after");
             await app.App.Finish();
         }),
@@ -305,6 +306,22 @@ internal static class DeployScenarios
             await app.Worker(0, "rollback");
             await app.Worker(0, "abort");
             Same((await app.Inspect())["stable_unhealthy"], "0", "after");
+            await app.App.Finish();
+        }),
+        ("all chosen actors move, or none", "crew", 30000, async app =>
+        {
+            await app.Work();
+            await app.Stage(0, "crew-fails");
+            await app.Traffic(0, "100");
+            await app.Until("no failed migration is reported", async () => (await app.Inspect())["candidate_unhealthy"] == "8");
+            await app.Worker(0, "promote");
+            app.App.Send("new"); await app.App.Line("v2 worker 8 job 1");
+            await app.Until("the old workers moved", async () => (await app.Inspect())["stable_unhealthy"] == "8");
+            // Only the new worker could take this version.
+            await app.Stage(0, "crew-after");
+            await app.Traffic(1, "100");
+            Same(Show(await app.Inspect(), "candidate_bps", "on_candidate"), "0 0", "after");
+            Same(await app.Work(), All("v1"), "after");
             await app.App.Finish();
         }),
         ("what cannot be done is refused", "crew", 30000, async app =>
@@ -382,7 +399,8 @@ internal static class DeployScenarios
             await app.App.Line("v2 cart chloé 1", 2); await app.App.Line("v2 account -1"); await app.App.Line("v2 account 9223372036854775807");
             await app.App.Finish();
             Same(app.App.Lines.Count(line => line == "v2 cart ann 1"), 4, "the reserved cart has its arguments and its mail");
-            Same(app.App.Lines.Any(line => line.StartsWith("v1", StringComparison.Ordinal)), false, "version 1 ran");
+            Same(app.App.Lines.Count(line => line == "v2 opens a cart"), 4, "new carts");
+            Same(app.App.Lines.Count(line => line.StartsWith("v1", StringComparison.Ordinal)), 12, "version 1 ran after the start");
         }),
         ("a switch that still waits is called off", "store1", 30000, async app =>
         {
