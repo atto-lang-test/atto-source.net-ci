@@ -8,7 +8,7 @@ public static partial class OresStructuredParser
 
         private Value ReadImmediateChannelWrite()
         {
-            if (inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
+            if (inStateGuard || HasActiveLocalLoans || HasCallLoans)
                 throw Error("EFFECT", "immediate channel admission requires an execution context without active loans");
             Value channel = Prefix();
             if (!channel.Type.Channel) throw Error("TYPE", "try writech requires a typed channel");
@@ -24,7 +24,7 @@ public static partial class OresStructuredParser
 
         private Value ReadImmediateChannelRead()
         {
-            if (inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
+            if (inStateGuard || HasActiveLocalLoans || HasCallLoans)
                 throw Error("EFFECT", "immediate channel read requires an execution context without active loans");
             Value channel = Prefix();
             if (!channel.Type.Channel) throw Error("TYPE", "try readch requires a typed channel");
@@ -40,7 +40,7 @@ public static partial class OresStructuredParser
             bool write = Take("writech");
             if (!write) Expect("readch");
             borrowObserver?.Unavailable("pending channel operation requires its typed receipt");
-            if (method!.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
+            if (method!.ActorKey is not null || inStateGuard || HasActiveLocalLoans || HasCallLoans)
                 throw Error("EFFECT", "a pending channel operation requires a function or task without active loans");
             Value channel = Prefix();
             if (!channel.Type.Channel) throw Error("TYPE", "nb readch and nb writech require a typed channel");

@@ -93,6 +93,9 @@ internal static partial class AttoDurableKeyedActorsChecks
         public readonly List<(string Key, string Output)> Out = new();
         public Action<string, string>? OnOutput;
 
+        public AttoDurableMoveV1 MoveAndWait(int shard, string to, long epoch) =>
+            Task.Run(async () => await Table.MoveAsync(shard, to, epoch)).GetAwaiter().GetResult();
+
         public Host(string file, ActorCodeGenerationV1? code = null, int shards = 4, TimeSpan? deadline = null,
             ActorCodeGenerationV1? newer = null, ActorCodeGenerationV1? codeOfB = null)
         {
@@ -211,7 +214,8 @@ internal static partial class AttoDurableKeyedActorsChecks
         Require(entered.Wait(30_000), "running");
         Volatile.Write(ref hang.Value, false);
         Equal(Durable.Busy, h.Table.DispatchNext(0).Status, "one message at a time");
-        Equal(new(Durable.Busy, 1), h.Table.Move(0, "b", 1), "a move waits, and gives up");
+        Equal(new(Durable.Busy, 1), h.Table.Move(0, "b", 1), "a move does not wait");
+        Equal(new(Durable.Busy, 1), h.MoveAndWait(0, "b", 1), "MoveAsync waits, and gives up");
         Equal(new(Durable.Ok, 2), h.Table.TakeOver(0, "b", 1), "a takeover does not wait");
         // On the new owner, while the old one is still in its handler.
         Equal(new(Durable.Ok, "k"), h.Table.DispatchNext(0), "the message runs again");
@@ -536,7 +540,7 @@ internal static partial class AttoDurableKeyedActorsChecks
         var mover = Task.Run(() => {
             for (var i = 0; !Volatile.Read(ref stop); i++) {
                 var at = h.Table.Placement(i % 4);
-                try { _ = i % 2 == 0 ? h.Table.Move(at.Shard, at.Owner == "c" ? "a" : "c", at.Epoch) : h.Table.TakeOver(at.Shard, at.Owner == "c" ? "a" : "c", at.Epoch); }
+                try { _ = i % 2 == 0 ? h.MoveAndWait(at.Shard, at.Owner == "c" ? "a" : "c", at.Epoch) : h.Table.TakeOver(at.Shard, at.Owner == "c" ? "a" : "c", at.Epoch); }
                 catch (ArgumentException) { } // c is gone at the moment
             }
         });
@@ -1073,7 +1077,7 @@ internal static partial class AttoDurableKeyedActorsChecks
         var moves = 0;
         for (var i = 0; !Done(); i++) {
             var epoch = h.Table.Placement(i % 4).Epoch;
-            var move = i % 3 == 0 ? h.Table.TakeOver(i % 4, h.Other(i % 4), epoch) : h.Table.Move(i % 4, h.Other(i % 4), epoch);
+            var move = i % 3 == 0 ? h.Table.TakeOver(i % 4, h.Other(i % 4), epoch) : h.MoveAndWait(i % 4, h.Other(i % 4), epoch);
             if (move.Status == Durable.Ok) moves++;
             Thread.Sleep(1);
         }

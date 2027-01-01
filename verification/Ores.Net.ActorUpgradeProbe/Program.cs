@@ -30,6 +30,7 @@ internal static class Child
     {
         Assembly program = Assembly.LoadFrom(path);
         var own = (IReadOnlyList<SourceActorVersion>)program.GetType("Oreslang.Generated.ProgramActors")!.GetProperty("Versions")!.GetValue(null)!;
+        var http = program.GetType("Oreslang.Generated.ProgramActors")!.GetProperty("HttpVersions")?.GetValue(null) as IReadOnlyList<SourceHttpVersion> ?? [];
         var run = (Func<Task<long>>)program.GetType("Oreslang.Generated.NominalProgram")!.GetMethod("RunAsync")!.CreateDelegate(typeof(Func<Task<long>>));
         // A path, or "service:NAME:DIRECTORY".
         string[] service = control is not null && control.StartsWith("service:", StringComparison.Ordinal) ? control.Split(':', 3) : [];
@@ -37,8 +38,8 @@ internal static class Child
         TimeSpan limit = TimeSpan.FromMilliseconds(drain);
         var actorOperator = new SourceActorOperator
         {
-            Deploy = control is null ? null : service.Length != 0 ? SourceActorDeploy.ForService(service[1], own, SourceActorImage.LoadAsync, limit)
-                : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = limit, Store = store, Confirm = TimeSpan.FromMilliseconds(confirm) }
+            Deploy = control is null ? null : service.Length != 0 ? SourceActorDeploy.ForService(service[1], own, SourceActorImage.LoadAsync, limit, http)
+                : new SourceActorDeploy(control, own, SourceActorImage.LoadAsync) { Drain = limit, Http = http, Store = store, Confirm = TimeSpan.FromMilliseconds(confirm) }
         };
         actorOperator.Deploy?.Add("Broken", "Broken", new BrokenTarget());
         _ = Task.Run(() => ServeAsync(socket, actorOperator, own));
@@ -681,7 +682,7 @@ internal static class Scenarios
         {
             await using App app = await App.StartAsync(Image(scenario.Program));
             await scenario.Run(app, Image);
-        }))).Concat(DeployScenarios.Each.Select(scenario => (scenario.Name, (Func<Task>)(async () =>
+        }))).Concat(DeployScenarios.Each.Concat(WebScenarios.Each).Select(scenario => (scenario.Name, (Func<Task>)(async () =>
         {
             await using Operator app = await Operator.StartAsync(scenario.Program, Image, scenario.Drain);
             await scenario.Run(app);

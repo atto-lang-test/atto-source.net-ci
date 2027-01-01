@@ -221,7 +221,7 @@ internal static class DeployScenarios
         app.Deploy(code, "stage", cohort, "--image", app.Image(name), "--sha256", app.Digests(name), "--key-argument", argument);
 
     /// <summary>Runs the program several times, one after the other, on one store.</summary>
-    private static async Task WithStore(Func<string, Func<string, int, Func<Operator, Task>, Task>, Task> run, Func<string, string> image)
+    internal static async Task WithStore(Func<string, Func<string, int, Func<Operator, Task>, Task>, Task> run, Func<string, string> image)
     {
         string store = Directory.CreateTempSubdirectory("atto-store-").FullName;
         try

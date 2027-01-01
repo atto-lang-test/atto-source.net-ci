@@ -260,6 +260,40 @@ Deploy = new SourceActorDeploy("/run/shop/ctl", ProgramActors.Versions, SourceAc
 atto-source.llvm, [ATTO_DEPLOY_CONTROL_V1.md](https://github.com/atto-lang/atto-source.llvm/blob/main/docs/ATTO_DEPLOY_CONTROL_V1.md#surviving-a-restart).
 The store has been tested with killed processes, not with power loss.
 
+### HTTP actors
+
+Give the host the program's HTTP actors too:
+
+```csharp
+Deploy = new SourceActorDeploy("/run/shop/ctl", ProgramActors.Versions, SourceActorImage.LoadAsync)
+{
+    Http = ProgramActors.HttpVersions
+}
+```
+
+Each actor that `http.handler("Counter")` can name is then a cohort with its name,
+and the same commands change it while it serves requests. Only programs with an
+HTTP actor have `HttpVersions`.
+
+- **Share:** each pool gives the new version that share of its workers, at least
+  one if it is above 0. Requests go to the workers in turn. A handler without
+  `pooled` gives it that share of the requests.
+- **Switching:** a worker changes its code when it has no request, and keeps its
+  state. `on_start` does not run again. An idle worker switches at once. Busy ones
+  take turns: one gets no new requests until it is idle, or until `Drain` has
+  passed, and is then tried again a second later. If it is the only worker, new
+  requests wait for it meanwhile.
+- **Canary:** a good sample is an answer below 500 from the new version. A failure
+  is an answer from 500 on, a crash or a timeout. A client that left counts as
+  neither. A pool without requests never promotes a version.
+- **State:** the rules are those of other actors, but there are no blocks. So a new
+  field needs a literal that `on_start` does not replace, and a version with a new
+  field has no way back: it takes all requests or none, and cannot be a canary.
+- **After a restart** the workers start on the promoted version if there is a store.
+- `--key-argument` is refused, because a request has no start arguments.
+
+`check-actor-upgrade` compares the HTTP actors too.
+
 ### Time and access
 
 `Drain` is the time one actor gets to finish its suspended receives and old
@@ -283,7 +317,7 @@ the socket must be closed to other users, or the program does not start.
   the `ActorRef` of a general actor.
 - An enum stores at most 1,024 values, counting every case and the enums inside it.
   The written-out definition of a message or state type has at most 65,536 characters.
-- HTTP actors cannot be upgraded or have blocks.
+- HTTP actors cannot have `upgrade from` or `downgrade to` blocks.
 
 `ci/test-general-actor-upgrade.sh` compiles the versions and switches live
 actors between them. Three of its programs are the ones atto-source.llvm uses.
