@@ -19,7 +19,7 @@ public static partial class OresStructuredParser
             var key = (currentScope, index, typeArguments);
             if (inferred.TryGetValue(key, out NominalType[]? known)) return known;
             var found = new Dictionary<string, NominalType>(StringComparer.Ordinal);
-            List<(int From, int To)> formals = Slices(template.Scope.Tokens, template.Body, signature: true);
+            List<(int From, int To)> formals = Formals(template);
             List<(int From, int To)> actuals = Slices(tokens, index);
             if (receiver is not null)
             {
@@ -88,7 +88,7 @@ public static partial class OresStructuredParser
             {
                 var (scope, outerIndex, outerArguments) = (currentScope, index, typeArguments);
                 SwitchScope(template.Scope, at);
-                typeArguments = found;
+                typeArguments = template.Owner?.TypeArguments is { } own ? own.Concat(found).ToDictionary(StringComparer.Ordinal) : found;
                 try
                 {
                     int end = at;
@@ -120,10 +120,11 @@ public static partial class OresStructuredParser
                     if (found.TryAdd(word, actual) || found[word] == actual) return;
                     throw Error("TYPE", $"{word} cannot be both {DescribeType(found[word])} and {DescribeType(actual)}");
                 }
+                while (types[at + 1].Text == ".") word = types[at += 2].Text;
                 if (types[at + 1].Text != "<") return;
                 NominalType?[] parts = word == actual.Name ? [actual.Argument, actual.Error]
                     : classes.TryGetValue(actual.Name, out Class? owner) && owner.TypeArguments is { } own &&
-                      actual.Name.StartsWith(template.Scope.Canonical(word) + "_of", StringComparison.Ordinal) ? [.. own.Values] : [];
+                      PlainName(instanceOf[actual.Name]) == word ? [.. own.Values] : [];
                 int next = 0;
                 foreach (var (from, _) in Slices(types, at + 1, signature: true))
                     if (next < parts.Length && parts[next++] is { } part) Unify(from, part);
@@ -138,6 +139,13 @@ public static partial class OresStructuredParser
             for (int at = open; source[at].Text.Length != 0; at++)
             {
                 string text = source[at].Text;
+                // The commas between the parameters of a lambda.
+                if (!signature && text == "|" && at == from)
+                {
+                    at = source.FindIndex(at + 1, token => token.Text is "|" or "");
+                    if (source[at].Text.Length == 0) break;
+                    continue;
+                }
                 int types = at == open ? 0 : TypeListEnd(source, at, signature);
                 if (types != 0) { at = types; continue; }
                 if (text is "(" or "[" or "{" || at == open) depth++;

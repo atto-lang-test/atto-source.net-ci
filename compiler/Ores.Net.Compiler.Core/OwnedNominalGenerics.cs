@@ -11,6 +11,10 @@ public static partial class OresStructuredParser
         /// <summary>A generic declaration. <c>Body</c> is the token after its type parameters.</summary>
         private sealed record Template(TemplateKind Kind, SourceScope Scope, int Body, string[] Parameters, bool Public, bool Suspend = false)
         {
+            /// <summary>The class of a method with type parameters of its own.</summary>
+            internal Class? Owner { get; init; }
+            internal bool Static { get; init; }
+            internal int End { get; set; }
             /// <summary>The parameters written `T: Eq`, whose values can be compared.</summary>
             internal required HashSet<string> Comparable { get; init; }
             /// <summary>Methods written outside a generic class: `mtd (mut self: Box&lt;T&gt;) name`, after `mtd`.</summary>
@@ -40,11 +44,17 @@ public static partial class OresStructuredParser
             {
                 SwitchScope(scope);
                 int braces = 0;
+                // Inside a class or an actor, whose generic methods belong to it.
+                bool members = false;
                 for (int at = 0; at + 2 < tokens.Count; at++)
                 {
                     string word = tokens[at].Text;
                     braces += word == "{" ? 1 : word == "}" ? -1 : 0;
-                    if (braces != 0 || word is not ("interface" or "class" or "fnc") || tokens[at + 2].Text != "<" ||
+                    if (braces != 0) continue;
+                    if (word == "define")
+                        members = tokens.Skip(at + 1).Take(4).TakeWhile(token => token.Text is not ("module" or "as")).Any(token => token.Text is "class" or "interface" or "actor");
+                    else if (word == "end") members = false;
+                    if (word == "fnc" && members || word is not ("interface" or "class" or "fnc") || tokens[at + 2].Text != "<" ||
                         tokens[at + 3].Text is "lt" or "lifetime" || at > 0 && tokens[at - 1].Text == "static") continue;
                     TemplateKind kind = word switch { "interface" => TemplateKind.Interface, "class" => TemplateKind.Class, _ => TemplateKind.Function };
                     bool isPublic = false, suspend = false;
@@ -244,6 +254,13 @@ public static partial class OresStructuredParser
                 (within.Name == type.Name || Mentions(within.Argument, type) || Mentions(within.Error, type));
             return typeArguments?.Values.Any(argument => Mentions(argument, type)) == true;
         }
+
+        // A class may use the private members of every instance: `Box<int>` those of `Box<String>`.
+        private bool MayUsePrivate(Class owner) => method!.Owner is { } user && (user == owner.Name ||
+            instanceOf.TryGetValue(user, out string? declared) && instanceOf.GetValueOrDefault(owner.Name) == declared);
+
+        // C# sees one class for each set of type arguments, so the check above is the only one.
+        private static string MemberAccess(Class owner, bool isPublic) => isPublic || owner.TypeArguments is not null ? "internal" : "private";
 
         private void UseMember(Method target)
         {

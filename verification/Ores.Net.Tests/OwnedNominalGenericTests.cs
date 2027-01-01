@@ -57,6 +57,7 @@ internal static class OwnedNominalGenericTests
         Lambdas();
         LambdaState();
         SharedMembers();
+        Methods();
         Aliases();
         if (Failures.Count != 0) throw new Exception(string.Join("\n---\n", Failures));
         Console.WriteLine("PASS .NET generic functions and classes, function values and lambdas");
@@ -195,6 +196,58 @@ internal static class OwnedNominalGenericTests
         // A lambda can leave out types that other arguments give.
         Has("fnc turn<T, U>(T value, (fnc(T) => U) change): U { return change(value); }" + Entry("return turn(20, |n| -> n > 3) ? turn(4, |n| -> n * 2) : 0;"),
             "turn_of_int_bool(", "turn_of_int_int(");
+    }
+
+    // Methods with type parameters of their own.
+    private static void Methods()
+    {
+        const string host = """
+            define class C as
+              let int n = 0;
+              pub fnc put<T>(T v): T { set self.n <- 1; return v; }
+              pub fnc via<T>(T v): T { return self.put(v); }
+              pub fnc get<T>(T v): T { return v; }
+              pub fnc get<T>(T v, int k): int { return k; }
+              pub fnc get(): int { return self.n; }
+              pub static fnc pick<T>(T v): T { return v; }
+              pub fnc alike<T: Eq>(T a, T b): bool { return a == b; }
+              fnc hidden<T>(T v): T { return v; }
+            end
+            define class G<T> as
+              let T v;
+              pub constructor(rebind T v) { self.v = take! v; }
+              pub fnc map<U>((fnc(T) => U) f): G<U> { return new G<U>(f(self.v)); }
+              pub fnc fold<U>(U start, (fnc(U, T) => U) f): U { return f(start, self.v); }
+              pub fnc after<U>(G<U> first, (fnc(U, T) => int) f): int { return f(first.v, first.same(self.v)); }
+              fnc same<U>(U u): U { return u; }
+            end
+
+            """;
+        const string some = "let mut C c = new C(); ";
+        Has(host + Entry(some + "return c.put(1) + c.via<int>(2) + c.get(3) + c.get(\"a\", 4) + c.get() + C.pick(5);"),
+            "partial class Class_C", "put_of_int(", "via_of_int(", "get_of_String(", "static long Call_pick_of_int(");
+        Has(host + Entry("val G<int> g = new G<int>(1); return g.map(|n| -> n > 0 ? \"a\" : \"b\").fold(1, |n, s| -> n + s.length);"), "map_of_String(", "fold_of_int(");
+        // A class may read the private members of its other instances.
+        Emit(host + Entry("val G<int> g = new G<int>(1); val G<String> s = new G<String>(\"ab\"); return g.after(s, |String a, int b| -> a.length + b);"));
+        Reject(host + Entry("val G<int> g = new G<int>(1); return g.v;"), "VISIBILITY");
+        // A function of the same name is another declaration.
+        Emit("fnc get<T>(T v): int { return 1; }\n" + host + Entry(some + "return c.get(1) + get(\"a\");"));
+        // It needs a writable object exactly when its body changes one.
+        Emit(host + "fnc f(C c): int { return c.get(1); }" + Entry("return f(new C());"));
+        Reject(host + "fnc f(C c): int { return c.put(1); }" + Entry("return f(new C());"), "BORROW");
+        Reject(host + "fnc f(C c): int { return c.via(1); }" + Entry("return f(new C());"), "BORROW");
+        Reject("define class H as let int n = 0; pub fnc x<T>(self)(T v): T { set self.n <- 1; return v; } end" + Entry("let mut H h = new H(); return h.x(1);"), "OWNERSHIP");
+        Reject(host + Entry(some + "return c.hidden(1);"), "VISIBILITY");
+        Reject(host + Entry(some + "return c.get(1, 2, 3);"), "CALL");
+        Reject(host + Entry("return C.put(1);"), "CALL");
+        Reject(host + Entry(some + "return c.get<int, int>(1);"), "TYPE");
+        Reject(host + Entry(some + "return c.get<String>(1).length;"), "TYPE");
+        Reject(host + Entry(some + "return c.alike(new C(), new C()) ? 1 : 0;"), "EQUALITY");
+        Reject("define class H as pub fnc x<T>(int v): int { return v; } end" + Entry("val H h = new H(); return h.x(1);"), "GENERIC");
+        Reject("define class H<T> as pub fnc x<T>(T v): T { return v; } end" + Entry("val H<int> h = new H<int>(); return 0;"), "GENERIC");
+        Reject("define interface I as x<T>(T v): T; end" + Entry("return 0;"), "GENERIC");
+        Reject("define class H as pub fnc x<T>(T v): T { return v; } pub fnc x(int v): int { return v; } end" + Entry("return 0;"), "OVERLOAD");
+        Reject("define class H as pub fnc x<T>(T v): T { return v; } pub fnc x<U>(U v): U { return v; } end" + Entry("return 0;"), "OVERLOAD");
     }
 
     private static void Aliases()
