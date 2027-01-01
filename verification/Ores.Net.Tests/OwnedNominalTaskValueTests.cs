@@ -65,7 +65,8 @@ internal static class OwnedNominalTaskValueTests
 
         // A variable that can change stays with its function, and so does a function value.
         Reject(Body("let int k = 1; val t = task { return k; }; return await t;"), "OWNERSHIP");
-        Reject("fnc f(): int { val g = || : int -> { let int k = 1; do task { set k <- 2; } return k; }; return g(); } " + Body("return f();"), "OWNERSHIP");
+        Reject(Body("let int k = 1; do task { set k <- 2; }; return k;"), "OWNERSHIP");
+        Reject("fnc f(): int { val g = || : int -> { let int k = 1; do task { set k <- 2; } return k; }; return g(); } " + Body("return f();"), "EFFECT", "E_EFFECT");
         Reject("fnc f(fnc() => int g): Future<int> { return task { return g(); }; } " + Body("return await f(|| : int -> 1);"), "FUNCTION");
         Reject(Body("let int k = 0; val g = || : int -> { set k <- k + 1; return k; }; val t = task { return k; }; return g();"), "CAPTURE");
 
