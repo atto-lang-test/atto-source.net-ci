@@ -332,8 +332,8 @@ public static partial class OresStructuredParser
             Binding? priorSelf = selfBinding;
             StringBuilder priorOutput = output;
             int priorCapture = taskCaptureScope, priorFloor = loopBreakFloor;
-            bool priorFinally = inFinally;
-            inFinally = false;
+            var priorCleanup = (inFinally, cleanupSuspends, statementEnd);
+            (inFinally, cleanupSuspends, statementEnd) = (false, true, -1);
             var priorStatement = (conditionalDepth, hoistedEffects, statementIndentation, statementStart);
             // The body runs later, so the loans around the lambda do not stop it from
             // waiting, and its waits do not end them. They still decide what it may use.
@@ -394,8 +394,9 @@ public static partial class OresStructuredParser
                     Expect("}");
                     result = method.Result == UnknownType ? Void : method.Result;
                     if (!returns && !result.Void) throw Error("RETURN", "the lambda can end without returning a value");
-                    code = "{\n" + (suspends && startsTasks && !ContainsFuture(result) && !frame.Objects.Any(kept => ContainsFuture(kept.Original.Type))
-                        ? "await using var __task_scope = SourceHttpEnvironment.OpenTaskScope();\n" : "") + output + "}";
+                    (string before, string after) = suspends && startsTasks && !ContainsFuture(result) && !frame.Objects.Any(kept => ContainsFuture(kept.Original.Type))
+                        ? OwnTasks("__task_scope") : ("", "");
+                    code = "{\n" + before + output + after + "}";
                 }
                 else
                 {
@@ -412,7 +413,7 @@ public static partial class OresStructuredParser
                 output = priorOutput;
                 taskCaptureScope = priorCapture;
                 loopBreakFloor = priorFloor;
-                inFinally = priorFinally;
+                (inFinally, cleanupSuspends, statementEnd) = priorCleanup;
                 (conditionalDepth, hoistedEffects, statementIndentation, statementStart) = priorStatement;
                 if (frame is not null) lambdas.Remove(frame);
                 hiddenLoans = priorHidden;

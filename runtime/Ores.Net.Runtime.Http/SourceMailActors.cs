@@ -122,7 +122,7 @@ internal sealed class SourceMailQuiescence
 /// one at a time. Guest code only ever runs on this actor's physical turns.</summary>
 public sealed class SourceMailActorRef
 {
-    internal const int DataCapacity = 512, MaximumLiveReceives = 64, MaximumRestarts = 3;
+    internal const int DataCapacity = 512, MaximumLiveReceives = 64, MaximumRestarts = 3, MaximumTasks = 128;
     private static readonly long RestartWindow = 10 * System.Diagnostics.Stopwatch.Frequency;
     private enum Token : byte { Start, Int, Bool, Object, Resume, Pump, Stop, Upgrade, Snapshot }
 
@@ -174,7 +174,8 @@ public sealed class SourceMailActorRef
     private bool _stopping, _stopPosted, _ended, _dropped;
     // The program was told to stop.
     private volatile bool _interrupted;
-    private CancellationTokenSource? _tearing;
+    // Turn-confined: unfinished tasks of its receives and hooks.
+    private int _tasks;
     // The code this actor runs, and how often it was switched. An upgrade that
     // waits holds new receives back until the suspended ones have finished.
     private SourceActorVersion? _version;
@@ -221,6 +222,26 @@ public sealed class SourceMailActorRef
 
     // The actor whose turn this carrier is running right now, if any.
     internal static SourceMailActorRef? Running => Frame.Active?.Owner;
+    internal static TaskScheduler? CurrentScheduler => Frame.Active;
+    internal CancellationToken Ending => _ending.Token;
+
+    /// <summary>Called for what leaves a block of guest code. True for a panic in
+    /// an actor, which ends the receive at once.</summary>
+    internal static bool NotePanic(Exception failure)
+    {
+        if (ActorRuntime.CurrentTurn is null || !SourceCleanup.IsPanic(failure)) return false;
+        if (Frame.Active is { } frame) frame.Panic ??= failure;
+        return true;
+    }
+    internal static bool Panicked => Frame.Active?.Panic is not null;
+
+    internal void AddTask()
+    {
+        if (_tasks == MaximumTasks) throw new InvalidOperationException("actor " + _name + " has more than " + MaximumTasks + " unfinished tasks");
+        ++_tasks;
+    }
+    internal void RemoveTask() => --_tasks;
+
     internal SocketReadinessReactor? OwnTimerReactor => _runtime.OwnTimerReactor(_actor);
     internal ActorContext FrameTurn => Frame.Active is { } frame && frame.Owner == this ? frame.Turn
         : throw new InvalidOperationException("Saved frame belongs to another actor turn");
@@ -644,7 +665,7 @@ public sealed class SourceMailActorRef
                 (Frame Scheduler, Task Task) resume;
                 lock (_gate)
                     if (!_resumes.Remove(BinaryPrimitives.ReadInt64LittleEndian(bytes[1..]), out resume)) return;
-                if (_holder is not null && _holder != resume.Scheduler) _heldResumes.Enqueue(resume);
+                if (_holder is not null && _holder.Held != resume.Task) _heldResumes.Enqueue(resume);
                 else Run(context, resume.Scheduler, resume.Task);
                 return;
             }
@@ -903,9 +924,10 @@ public sealed class SourceMailActorRef
     private void Begin(ActorContext context, Frame frame, Func<Task> body)
     {
         CancellationToken prior = SourceHttpEnvironment.TaskCancellation.Value;
+        SourceHttpEnvironment.TaskCancellation.Value = _ending.Token;
         // Only tear_down still begins after an interrupt, and it may wait.
-        SourceHttpEnvironment.TaskCancellation.Value = (_interrupted ? _tearing ??= new() : _ending).Token;
-        try { frame.Entry = new Task(() => frame.Body = _enter(body), CancellationToken.None, TaskCreationOptions.DenyChildAttach); }
+        Func<Task> entered = !_interrupted ? body : () => { new SourceCleanup().Enter(); return body(); };
+        try { frame.Entry = new Task(() => frame.Body = _enter(entered), CancellationToken.None, TaskCreationOptions.DenyChildAttach); }
         finally { SourceHttpEnvironment.TaskCancellation.Value = prior; }
         Run(context, frame, frame.Entry);
     }
@@ -915,6 +937,12 @@ public sealed class SourceMailActorRef
         if (_ended || frame.Retired) return;
         if (_holder == frame) _holder = null;
         frame.RunTurn(context, segment);
+        if (frame.Panic is { } panic)
+        {
+            if (frame.Completed is null) Fail(context, panic);
+            else FailHook(context, frame, panic);
+            return;
+        }
         Task outcome = frame.Body ?? frame.Entry;
         if (outcome.IsFaulted || outcome.IsCanceled)
         {
@@ -1028,6 +1056,7 @@ public sealed class SourceMailActorRef
         _live.Clear();
         _heldResumes.Clear();
         _holder = null;
+        _tasks = 0;
         if (_failures.Count > MaximumRestarts || _interrupted)
         {
             _failure = failure;
@@ -1108,9 +1137,10 @@ public sealed class SourceMailActorRef
     }
 
     // Called where generated code waits for output the source did not await.
-    internal static void HoldCurrentTurn()
+    internal static void HoldCurrentTurn(Task output, Action continuation)
     {
-        if (TaskScheduler.Current is Frame frame) frame.Hold();
+        if (Frame.Active is { } frame) frame.HoldUntil(output, continuation);
+        else output.GetAwaiter().UnsafeOnCompleted(continuation);
     }
 
     // A throw, a cancellation or another actor's failure appears after the
@@ -1140,6 +1170,19 @@ public sealed class SourceMailActorRef
         internal ActorContext Turn => context.Actor;
         internal bool Running => s_running == this;
         internal void Hold() { if (s_running == this) owner._holder = this; }
+
+        /// <summary>Set when something in this receive panicked.</summary>
+        internal Exception? Panic { get; set; }
+
+        /// <summary>The only segment that may run while this frame is the holder.</summary>
+        internal Task? Held { get; private set; }
+
+        internal void HoldUntil(Task output, Action continuation)
+        {
+            Hold();
+            var resume = Held = new Task(continuation);
+            output.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(() => resume.Start(this));
+        }
 
         internal void InTurn(ActorContext turn, Action<SourceMail> action)
         {

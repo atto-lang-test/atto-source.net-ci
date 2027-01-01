@@ -46,7 +46,7 @@ internal static class OwnedNominalTaskValueTests
         // A function that starts tasks ends them, unless it returns a Future.
         const string scope = "OpenTaskScope();";
         string later = Emit("fnc later(): Future<int> { return task { return 1; }; } " + Body("return await later();"));
-        Require(later.Split("__task_scope").Length == 2, "the caller of a function that returns a task owns the task");
+        Require(later.Split("var __task_scope").Length == 2, "the caller of a function that returns a task owns the task");
         Require(!Emit("susp fnc later(): Future<int> { return task { return 1; }; } pub fnc main(): int { return 0; }")
             .Contains("__task_scope", StringComparison.Ordinal), "a returned task outlives its function");
         Require(Emit(Body("val ch = Channel<int>.bounded(1); val r = nb readch ch; return 0;")).Contains(scope, StringComparison.Ordinal),

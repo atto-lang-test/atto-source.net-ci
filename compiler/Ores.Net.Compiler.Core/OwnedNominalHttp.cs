@@ -745,13 +745,14 @@ public static partial class OresStructuredParser
         private Value AwaitValue(Value future)
         {
             if (inStateGuard) throw Error("STATE", "state guard may not suspend");
+            RequireWaitingCleanup();
             if (!method!.Suspend || !future.Type.Future)
                 throw Error("EFFECT", "await requires a suspending callable and typed Future");
             NominalType result = future.Type.Argument!;
             RetireReadLoansForAwait(future);
             if (future.Type.Name == "TaskFuture")
             {
-                if (method.ActorKey is not null || HasActiveLocalLoans || HasCallLoans)
+                if (method.ActorKey is not null && !InMailActor || HasActiveLocalLoans || HasCallLoans)
                 {
                     borrowObserver?.Suspend(Current.Offset);
                     throw Error("TASK", "task join requires a root task scope without active loans");
@@ -810,6 +811,7 @@ public static partial class OresStructuredParser
 
         private bool TryStatement(int indentation)
         {
+            int start = output.Length;
             if (method!.Constructor) RequireCompleteConstructor();
             Expect("{");
             Dictionary<Binding, BindingLiveness> before = LiveBindings();
@@ -830,43 +832,15 @@ public static partial class OresStructuredParser
             Dictionary<Binding, BindingLiveness> afterSuccess = LiveBindings();
             Line(indentation, "}");
             var reportHandler = borrowObserver?.TryCatch();
+            bool caught = Current.Text == "catch";
             bool catchReturns;
             try { catchReturns = CatchClauses(indentation, before); }
             finally { exceptionalFlows.Remove(interrupted); }
             if (catchReturns) Restore(afterSuccess);
             else if (!successReturns) Join(afterSuccess, LiveBindings());
             borrowObserver?.TryEnd(reportHandler);
-            bool leaves = Take("finally") && FinallyBlock(indentation, interrupted);
-            return successReturns && catchReturns || leaves;
-        }
-
-        // Runs once on every way out of the `try` and its clauses, after the value of a
-        // `return` is known.
-        private bool FinallyBlock(int indentation, Dictionary<Binding, BindingLiveness> interrupted)
-        {
-            borrowObserver?.Unavailable("finally requires a graph of every exit");
-            // A panic in an actor must skip it: atto-spec language/defer-recover-unwind-v1.md.
-            if (HasActors) throw Error("FINALLY", "finally is not supported in a program with actors yet");
-            Dictionary<Binding, BindingLiveness> normal = LiveBindings();
-            Restore(interrupted);
-            Expect("{");
-            Line(indentation, "finally");
-            Line(indentation, "{");
-            scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
-            (int priorFloor, bool priorFinally) = (loopBreakFloor, inFinally);
-            (loopBreakFloor, inFinally) = (loops.Count, true);
-            bool leaves = Statements(indentation + 1, "}");
-            (loopBreakFloor, inFinally) = (priorFloor, priorFinally);
-            Expect("}");
-            LeaveScope();
-            Line(indentation, "}");
-            // What the block moved or assigned also holds where the code goes on.
-            Dictionary<Binding, BindingLiveness> after = LiveBindings();
-            Restore(normal.ToDictionary(pair => pair.Key, pair =>
-                !interrupted.TryGetValue(pair.Key, out BindingLiveness entry) || !after.TryGetValue(pair.Key, out BindingLiveness end) ||
-                entry.Live == end.Live && entry.TakenByLambda == end.TakenByLambda && entry.MovedProjections.Length == end.MovedProjections.Length
-                    ? pair.Value : end.Live && !entry.Live ? end : pair.Value.Join(end)));
-            return leaves;
+            bool left = successReturns && (catchReturns || !caught);
+            return Take("finally") && FinallyBlock(indentation, start, caught, left, interrupted) || left;
         }
     }
 }
