@@ -176,7 +176,9 @@ public static partial class OresStructuredParser
 
         private void ReadTupleDestructure(int indentation)
         {
-            Expect("val"); Expect("(");
+            bool mutable = Take("let");
+            if (!mutable && !Take("const")) Expect("val");
+            Expect("(");
             var names = new List<string> { Name() };
             while (Take(",")) names.Add(Name());
             Expect(")"); Expect("=");
@@ -200,7 +202,7 @@ public static partial class OresStructuredParser
             Line(indentation, $"var {product} = {tuple.Code};");
             for (int at = 0; at < names.Count; at++)
             {
-                Binding slot = Bind(names[at], tuple.Type.Argument!, owner: false, mutable: false);
+                Binding slot = Bind(names[at], tuple.Type.Argument!, owner: false, mutable: mutable);
                 Line(indentation, $"{TypeCode(slot.Type)} {slot.Code} = {product}.Get({at}L);");
             }
         }

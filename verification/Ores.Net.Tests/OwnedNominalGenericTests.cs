@@ -55,6 +55,7 @@ internal static class OwnedNominalGenericTests
         GenericFunctions();
         FunctionValues();
         Lambdas();
+        Aliases();
         if (Failures.Count != 0) throw new Exception(string.Join("\n---\n", Failures));
         Console.WriteLine("PASS .NET generic functions and classes, function values and lambdas");
     }
@@ -137,5 +138,35 @@ internal static class OwnedNominalGenericTests
         Reject(Functions + Entry("val Array<int> a = [1]; return apply(|x| -> x + a.size, 2);"), "CAPTURE");
         Reject("define class C as let int n = 1; pub make(): (fnc() => int) { return || -> self.n; } end" + Entry("return 0;"), "RECEIVER");
         Reject(Functions + Entry("return apply(|int x| -> x > 1, 2);"), "TYPE");
+        Emit("fnc first(fnc(int, int) => (int, int) f): int { val (a, b) = f(1, 2); return a; }" + Entry("return first(|int a, int b| : (int, int) -> (b, a));"));
+        // `(a, b)` is a tuple, and a tuple can be taken apart into fixed or changing names.
+        Has(Entry("let (a, b) = (1, 2 * 3); a = a + b; val t = (true, false, true); return t[0] ? a : b;"), "new GuestTuple3<bool>(true, false, true)");
+        Reject(Entry("val (a, b) = (1, 2); a = 3; return a;"), "OWNERSHIP");
+        Reject(Entry("val (a, b) = (1, true); return a;"), "TYPE");
+        Reject(Entry("val (a, b) = (1, 2, 3); return a;"), "TYPE");
+    }
+
+    private static void Aliases()
+    {
+        const string names = """
+            type Change = fnc(Number) => int;
+            type Number = int;
+            define type Place as Point;
+            type Row = Array<Number>;
+            fnc inc(int x): int { return x + 1; }
+            fnc keep(Change f): fnc(int) => int { return f; }
+            fnc hold<T>(T value): T { return value; }
+            fnc first(Row row): Number { return row[0]; }
+            define class Point as pub val Number x = 3; end
+            """;
+        Emit(names + Entry("val Change f = keep(inc); val fnc(int) => int g = f; val Point p = new Place(); val Row r = [4]; return g(hold<Number>(1)) + p.x + first(r);"));
+        Reject(names + Entry("val Change f = |int x| -> x > 1; return 0;"), "TYPE");
+        Reject("type A = B; type B = A;" + Entry("return 0;"), "TYPE");
+        Reject("type A = Array<A>;" + Entry("return 0;"), "TYPE");
+        Reject("type A = int; type A = bool;" + Entry("return 0;"), "DUPLICATE");
+        Reject("type A = int; define class A as pub val int x = 1; end" + Entry("return 0;"), "DUPLICATE");
+        Reject("type int = bool;" + Entry("return 0;"), "NAME");
+        Reject("type A = int where self > 0;" + Entry("return 0;"), "SYNTAX");
+        Reject("type A = Missing;" + Entry("return 0;"), "TYPE");
     }
 }
