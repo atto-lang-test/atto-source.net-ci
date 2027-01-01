@@ -67,10 +67,10 @@ for case in \
   float-result-in-int-return:E_RETURN_TYPE \
   float-result-as-int-arg:E_RETURN_TYPE \
   unsupported-float-addition:E_RETURN_TYPE \
-  result-unsupported:E_LEX \
-  int-parse-unsupported:E_NAME \
-  question-unsupported:E_LEX \
-  trap-unsupported:E_NAME; do
+  result-unsupported:E_UNSUPPORTED_RESULT_EFFECTS \
+  int-parse-unsupported:E_UNSUPPORTED_RESULT_EFFECTS \
+  question-unsupported:E_UNSUPPORTED_RESULT_EFFECTS \
+  trap-unsupported:E_UNSUPPORTED_RESULT_EFFECTS; do
   name="$(echo "$case" | cut -d: -f1)"
   diagnostic="$(echo "$case" | cut -d: -f2)"
   rm -f artifacts/Rejected.dll
@@ -541,3 +541,8 @@ echo ATTO_DIRECT_CIL_NAMED_CALL_GUEST_PASS
     test ! -e "$work/$id.dll"
   done
 )
+
+# Unsupported Map/Entry, Record and Result sources name the missing feature;
+# comments and strings that mention them do not.
+bash scripts/test-map-entry-admission.sh
+bash scripts/test-result-error-admission.sh
