@@ -15,8 +15,10 @@ internal static class SqliteLibraryV1
         if (!OperatingSystem.IsWindows()) return;
         NativeLibrary.SetDllImportResolver(typeof(SqliteLibraryV1).Assembly, static (name, _, _) => {
             if (name != "sqlite3") return IntPtr.Zero; // the default search
-            return NativeLibrary.TryLoad(Path.Combine(AppContext.BaseDirectory, "sqlite3.dll"), out var deployed)
-                ? deployed : NativeLibrary.Load(Path.Combine(Environment.SystemDirectory, "winsqlite3.dll"));
+            // A deployed file that does not load is an error, not a reason to use another version.
+            string deployed = Path.Combine(AppContext.BaseDirectory, "sqlite3.dll");
+            return NativeLibrary.Load(File.Exists(deployed)
+                ? deployed : Path.Combine(Environment.SystemDirectory, "winsqlite3.dll"));
         });
     }
 
