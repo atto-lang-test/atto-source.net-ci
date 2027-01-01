@@ -53,7 +53,7 @@ internal sealed partial class GuestOption<T>
     /// <summary>The value, left in place; only copyable values are read this way.</summary>
     internal GuestOption<T> Copy() => new(present, value);
     internal T Peek() => present ? value : throw new InvalidOperationException("None");
-    internal T UnwrapOr(T fallback) => present ? Unwrap() : fallback;
+    internal T UnwrapOr(T fallback) => present ? value : fallback;
     internal T Unwrap()
     {
         if (!present) throw new InvalidOperationException("None");

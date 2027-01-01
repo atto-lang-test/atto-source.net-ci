@@ -7,6 +7,7 @@
     <DefineConstants>$(DefineConstants);ENSEMBLE_SEQUENCE_BOUNDARY_HOST_TEST</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <None Update="js-trace-corpus-v1.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../tests/fixtures/actor-protocol-typestate-v1/*.atto"
           Link="actor-protocol-typestate-v1/%(Filename)%(Extension)"
           CopyToOutputDirectory="PreserveNewest" />
@@ -64,6 +65,9 @@
           Link="contracts/durable-m0/v1/manifest-v1.sha256"
           CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../contracts/v1/source-i64/portable-i64.v1.json" Link="portable-i64.v1.json"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="fixtures/execution-context-callbacks/v1/callback_sync_resolve.ores"
+          Link="fixtures/execution-context-callbacks/v1/callback_sync_resolve.ores"
           CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../contracts/v1/strict-named-integer-arithmetic-v1.json"
           Link="strict-named-integer-arithmetic-v1.json"

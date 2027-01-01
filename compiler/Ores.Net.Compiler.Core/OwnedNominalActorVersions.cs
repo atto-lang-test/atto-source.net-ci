@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Ores.Net.Runtime;
+using Ores.Net.Runtime.Http;
 
 namespace Ores.Net.Compiler;
 
@@ -303,6 +305,15 @@ public static partial class OresStructuredParser
         private string Definition(NominalType type, int nested = 0)
         {
             if (nested > MaxDepth) throw Error("LIMIT", "type definition nesting");
+            string text = DefinitionText(type, nested);
+            // The innermost types are written first, so this stops layers that
+            // name each other twice before they double many times.
+            return text.Length <= MaximumDefinition ? text : throw Error("LIMIT", "type definition length");
+        }
+
+        private const int MaximumDefinition = 65_536;
+        private string DefinitionText(NominalType type, int nested)
+        {
             string Inner(NominalType inner) => Definition(inner, nested + 1);
             if (type.Enum)
             {
@@ -316,11 +327,16 @@ public static partial class OresStructuredParser
                 return "ActorRef<" + QualifiedName(key, localActors.TryGetValue(key, out LocalActor? actor) ? actor.Unit : "") + ">";
             }
             if (type.Argument is { } argument)
-                return type.Name + "<" + Inner(argument) + (type.Error is { } error ? "," + Inner(error) : "") + ">";
+                return type.Name + (type.Tuple ? type.Arity.ToString(CultureInfo.InvariantCulture) : "") + "<" + Inner(argument) + (type.Error is { } error ? "," + Inner(error) : "") + ">";
+            // An interface value cannot be in a message or in state, so what implements it is not compared.
             return classes.TryGetValue(type.Name, out Class? owner)
                 ? $"class {QualifiedName(owner.Name, owner.Unit)}{{" + string.Concat(owner.Fields.Select(field => field.Name + ":" + Inner(field.Type) + ";")) + "}"
                 : type.Name;
         }
+
+        /// <summary>What the runtime will compare, for a check before the program runs.</summary>
+        internal IReadOnlyList<SourceActorContract> ActorContracts => [.. actorContracts.Values];
+        private readonly Dictionary<string, SourceActorContract> actorContracts = new(StringComparer.Ordinal);
 
         private static string VersionIdentifier(string key) => "Version_" + key;
 
@@ -340,6 +356,14 @@ public static partial class OresStructuredParser
                 $"new([{string.Join(", ", block.Header.Select(field => FieldCode(field, false)))}], {block.Identifier})")) + "]";
             string?[] messages = actor.Contracts.Keys.Select(MessageCode).ToArray();
             Parameter[] initial = (actor.Init?.Parameters ?? []).ToArray();
+            SourceActorField Described(Field field, bool starts) => new(field.Name, Definition(field.Type), starts);
+            IReadOnlyList<SourceActorField>[] Headers(bool reverse) => blocks.Where(block => block.Reverse == reverse)
+                .Select(block => (IReadOnlyList<SourceActorField>)block.Header.Select(field => Described(field, false)).ToArray()).ToArray();
+            actorContracts[actor.Key] = new(QualifiedName(actor.Key, actor.Unit), Enum.Parse<ActorKind>(kind[(kind.IndexOf('.') + 1)..]), actor.Serial,
+                initial.Select(formal => Definition(formal.Type)).ToArray(),
+                messages.Contains(null) ? null : actor.Contracts.Keys.Select(type => Definition(type)).ToArray(),
+                (actor.State?.Fields ?? []).Select(field => Described(field, LiteralField(field) && !replaced.Contains(field.Name))).ToArray(),
+                Headers(reverse: false), Headers(reverse: true));
             Line(1, $"internal static readonly SourceActorVersion {VersionIdentifier(actor.Key)} = new(\"{QualifiedName(actor.Key, actor.Unit)}\", {kind},");
             Line(2, $"{(actor.Serial ? "true" : "false")}, [{string.Join(", ", initial.Select(formal => $"\"{Definition(formal.Type)}\""))}],");
             Line(2, messages.Contains(null) ? "null," : $"[{string.Join(", ", messages)}],");
