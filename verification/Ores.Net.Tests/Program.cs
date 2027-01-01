@@ -10,6 +10,12 @@ if (args is ["--finite-ontology-host-v1"])
     Console.WriteLine("NET_FINITE_ONTOLOGY_FOCUSED_HOST_PASS");
     return;
 }
+if (args.Length == 1 && args[0] == "--dotnet-host-import")
+{
+    DotnetHostImportTests.Run();
+    Console.WriteLine("NET_DOTNET_HOST_IMPORT_PASS");
+    return;
+}
 
 if (args.Length == 2 && args[0] == "--electrical-dimensions-cil")
 {
