@@ -158,7 +158,7 @@ internal static class OwnedNominalCallSiteOwnershipTests
         // `mut` can be lent, so no implementation may keep it.
         Emit(Sink("mut Item", reads, "borrow! item"));
         Emit(Sink("mut Item", reads, "take! item"));
-        Reject(Sink("mut Item", keeps, "take! item"), "TYPE");
+        Reject(Sink("mut Item", keeps, "take! item"), "TYPE", "keeps parameter item, but the interface lets a caller lend it");
         // Bodies are read once before the check that every class has every method.
         Reject("""
             define class Item as pub let int x; end

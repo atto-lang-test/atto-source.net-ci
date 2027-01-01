@@ -1230,7 +1230,9 @@ public static partial class OresStructuredParser
                     if (!owner.Methods.TryGetValue(required.Name, out List<Method>? candidates) ||
                         !candidates.Any(candidate => candidate.Public && !candidate.Static && candidate.FieldLoan is null &&
                             Conforms(candidate, required)))
-                        throw Error("TYPE", "missing conforming interface method " + required.Name);
+                        throw Error("TYPE", KeptButLent(candidates, required) is { } kept
+                            ? $"{owner.Name}.{required.Name} keeps parameter {kept}, but the interface lets a caller lend it; declare it rebind in the interface"
+                            : "missing conforming interface method " + required.Name);
                 }
             }
         }

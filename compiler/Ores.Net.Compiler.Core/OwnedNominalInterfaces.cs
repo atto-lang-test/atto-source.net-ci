@@ -139,6 +139,16 @@ public static partial class OresStructuredParser
             candidate.Parameters.Count == required.Parameters.Count &&
             candidate.Parameters.Zip(required.Parameters).All(pair => pair.First.Implements(pair.Second));
 
+        // The formal that is the only reason why a method does not implement `required`.
+        private static string? KeptButLent(IEnumerable<Method>? candidates, Method required) => (candidates ?? [])
+            .Where(candidate => candidate.Public && !candidate.Static && Conforms(candidate with
+            {
+                Parameters = [.. candidate.Parameters.Zip(required.Parameters, (own, asked) =>
+                    own.Transfer is not null && asked.Transfer is not null ? own with { Mode = asked.Mode } : own)],
+            }, required) && candidate.Parameters.Count == required.Parameters.Count)
+            .SelectMany(candidate => candidate.Parameters.Zip(required.Parameters))
+            .Where(pair => !pair.First.Implements(pair.Second)).Select(pair => pair.First.Name).FirstOrDefault();
+
         private void ValidateInterface(Class owner)
         {
             foreach (NominalType parent in owner.Interfaces)
