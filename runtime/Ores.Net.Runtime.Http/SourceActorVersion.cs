@@ -42,6 +42,11 @@ public sealed record SourceActorVersion(string Name, ActorKind Kind, bool Serial
     IReadOnlyList<SourceActorMigration> UpgradesFrom, IReadOnlyList<SourceActorMigration> DowngradesTo,
     Func<string, Func<SourceLocalActorContext, Task<SourceMailActorBehavior>>>? Create = null)
 {
+    /// <summary>The names of the <c>init</c> parameters, for an operator.</summary>
+    public IReadOnlyList<string>? InitialNames { get; init; }
+    /// <summary><c>customer:String,count:int</c>, or <c>none</c>. A rollout can use an <c>int</c> or a <c>String</c>.</summary>
+    internal string InitialText => InitialNames is null ? "" : Initial.Count == 0 ? "none" :
+        string.Join(',', InitialNames.Zip(Initial, (name, type) => $"{name}:{(type is "int" or "String" ? type : "other")}"));
     /// <summary>Null unless a canary watches this version, so that other receives count nothing.</summary>
     internal volatile SourceActorTally? Tally;
 

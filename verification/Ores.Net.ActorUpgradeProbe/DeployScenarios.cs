@@ -128,9 +128,12 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
         var before = await Inspect(cohort);
         string epoch = Option("epoch") ?? before["epoch"];
         var (space, sequence) = await Issue(cohort);
+        // The position of an argument that is given by name.
+        string Key(string name) => "argument:" + (char.IsAsciiDigit(name[0]) ? name : (Array.FindIndex(before["arguments"].Split(','),
+            argument => argument.StartsWith(name + ":", StringComparison.Ordinal)) + 1).ToString());
         object[] request = verb switch
         {
-            "stage" => [space, sequence, epoch, Option("sha256")!, Option("image")!, .. Option("key-argument") is { } argument ? new[] { "argument:" + argument } : []],
+            "stage" => [space, sequence, epoch, Option("sha256")!, Option("image")!, .. Option("key-argument") is { } argument ? new[] { Key(argument) } : []],
             "traffic" => [space, sequence, epoch, Bps(Option("percent")!)],
             "rollback" when before.GetValueOrDefault("canary") == "running" => [space, sequence],
             "rollback" => [space, sequence, epoch, "0"],
@@ -222,7 +225,10 @@ internal static class DeployScenarios
         ("the actors of a customer move together", "shop", 30000, async app =>
         {
             string version = app.Digests("shop-v2");
-            foreach (string cohort in new[] { "Cart", "Account" }) await StageByKey(app, 0, "shop-v2", cohort, "1");
+            Same((await app.Inspect("Cart"))["arguments"] + " " + (await app.Inspect("Account"))["arguments"],
+                "customer:String,number:int customer:int", "what starts an actor");
+            await StageByKey(app, 0, "shop-v2", "Cart", "customer");
+            await StageByKey(app, 0, "shop-v2", "Account", "1");
             Same(Show(await app.Inspect("Cart"), "key"), "argument:1", "key");
             int last = Between(version);
             foreach (int share in new[] { 1, 2000, 5000, 8000, 10000, 0, last })

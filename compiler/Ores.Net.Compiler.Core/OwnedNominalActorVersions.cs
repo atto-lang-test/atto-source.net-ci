@@ -378,16 +378,17 @@ public static partial class OresStructuredParser
             Line(3, $"return {behavior};");
             Line(2, "},");
             Line(2, $"{FactoryIdentifier(actor.Key)}({string.Join(", ", initial.Select(_ => "default!"))}),");
-            Line(2, $"{Blocks(reverse: false)}, {Blocks(reverse: true)}{(CanStartElsewhere(actor) ? "," : ");")}");
+            string end = $") {{ InitialNames = [{string.Join(", ", initial.Select(formal => $"\"{formal.Name}\""))}] }};";
+            Line(2, $"{Blocks(reverse: false)}, {Blocks(reverse: true)}{(CanStartElsewhere(actor) ? "," : end)}");
             if (!CanStartElsewhere(actor)) return;
-            if (initial.Length == 0) Line(2, $"static _ => {FactoryIdentifier(actor.Key)}());");
+            if (initial.Length == 0) Line(2, $"static _ => {FactoryIdentifier(actor.Key)}(){end}");
             else
             {
                 Line(2, "static text =>");
                 Line(2, "{");
                 Line(3, "ReadOnlySpan<char> cells = text;");
                 Line(3, $"return {FactoryIdentifier(actor.Key)}({string.Join(", ", initial.Select(formal => ReadCell(formal.Type)))});");
-                Line(2, "});");
+                Line(2, "}" + end);
             }
         }
 
