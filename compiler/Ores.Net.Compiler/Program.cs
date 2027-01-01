@@ -120,6 +120,26 @@ if (args.Length > 0 && args[0] == "compile-coverage-v1")
     }
 }
 
+// Text Lambda: one public invoke(String): String, run by the worker host.
+if (args.Length > 0 && args[0] is "check-lambda" or "compile-lambda")
+{
+    try
+    {
+        bool emit = args[0] == "compile-lambda";
+        if (args.Length != (emit ? 4 : 2) || (emit && (args[2] != "--out" || Path.GetFileName(args[3]) != "OresGenerated.dll")))
+            throw new ArgumentException("usage: oresnet check-lambda input.atto | compile-lambda input.atto --out path/OresGenerated.dll");
+        var lambda = OresLambdaTextParser.Parse(ReadBoundedSource(args[1]));
+        if (emit) LambdaTextCilEmitter.EmitLibrary(lambda, args[3]);
+        Console.WriteLine(emit ? $"Emitted Lambda CIL: {Path.GetFullPath(args[3])}" : "Atto text Lambda syntax: OK");
+        return 0;
+    }
+    catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+    {
+        Console.Error.WriteLine("oresnet: " + ex.Message);
+        return 1;
+    }
+}
+
 // Canonical compiler-checked declaration projection; no guest execution.
 if (args.Length > 0 && args[0] == "--index-cfg-v1")
 {
@@ -344,6 +364,7 @@ if ((deferredStdoutGranted && (mathI64Granted || explicitLanguageVersion.HasValu
      !validCriticalTaskCheck && !validCriticalTaskCompile && !validIteratorCheck && !validIteratorCompile && !validUdpCheck && !validUdpCompile && !validActorPipePlan && !validDurableCounter && !validEmitActorAwait && !validEmitActorSource && !validEmitHttpActors && !validEmitOwnedNominal && !validExternalReceive && !validCounterMain && !validEmitSource && !validActorUpgradeCheck && !moduleCommand))
 {
     Console.Error.WriteLine("       oresnet compile-class-scalar-v1 input.atto --out path/OresGenerated.dll");
+    Console.Error.WriteLine("       oresnet check-lambda input.atto | oresnet compile-lambda input.atto --out path/OresGenerated.dll");
     Console.Error.WriteLine("       oresnet emit-http-actors-csharp input.atto --out path/HttpActors.g.cs");
     Console.Error.WriteLine("       oresnet emit-owned-nominal-csharp input.atto --out path/NominalProgram.g.cs");
     Console.Error.WriteLine("       oresnet check-owned-nominal-modules input.atto --root ROOT");
