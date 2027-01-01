@@ -21,6 +21,11 @@ try
 {
     return Run(options) ? 0 : 1;
 }
+catch (FormatException error) // a message that the actor does not take
+{
+    Console.Error.WriteLine(error.Message + "\n" + Options.Usage);
+    return 2;
+}
 catch (Exception error) when (error is not OutOfMemoryException)
 {
     Console.Error.WriteLine("REFUSED: " + error.Message);
@@ -36,16 +41,16 @@ static bool Run(Options options)
         (string library, string sha256) = Build(options, folder.FullName);
         using var host = new TenantVMHost(options.Core, 1, 1);
         using TenantGuest guest = host.LoadGuest(library, sha256, GuestTrust.Reviewed);
+        using ActorTypes? types = ReadTypes(host, folder.FullName, sha256);
         using TenantVM vm = host.Open("run", guest, options.Deadline);
         using TenantActor actor = vm.Spawn(options.Kind);
+        byte[][] messages = [.. options.Messages.Select(text => Message(types, options.Kind, text))];
         bool answered = true;
-        foreach (byte[] message in options.Messages)
+        foreach (byte[] message in messages)
         {
             TenantTurn turn = actor.CallAsync(message).GetAwaiter().GetResult();
             answered &= turn.Status == TenantVMStatus.Ok;
-            Console.WriteLine(turn.Status != TenantVMStatus.Ok ? turn.Status.ToString()
-                : turn.Reply.Length == 8 ? BinaryPrimitives.ReadInt64LittleEndian(turn.Reply).ToString(CultureInfo.InvariantCulture)
-                : turn.Reply.Length + " bytes");
+            Console.WriteLine(Describe(types, options.Kind, turn));
         }
         vm.BeginShutdown();
         TenantVMEnd end = vm.WaitClosed();
@@ -56,6 +61,43 @@ static bool Run(Options options)
     {
         folder.Delete(recursive: true);
     }
+}
+
+// Null if the actors take plain integers.
+static ActorTypes? ReadTypes(TenantVMHost host, string folder, string sha256)
+{
+    string path = Path.Combine(folder, "actors.json");
+    if (!File.Exists(path)) return null;
+    try { return host.ReadActorTypes(File.ReadAllText(path), sha256); }
+    catch (ValueRefusedException error) { throw new InvalidDataException("actors.json: " + error.Message, error); }
+}
+
+static byte[] Message(ActorTypes? types, int kind, string text)
+{
+    if (text == "empty") return [];
+    if (text.StartsWith("bytes:", StringComparison.Ordinal)
+        && ushort.TryParse(text.AsSpan(6), NumberStyles.None, CultureInfo.InvariantCulture, out ushort length)) return new byte[length];
+    if (types is not null)
+    {
+        try { return text.StartsWith("init:", StringComparison.Ordinal) ? types.Arguments(kind, text[5..]) : types.Message(kind, text); }
+        catch (ValueRefusedException error) { throw new FormatException($"not a message: {text}\n{error.Message}", error); }
+    }
+    if (!long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long value))
+        throw new FormatException("not a message: " + text);
+    byte[] message = new byte[8];
+    BinaryPrimitives.WriteInt64LittleEndian(message, value);
+    return message;
+}
+
+static string Describe(ActorTypes? types, int kind, TenantTurn turn)
+{
+    if (turn.Status != TenantVMStatus.Ok) return turn.Status.ToString();
+    if (types is null)
+        return turn.Reply.Length == 8 ? BinaryPrimitives.ReadInt64LittleEndian(turn.Reply).ToString(CultureInfo.InvariantCulture)
+            : turn.Reply.Length + " bytes";
+    if (turn.Reply.Length == 0) return "empty";
+    try { return types.Reply(kind, turn.Reply); }
+    catch (ValueRefusedException error) { return $"{turn.Reply.Length} bytes: {error.Message}"; }
 }
 
 // Builds the guest and returns its library and SHA-256.
@@ -88,7 +130,8 @@ internal sealed class Options
         Compiles FILE.atto, starts one of its actors in a tenant VM and sends it the messages in order. Prints one line for
         each answer and then how the tenant ended. Only for code that you have reviewed: untrusted tenants are not allowed yet.
 
-          MESSAGE             an integer, or empty, or bytes:N for N zero bytes
+          MESSAGE             an integer, or empty, or bytes:N for N zero bytes. JSON if the actor takes typed messages, and
+                              init:[...] for the actor's arguments, which come first
           --core FILE         libtenantvm, built from tools/tenant-vm in atto-source.llvm (required)
           --kind N            which actor, in source order from 0 (0); the program's main comes after its actors
           --deadline-ms N     CPU time for one message (1000)
@@ -102,7 +145,7 @@ internal sealed class Options
     public string LowerGuest { get; private set; } = "atto-lower-guest";
     public int Kind { get; private set; }
     public TimeSpan Deadline { get; private set; } = TimeSpan.FromSeconds(1);
-    public List<byte[]> Messages { get; } = [];
+    public List<string> Messages { get; } = [];
     public string[] LowerOptions { get; private set; } = [];
 
     public static Options Read(string[] args)
@@ -119,7 +162,7 @@ internal sealed class Options
             if (!argument.StartsWith("--", StringComparison.Ordinal))
             {
                 if (options.File.Length == 0) options.File = argument;
-                else options.Messages.Add(Message(argument));
+                else options.Messages.Add(argument);
                 continue;
             }
             if (++i == args.Length) throw new FormatException(argument + " needs a value");
@@ -141,16 +184,4 @@ internal sealed class Options
     private static int Number(string name, string value) =>
         int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int number) ? number
         : throw new FormatException($"bad number for {name}: {value}");
-
-    private static byte[] Message(string text)
-    {
-        if (text == "empty") return [];
-        if (text.StartsWith("bytes:", StringComparison.Ordinal)
-            && ushort.TryParse(text.AsSpan(6), NumberStyles.None, CultureInfo.InvariantCulture, out ushort length)) return new byte[length];
-        if (!long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long value))
-            throw new FormatException("not a message: " + text);
-        byte[] message = new byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(message, value);
-        return message;
-    }
 }

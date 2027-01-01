@@ -26,10 +26,10 @@ public sealed class TenantVMException(string action, TenantVMStatus status)
     public TenantVMStatus Status { get; } = status;
 }
 
-/// <summary>The C API of libtenantvm, version 3. None of the calls suppress the GC transition, because most can block.</summary>
+/// <summary>The C API of libtenantvm, version 4. None of the calls suppress the GC transition, because most can block.</summary>
 internal static partial class TenantVMCore
 {
-    private const uint RequiredApiVersion = 3;
+    private const uint RequiredApiVersion = 4;
     private const string Library = "tenantvm";
     private static readonly Lock Gate = new();
     private static string? _path;
@@ -105,6 +105,17 @@ internal static partial class TenantVMCore
     internal static unsafe partial uint QueueTake(nint queue, TurnEnd* ends, uint capacity);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_turn_end_free")]
     internal static unsafe partial void TurnEndFree(TurnEnd* end);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_types_read", StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial int TypesRead(byte* actorsJson, ulong actorsJsonLength, string sha256, out nint types,
+        byte* output, ulong outputCapacity, out ulong outputLength);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_types_free")]
+    internal static partial void TypesFree(nint types);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_to_frame", StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial int ToFrame(ActorTypes.TypesHandle types, uint kind, string? type, byte* json, ulong jsonLength,
+        byte* output, ulong outputCapacity, out ulong outputLength);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_from_frame")]
+    internal static unsafe partial int FromFrame(ActorTypes.TypesHandle types, uint kind, byte* frame, ulong frameLength,
+        byte* output, ulong outputCapacity, out ulong outputLength);
 
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TurnEnd

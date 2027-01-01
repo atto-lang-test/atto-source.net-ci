@@ -26,5 +26,12 @@ own process, sends it the messages and prints the answers. It needs `atto-lower-
 dotnet run -c Release --project tools/Atto.Net.TenantRun -- --core core/libtenantvm.so counter.atto 5 7 -2
 ```
 
+If the actor takes typed messages, they are JSON, and `init:` comes before the actor's arguments. These guests need
+`atto-nominal-wasm` from `atto-source.rs`. `AttoSuite.cs` runs their `typed-cases.tsv` too:
+
+```sh
+atto-tenant-run --core core/libtenantvm.so shop.atto 'init:[10]' '{"item":"tea","count":2}' -- --typed-compiler atto-nominal-wasm
+```
+
 Passing does not admit untrusted tenants to this backend. That also needs the Spectre tests and an outside
 security review.
