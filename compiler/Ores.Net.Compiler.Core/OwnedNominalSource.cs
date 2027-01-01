@@ -1406,6 +1406,15 @@ public static partial class OresStructuredParser
                     Line(2, $"{i}L => slot{i},");
                 Line(2, "_ => throw new IndexOutOfRangeException(\"tuple index out of bounds\")");
                 Line(1, "};");
+                if (SavesActorFrames)
+                {
+                    Line(1, "internal void Write(StringBuilder cells, Action<StringBuilder, T> write)");
+                    Line(1, "{");
+                    for (int i = 0; i < arity; i++) Line(2, $"write(cells, slot{i});");
+                    Line(1, "}");
+                    Line(1, $"internal static {name}<T> Read(ref ReadOnlySpan<char> cells, GuestCellReader<T> read) =>");
+                    Line(2, $"new({string.Join(", ", Enumerable.Repeat("read(ref cells)", arity))});");
+                }
                 Line(0, "}");
             }
         }

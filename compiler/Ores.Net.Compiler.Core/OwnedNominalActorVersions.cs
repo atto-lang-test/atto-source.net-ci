@@ -316,7 +316,7 @@ public static partial class OresStructuredParser
                 return "ActorRef<" + QualifiedName(key, localActors.TryGetValue(key, out LocalActor? actor) ? actor.Unit : "") + ">";
             }
             if (type.Argument is { } argument)
-                return type.Name + "<" + Inner(argument) + (type.Error is { } error ? "," + Inner(error) : "") + ">";
+                return type.Name + (type.Tuple ? type.Arity.ToString(CultureInfo.InvariantCulture) : "") + "<" + Inner(argument) + (type.Error is { } error ? "," + Inner(error) : "") + ">";
             return classes.TryGetValue(type.Name, out Class? owner)
                 ? $"class {QualifiedName(owner.Name, owner.Unit)}{{" + string.Concat(owner.Fields.Select(field => field.Name + ":" + Inner(field.Type) + ";")) + "}"
                 : type.Name;

@@ -379,6 +379,15 @@ internal static class Scenarios
             app.Send("x"); await app.Line("one v1 8 42");
             await app.Finish();
         }),
+        ("the length of a tuple in a message counts", "pair2", async (app, image) =>
+        {
+            app.Send("x"); await app.Line("one v1 6");
+            long counter = (await app.Actor("Counter")).Id;
+            Contains(await app.Publish(counter, await app.Load(image("pair3")), 0), "Refused 0 E_UPGRADE_SEAM_INCOMPATIBLE: actor Counter: message protocol changed");
+            Same(await app.Publish(counter, await app.Load(image("pair2-next")), 0), "Committed 1", "upgrade");
+            app.Send("x"); await app.Line("two v1 8");
+            await app.Finish();
+        }),
         ("a changed enum is converted by a block", "level1", async (app, image) =>
         {
             app.Send("x"); await app.Line("one high6 6");
