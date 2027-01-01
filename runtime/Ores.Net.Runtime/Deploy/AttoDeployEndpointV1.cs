@@ -28,7 +28,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
     private static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
 
     private readonly Socket _listener;
-    private readonly SafeFileHandle _alive;
+    private readonly SafeFileHandle? _alive;
     private readonly Action<string>? _report;
     private readonly SocketReadinessReactor _reactor;
     private readonly HostContinuationScheduler _scheduler;
@@ -54,7 +54,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
 
     private sealed record Receipt(long Sequence, string Request, string Kind, AttoDeployOutcomeV1 Outcome, AttoDeployStateV1 After);
 
-    private AttoDeployEndpointV1(Socket listener, SafeFileHandle alive, SocketReadinessReactor reactor, HostContinuationScheduler scheduler, Action<string>? report)
+    private AttoDeployEndpointV1(Socket listener, SafeFileHandle? alive, SocketReadinessReactor reactor, HostContinuationScheduler scheduler, Action<string>? report)
     { _report = report; _listener = listener; _alive = alive; _reactor = reactor; _scheduler = scheduler; }
 
     /// <summary>Creates the socket, and replaces one that a dead process left.</summary>
@@ -73,7 +73,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         {
             if (OperatingSystem.IsWindows() || !path.StartsWith('/') || Path.GetDirectoryName(path) is not { } directory) throw Unusable();
             uint user = UserId();
-            if (FileOf(directory, follow: true) is not (FileKind.Directory, var owner, var access) || owner != user || (access & 0x3F) != 0) throw Unusable();
+            if (!Private(directory, user, follow: true)) throw Unusable();
             var address = new UnixDomainSocketEndPoint(path);
             // A live socket refuses connections too while many are waiting, so that
             // alone does not prove its process dead. This lock ends with its process.
@@ -84,9 +84,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
                 if (existing.Kind != FileKind.Socket || existing.Owner != user || !await DeadAsync(address).ConfigureAwait(false)) throw Unusable();
                 File.Delete(path);
             }
-            listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false };
-            listener.Bind(address);
-            listener.Listen(8);
+            listener = Listen(address);
             return new AttoDeployEndpointV1(listener, alive, reactor, scheduler, report);
         }
         catch (Exception failure)
@@ -96,6 +94,92 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             if (failure is SocketException or ArgumentException or IOException or UnauthorizedAccessException) throw Unusable(failure);
             throw;
         }
+    }
+
+    private static Socket Listen(UnixDomainSocketEndPoint address)
+    {
+        var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false };
+        try
+        {
+            listener.Bind(address);
+            listener.Listen(8);
+            return listener;
+        }
+        catch { listener.Dispose(); throw; }
+    }
+
+    /// <summary>Creates a socket that <c>atto-deploy --service NAME</c> finds
+    /// next to those of the other processes of the service:
+    /// <c>DIR/NAME/PID.sock</c>. DIR is <c>$ATTO_DEPLOY_DIR</c>, or
+    /// <c>/tmp/atto-deploy-UID</c>.</summary>
+    /// <param name="service">1 to 48 of a to z, 0 to 9, dots, dashes and
+    /// underscores, and a letter or digit first.</param>
+    /// <exception cref="InvalidOperationException">The name or the directory cannot be used.</exception>
+    public static async Task<AttoDeployEndpointV1> OpenServiceAsync(string service, SocketReadinessReactor reactor, HostContinuationScheduler scheduler,
+        Action<string>? report = null)
+    {
+        ArgumentNullException.ThrowIfNull(service);
+        ArgumentNullException.ThrowIfNull(reactor);
+        ArgumentNullException.ThrowIfNull(scheduler);
+        if (service.Length is 0 or > 48 || !char.IsAsciiLetterOrDigit(service[0]) ||
+            !service.All(letter => char.IsAsciiLetterLower(letter) || char.IsAsciiDigit(letter) || "._-".Contains(letter)))
+            throw new InvalidOperationException("a service name has 1 to 48 of a to z, 0 to 9, '.', '_' and '-', and starts with a letter or digit: " + OneLine(service));
+        string? chosen = Environment.GetEnvironmentVariable("ATTO_DEPLOY_DIR");
+        if (chosen is "") chosen = null;
+        InvalidOperationException Unusable(Exception? inner = null) => new("the actor control socket of service " + service +
+            " needs a directory that only this user can enter: $ATTO_DEPLOY_DIR, or /tmp/atto-deploy-UID" + (inner is null ? "" : " (" + inner.Message + ")"), inner);
+        if (OperatingSystem.IsWindows()) throw Unusable();
+        try
+        {
+            uint user = UserId();
+            string parent = chosen ?? "/tmp/atto-deploy-" + user.ToString(CultureInfo.InvariantCulture), directory = Path.Combine(parent, service);
+            // Only a path that the user chose may lead through a symbolic link.
+            if (!parent.StartsWith('/') || !MakePrivate(parent, user, follow: chosen is not null) || !MakePrivate(directory, user, follow: false)) throw Unusable();
+            // Without this lock another process could remove a socket that is bound but not listening yet.
+            using SafeFileHandle turn = await LockAsync(Path.Combine(directory, ".lock")).ConfigureAwait(false) ?? throw Unusable();
+            foreach (string path in Directory.GetFiles(directory, "*.sock"))
+                // Outside Linux a busy process refuses connections too, so there it must be gone.
+                if ((OperatingSystem.IsLinux() || Ended(Path.GetFileName(path))) && FileOf(path) is (FileKind.Socket, var owner, _) && owner == user &&
+                    await DeadAsync(new UnixDomainSocketEndPoint(path)).ConfigureAwait(false)) File.Delete(path);
+            // Containers that share the directory can have equal process IDs.
+            string name = Path.Combine(directory, Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+            for (int at = 0; at < 100; at++)
+            {
+                string path = name + (at == 0 ? "" : "-" + at.ToString(CultureInfo.InvariantCulture)) + ".sock";
+                if (FileOf(path) is null) return new AttoDeployEndpointV1(Listen(new UnixDomainSocketEndPoint(path)), null, reactor, scheduler, report);
+            }
+            throw Unusable();
+        }
+        catch (Exception failure) when (failure is SocketException or ArgumentException or IOException or UnauthorizedAccessException) { throw Unusable(failure); }
+    }
+
+    private static bool Private(string directory, uint user, bool follow) =>
+        FileOf(directory, follow) is (FileKind.Directory, var owner, var access) && owner == user && (access & 0x3F) == 0;
+
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    private static bool MakePrivate(string directory, uint user, bool follow)
+    {
+        if (FileOf(directory, follow) is null)
+            Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return Private(directory, user, follow);
+    }
+
+    /// <summary>The same <c>flock</c> that native programs use. Null if others hold it for too long.</summary>
+    private static async Task<SafeFileHandle?> LockAsync(string path)
+    {
+        for (long deadline = Environment.TickCount64 + IoMilliseconds; ; await Task.Delay(5).ConfigureAwait(false))
+            try { return File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (Environment.TickCount64 < deadline) { }
+            catch (IOException) { return null; }
+    }
+
+    /// <summary>Whether the process that this socket is named after is gone.</summary>
+    private static bool Ended(string name)
+    {
+        string digits = string.Concat(name.TakeWhile(char.IsAsciiDigit));
+        if (!int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out int id) || id == 0) return false;
+        try { using var process = System.Diagnostics.Process.GetProcessById(id); return false; }
+        catch (ArgumentException) { return true; }
     }
 
     private static async Task<bool> DeadAsync(UnixDomainSocketEndPoint address)
@@ -137,7 +221,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         finally
         {
             _listener.Dispose(); // also removes its file
-            _alive.Dispose();
+            _alive?.Dispose();
             _stop.Dispose();
         }
     }

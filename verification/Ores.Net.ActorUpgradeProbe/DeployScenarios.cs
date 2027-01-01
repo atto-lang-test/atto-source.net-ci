@@ -28,6 +28,17 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
 {
     private static readonly string? Command = Environment.GetEnvironmentVariable("ATTO_DEPLOY") is { Length: > 0 } path ? path : null;
     private int _jobs;
+
+    /// <summary>Runs the real command for services in this directory, if there is one.</summary>
+    internal static Func<string, string[], Task>? Found => Command is null ? null : async (directory, arguments) =>
+    {
+        var start = new ProcessStartInfo(Command, arguments) { RedirectStandardOutput = true, RedirectStandardError = true };
+        start.Environment["ATTO_DEPLOY_DIR"] = directory;
+        using Process run = Process.Start(start)!;
+        Task<string> output = run.StandardOutput.ReadToEndAsync(), errors = run.StandardError.ReadToEndAsync();
+        await run.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
+        Scenarios.Same(run.ExitCode, 0, $"{string.Join(' ', arguments)}\n{await output}{await errors}\nexit status");
+    };
     internal App App => app;
     internal string Socket => socket;
     internal static string Digest(string path) => Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
@@ -563,6 +574,57 @@ internal static class DeployScenarios
             app.App.Send("add");
             await app.App.Until("the message is lost", () => app.App.Lines.Any(line => line is "v1 none 1 shut added1" or "v1 none 101 shut added1"));
             await app.App.Finish();
+        }),
+        ("the processes of a service are found by its name", "crew", 30000, async first =>
+        {
+            string directory = Path.Combine(Path.GetDirectoryName(first.Socket)!, "services"), program = first.Image("crew");
+            string SocketOf(App app) => Path.Combine(directory, "shop", app.Id + ".sock");
+            string[] Sockets() => [.. Directory.GetFiles(Path.Combine(directory, "shop"), "*.sock").Order(StringComparer.Ordinal)];
+            async Task<App> Start()
+            {
+                App app = await App.StartAsync(program, "service:shop:" + directory, 30000);
+                await app.Line("ready");
+                return app;
+            }
+            var apps = new List<App>(await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Start())));
+            try
+            {
+                void Known(string what) => Same(string.Join(' ', Sockets()), string.Join(' ', apps.Select(SocketOf).Order(StringComparer.Ordinal)), what);
+                Known("started at the same time");
+                foreach (App app in apps) Same((await new Operator(app, SocketOf(app), first.Image).Inspect())["members"], "8", "each of them answers");
+                await apps[0].Finish();
+                await apps[1].Kill();
+                string left = SocketOf(apps[1]);
+                Same(Sockets().Length, 3, "the killed one leaves its socket, the other does not");
+                await apps[0].DisposeAsync(); await apps[1].DisposeAsync();
+                apps.RemoveRange(0, 2);
+                // Not ours to remove: no process has this number, but it is no socket.
+                string note = Path.Combine(directory, "shop", "999999999.sock");
+                File.WriteAllText(note, "mine");
+                apps.Add(await Start());
+                Same(File.Exists(left), false, "the next one removes it");
+                Same(File.ReadAllText(note), "mine", "another file");
+                File.Delete(note);
+                Known("after the next start");
+                if (Operator.Found is { } command)
+                {
+                    string[] stage = ["stage", "--cohort", "Worker", "--image", first.Image("crew-v2"), "--sha256", first.Digests("crew-v2"), "--expect", "3"];
+                    foreach (string[] arguments in new[] { stage, ["traffic", "--cohort", "Worker", "--percent", "100"], ["promote", "--cohort", "Worker"] })
+                        await command(directory, [arguments[0], "--service", "shop", .. arguments[1..]]);
+                    foreach (App app in apps) Same(await new Operator(app, SocketOf(app), first.Image).Work(), All("v2"), "one command for all");
+                }
+                foreach (App app in apps) await app.Finish();
+                Same(Sockets().Length, 0, "all have ended");
+            }
+            finally { foreach (App app in apps) await app.DisposeAsync(); }
+            foreach (string name in new[] { "", "Shop", "-shop", ".", "a/b", "a b", new string('a', 49) })
+                if (!(await App.FailedStart(program, $"service:{name}:{directory}")).Contains("a service name has", StringComparison.Ordinal)) throw new Failed("name " + name);
+            string open = Directory.CreateDirectory(Path.Combine(directory, "open")).FullName;
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(open, (UnixFileMode)0x1E8); // 0750
+            Directory.CreateSymbolicLink(Path.Combine(directory, "link"), Path.Combine(directory, "shop"));
+            foreach (string control in new[] { "service:shop:" + open, "service:open:" + directory, "service:link:" + directory, "service:shop:relative", "service:shop:" + Path.Combine(directory, new string('x', 100)) })
+                if (!(await App.FailedStart(program, control)).Contains("needs a directory that only this user can enter", StringComparison.Ordinal)) throw new Failed(control);
+            await first.App.Finish();
         }),
         ("a socket that cannot be used stops the start", "crew", 30000, async app =>
         {
