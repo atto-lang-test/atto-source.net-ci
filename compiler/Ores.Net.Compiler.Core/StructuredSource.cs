@@ -382,7 +382,9 @@ public static partial class OresStructuredParser
         var tokens = new List<Token>();
         do
         {
-            tokens.Add(lexer.Read());
+            var token = lexer.Read();
+            SingletonAdmission.Check(token.Text, token.Offset, back => back <= tokens.Count ? tokens[^back].Text : "");
+            tokens.Add(token);
             if (tokens.Count > MaxTokens) throw new FormatException("Structured token budget exceeded");
         } while (tokens[^1].Text.Length != 0);
         RejectActorPipe(tokens); // before any module graph/import resolution
@@ -444,6 +446,7 @@ public static partial class OresStructuredParser
         while (true)
         {
             var token = lexer.Read();
+            SingletonAdmission.Check(token.Text, token.Offset, back => back <= tokens.Count ? tokens[^back].Text : "");
             // Protocol declarations are not executable in the shipping NativeAOT scalar profile.
             // Recognize tokens, never comments or quoted source. Reject before body lowering.
             if (token.Text == "protocol" && tokens.Count > 0 &&

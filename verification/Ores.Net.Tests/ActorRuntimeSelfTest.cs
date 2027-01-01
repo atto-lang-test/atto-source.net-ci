@@ -26,6 +26,8 @@ internal static class ActorRuntimeSelfTest
         LifetimePinCanOutliveActorTurnAndStop();
         HandlerFaultRetiresOnlyThatActor();
         StopDuringActiveTurnFencesBacklogAcrossDomains();
+        ActorOriginCannotDisposeAnyRuntime();
+        DisposedHostBootstrapScopesDoNotAccumulate();
         ConcurrentDisposersAwaitCarrierQuiescence();
         FailedTurnAdmissionScrubsDequeuedMessage();
         ActorToActorRelayIsFifoAndCopyIsolated();
@@ -1225,6 +1227,53 @@ internal static class ActorRuntimeSelfTest
             "completed-work accounting may lag but cannot duplicate dispatch");
     }
 
+    // Inspect the host-only ambient scope chain. No guest authority is read
+    // or exported; this tests the boundedness of host-owned metadata.
+    private static int AmbientBootstrapDepth()
+    {
+        var field = typeof(ActorRuntime).GetField("s_hostBootstraps",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Require(field is not null, "missing singleton host-bootstrap scope");
+        object ambient = field!.GetValue(null)!;
+        var value = ambient.GetType().GetProperty("Value")!;
+        object? scope = value.GetValue(ambient);
+        int count = 0;
+        while (scope is not null)
+        {
+            count++;
+            Require(count < 1000, "ambient bootstrap chain grew unbounded");
+            scope = scope.GetType().GetProperty("Previous")!.GetValue(scope);
+        }
+        return count;
+    }
+
+    private static void DisposedHostBootstrapScopesDoNotAccumulate()
+    {
+        for (int i = 0; i < 40; i++)
+        {
+            using var runtime = new ActorRuntime(Options());
+            using var controller = runtime.CreateSingletonDomainHostControlStage0<long>();
+            Require(controller.RegisteredDeclarations == 0,
+                "live host runtime lost singleton controller issuance");
+            Require(AmbientBootstrapDepth() <= 2,
+                "disposed host runtimes accumulated in ambient bootstrap chain");
+        }
+
+        var retired = new ActorRuntime(Options());
+        retired.Dispose();
+        using var healthy = new ActorRuntime(Options());
+        bool rejected = false;
+        try
+        {
+            using var controller = retired.CreateSingletonDomainHostControlStage0<long>();
+        }
+        catch (InvalidOperationException) { rejected = true; }
+        Require(rejected, "disposed runtime minted a singleton controller");
+        using var liveController = healthy.CreateSingletonDomainHostControlStage0<long>();
+        Require(liveController.RegisteredDeclarations == 0,
+            "healthy runtime issuer was lost during ambient scope pruning");
+    }
+
     private static void UnknownActorKindFailsBeforeNativeAllocation()
     {
         using var runtime = new ActorRuntime(Options());
@@ -1784,6 +1833,100 @@ internal static class ActorRuntimeSelfTest
         {
             release.Set();
         }
+    }
+
+    // Physical and flowed actor-origin work cannot shut down its owning
+    // runtime OR a foreign runtime captured by a host C# callback. This is
+    // not a guest execution or OS sandbox proof. Host disposal remains valid.
+    private static void ActorOriginCannotDisposeAnyRuntime()
+    {
+        using var runtime = new ActorRuntime(Options());
+        using var foreignRuntime = new ActorRuntime(Options());
+        var foreignProgress = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var foreignActor = foreignRuntime.Spawn(ActorKind.Shared, (_, _) =>
+            foreignProgress.TrySetResult(true));
+        var carrierResult = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var foreignCarrierResult = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var childResult = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var foreignChildResult = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseChild = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var actor = runtime.Spawn(ActorKind.Shared, (_, _) =>
+        {
+            bool carrierDenied = false;
+            try { runtime.Dispose(); }
+            catch (InvalidOperationException error) when (
+                error.Message.Contains(
+                    "ActorRuntime.Dispose cannot run from an actor carrier or actor-origin offload",
+                    StringComparison.Ordinal))
+            {
+                carrierDenied = true;
+            }
+            carrierResult.TrySetResult(carrierDenied);
+            bool foreignCarrierDenied = false;
+            try { foreignRuntime.Dispose(); }
+            catch (InvalidOperationException error) when (
+                error.Message.Contains(
+                    "ActorRuntime.Dispose cannot run from an actor carrier or actor-origin offload",
+                    StringComparison.Ordinal))
+            {
+                foreignCarrierDenied = true;
+            }
+            foreignCarrierResult.TrySetResult(foreignCarrierDenied);
+            _ = Task.Run(async () =>
+            {
+                await releaseChild.Task.ConfigureAwait(false);
+                bool childDenied = false;
+                try { runtime.Dispose(); }
+                catch (InvalidOperationException error) when (
+                    error.Message.Contains("ActorRuntime.Dispose cannot run from an actor carrier or actor-origin offload",
+                        StringComparison.Ordinal))
+                {
+                    childDenied = true;
+                }
+                childResult.TrySetResult(childDenied);
+                bool foreignChildDenied = false;
+                try { foreignRuntime.Dispose(); }
+                catch (InvalidOperationException error) when (
+                    error.Message.Contains("ActorRuntime.Dispose cannot run from an actor carrier or actor-origin offload",
+                        StringComparison.Ordinal))
+                {
+                    foreignChildDenied = true;
+                }
+                foreignChildResult.TrySetResult(foreignChildDenied);
+            });
+        });
+
+        runtime.Send(actor, new byte[] { 1 });
+        Require(carrierResult.Task.Wait(TimeSpan.FromSeconds(5)) &&
+                carrierResult.Task.Result,
+            "physical actor carrier must not dispose its owning runtime");
+        Require(foreignCarrierResult.Task.Wait(TimeSpan.FromSeconds(5)) &&
+                foreignCarrierResult.Task.Result,
+            "physical actor carrier disposed a foreign runtime");
+        Require(WaitUntil(() => runtime.CompletedMessages == 1),
+            "actor handler did not complete before delayed child disposal attempt");
+        releaseChild.TrySetResult(true);
+        Require(childResult.Task.Wait(TimeSpan.FromSeconds(5)) &&
+                childResult.Task.Result,
+            "post-turn actor-origin Task.Run disposed its owning runtime");
+        Require(foreignChildResult.Task.Wait(TimeSpan.FromSeconds(5)) &&
+                foreignChildResult.Task.Result,
+            "post-turn actor-origin Task.Run disposed a foreign runtime");
+        foreignRuntime.Send(foreignActor, new byte[] { 1 });
+        Require(foreignProgress.Task.Wait(TimeSpan.FromSeconds(5)) &&
+                foreignProgress.Task.Result,
+            "foreign runtime made no progress after denied actor-origin disposal");
+        Require(runtime.LiveActors == 1 && runtime.FaultedTurns == 0 &&
+                foreignRuntime.LiveActors == 1 && foreignRuntime.FaultedTurns == 0,
+            "rejected actor-origin disposal stopped or faulted healthy runtime");
+        runtime.Stop(actor);
+        foreignRuntime.Stop(foreignActor);
     }
 
     private static void ConcurrentDisposersAwaitCarrierQuiescence()

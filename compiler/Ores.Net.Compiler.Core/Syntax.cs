@@ -185,6 +185,7 @@ public static partial class OresParser
         for (;;)
         {
             var token = lexer.Read();
+            SingletonAdmission.Check(token.Text, token.Offset, back => back <= tokens.Count ? tokens[^back].Text : "");
             // Protocol declarations are not executable in the shipping NativeAOT scalar profile.
             // Recognize tokens, never comments or quoted source. Reject before body lowering.
             if (token.Text == "protocol" && tokens.Count > 0 &&

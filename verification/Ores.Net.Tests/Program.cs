@@ -899,6 +899,8 @@ Require(OresParser.Parse(
     "fnc main():int{return 1;} /* enum Color /* enum Mode */ end */") is Literal,
     "nested block-comment enum words must not trigger overload admission");
 
+SingletonDeclarationAdmissionTests.Run();
+SingletonStage0Tests.Run();
 ExecutionCallbackContextTests.Run();
 ExecutionCallbackSourceGateTests.Run();
 SuiteLedger.Run("ClosedAggregateSpreadPlanTests.Run", () => ClosedAggregateSpreadPlanTests.Run()); // closed inferred struct/record spread plans
@@ -1144,6 +1146,8 @@ foreach (var source in new[] {
 
 SuiteLedger.Run("FrozenTcpSlabSelfTest.Run", () => FrozenTcpSlabSelfTest.Run()); // host-only immutable shared-buffer parity
 SuiteLedger.Run("TcpPoolLeaseLedgerSelfTest.Run", () => TcpPoolLeaseLedgerSelfTest.Run()); // trusted TCP lease authority, no socket I/O
+await SingletonCellStage0Tests.Run();
+await SingletonDomainRegistryStage0Tests.Run();
 await TcpPoolPhysicalCloseLoopbackSelfTest.RunAsync(); // host-only real TCP close fence
 SuiteLedger.Run("ActorIoEnvelopeSelfTest.Run", () => ActorIoEnvelopeSelfTest.Run());
 SuiteLedger.Run("ActorRefNoWireSelfTest.Run", () => ActorRefNoWireSelfTest.Run());
