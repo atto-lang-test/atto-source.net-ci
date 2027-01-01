@@ -39,7 +39,7 @@ internal static class UpgradeSuite
         (TenantGuest shop, ActorTypes types) = Load(host, guests, "atto_typed_shop");
         TenantGuest next = Load(host, guests, "atto_typed_shop_next").Guest;
         TenantGuest otherState = Load(host, guests, "atto_typed_shop_state").Guest;
-        TenantGuest otherMessage = Load(host, guests, "atto_typed_shop_message").Guest;
+        (TenantGuest otherMessage, ActorTypes otherTypes) = Load(host, guests, "atto_typed_shop_message");
 
         byte[] Add(string item, int count) => types.Message(Cart, $$"""{"item": "{{item}}", "count": {{count}}}""");
         string Ask(TenantActor cart, string item, int count)
@@ -59,7 +59,6 @@ internal static class UpgradeSuite
         Same(Ask(cart, "tea", 2), """{"kinds":2,"count":102,"last":"tea"}""");
 
         Refused(vm, otherState, TenantVMStatus.StateChanged, Cart);
-        Refused(vm, otherMessage, TenantVMStatus.InterfaceChanged, Cart);
         Same(Ask(cart, "", 0), """{"kinds":3,"count":102,"last":"tea"}""");
 
         Same(vm.Upgrade(next, Patience), new TenantUpgrade(2, 1, 0));
@@ -74,6 +73,15 @@ internal static class UpgradeSuite
         foreach (TenantTurn turn in Task.WhenAll(sent).GetAwaiter().GetResult()) Same(turn.Status, TenantVMStatus.Ok);
         string end = Ask(cart, "", 0);
         Same(end.StartsWith("""{"kinds":56,""", StringComparison.Ordinal) ? "" : end, "");
+
+        // A version with another Add. The old code finishes the old ones, and then only new ones are taken.
+        sent = [.. Enumerable.Range(0, 50).Select(_ => cart.CallAsync(Add("", 1)))];
+        Same(vm.Upgrade(otherMessage, Patience), new TenantUpgrade(4, 1, 0));
+        foreach (TenantTurn turn in Task.WhenAll(sent).GetAwaiter().GetResult()) Same(turn.Status, TenantVMStatus.Ok);
+        Same(Ask(cart, "", 0), "InterfaceChanged");
+        byte[] gift = otherTypes.Message(Cart, """{"gift": true, "item": "", "count": 0}""");
+        end = otherTypes.Reply(Cart, cart.CallAsync(gift).GetAwaiter().GetResult().Reply);
+        Same(end.StartsWith("""{"kinds":107,""", StringComparison.Ordinal) ? "" : end, "");
 
         // Another tenant still has the code it was opened with.
         Same(Ask(otherCart, "tea", 2), """{"kinds":2,"count":102,"last":"tea"}""");

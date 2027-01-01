@@ -160,11 +160,17 @@ public sealed class TenantVM : IDisposable
 
     /// <summary>
     /// Gives its actors the code of another guest. They keep their references, their waiting messages and the state of their
-    /// last turn. Going back to the earlier guest is another upgrade. The tenant's <see cref="ActorTypes"/> still fit its old
-    /// kinds, and <paramref name="next"/> may be disposed afterwards.
+    /// last turn. Going back to the earlier guest is another upgrade. <paramref name="next"/> may be disposed afterwards.
     /// </summary>
+    /// <remarks>
+    /// If an actor's messages changed, its old code first handles what waits for it, up to the last message that
+    /// <paramref name="next"/> does not take. Meanwhile a call gets <see cref="TenantVMStatus.InterfaceChanged"/> for a message
+    /// that the new guest does not take, and <see cref="TenantVMStatus.MailboxFull"/> for one that only the new guest takes.
+    /// Afterwards those actors need the <see cref="ActorTypes"/> of <paramref name="next"/>.
+    /// </remarks>
     /// <param name="patience">
-    /// No turn of this tenant starts from now on, and this blocks up to so long for those that run. Other tenants do not wait.
+    /// No turn of this tenant starts from now on, and this blocks up to so long for those that run and for old
+    /// messages. Other tenants do not wait.
     /// </param>
     /// <exception cref="TenantVMException">
     /// The core refused, and the tenant goes on with the code it had. <see cref="TenantVMStatus.Busy"/> if a turn did not end
