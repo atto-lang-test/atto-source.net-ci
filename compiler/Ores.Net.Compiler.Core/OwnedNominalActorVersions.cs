@@ -287,7 +287,7 @@ public static partial class OresStructuredParser
         {
             string word = tokens[at].Text;
             if (tokens[at + 1].Text != ".") return null;
-            if (currentScope.Imports.TryGetValue(word, out ResolvedSourceImport? imported) && imported.Import.Kind == "module" &&
+            if (currentScope.Imports.TryGetValue(word, out ResolvedSourceImport? imported) && imported.Import.Qualifies &&
                 tokens[at + 3].Text == "." && enums.ContainsKey(sourceByIdentity[imported.TargetIdentity].Canonical(tokens[at + 2].Text))) return at + 4;
             return FindEnum(word) is null ? null : at + 2;
         }

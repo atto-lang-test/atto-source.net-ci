@@ -439,7 +439,7 @@ public static partial class OresStructuredParser
                 string name = Name();
                 while (Take("."))
                 {
-                    if (currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) && imported.Import.Kind == "module")
+                    if (currentScope.Imports.TryGetValue(name, out ResolvedSourceImport? imported) && imported.Import.Qualifies)
                     {
                         name = Name();
                         if (sourceByIdentity[imported.TargetIdentity].Canonical(name) != declared.Key) throw Error("TYPE", "pattern names another enum");
