@@ -395,12 +395,18 @@ public static partial class OresStructuredParser
         // there as a message would.
         private bool CanStartElsewhere(LocalActor actor) => (actor.Init?.Parameters ?? []).All(formal => Storable(formal.Type));
 
-        /// <summary>The last argument of a spawn, which writes the init arguments down if they are needed.</summary>
-        private string InitialCode(LocalActor actor, IEnumerable<string> arguments)
+        /// <summary>The last arguments of a spawn. One writes the init arguments
+        /// down if they are needed, the other tells which customer, or whatever an
+        /// argument names, the actor belongs to.</summary>
+        private string InitialCode(LocalActor actor, IReadOnlyList<string> arguments)
         {
             if (!CanStartElsewhere(actor)) return "";
-            string written = string.Concat((actor.Init?.Parameters ?? []).Zip(arguments, (formal, code) => WriteCell(formal.Type, code) + " "));
-            return written.Length == 0 ? ", static () => \"\"" : $", () => {{ var cells = new StringBuilder(); {written}return cells.ToString(); }}";
+            Parameter[] formals = (actor.Init?.Parameters ?? []).ToArray();
+            string written = string.Concat(formals.Zip(arguments, (formal, code) => WriteCell(formal.Type, code) + " "));
+            string initial = written.Length == 0 ? ", static () => \"\"" : $", () => {{ var cells = new StringBuilder(); {written}return cells.ToString(); }}";
+            string keys = string.Concat(Enumerable.Range(0, formals.Length).Where(at => formals[at].Type == Int || formals[at].Type == Text)
+                .Select(at => $"{at + 1} => SourceActorVersion.Key({arguments[at]}), "));
+            return keys.Length == 0 ? initial : initial + $", key: at => at switch {{ {keys}_ => null }}";
         }
 
         private void EmitMailVersions()

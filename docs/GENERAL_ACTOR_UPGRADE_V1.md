@@ -190,6 +190,26 @@ Every actor type of the program is a cohort with its name. The protocol is
 - An operation runs once. A repeated request gets the first answer again.
 - A replaced image is unloaded once no actor or suspended receive uses it.
 
+### By customer
+
+If an actor is started with what it belongs to, such as
+`init(String customer, int number)`, a version can be tried by customers:
+
+```sh
+atto-deploy stage   --cohort Cart --image "$PWD/v2/Program.dll" --sha256 "$DIGEST" --key-argument 1
+atto-deploy traffic --cohort Cart --percent 5
+```
+
+Now 5 percent of the customers have the new version, each with all of their
+carts, and the same ones in every process. `--key-argument 1` is the first
+argument of `init`, an `int` or a `String`. Any other answers `INVALID_ARGUMENT`.
+The value is the one the actor was first started with. A reserved actor belongs
+to nobody until it is spawned; before that it changes only at 100 percent. The
+keys are those of atto-common-source, `contracts/v1/hot-deploy`, so LLVM programs
+choose the same customers for a version with the same SHA-256.
+
+### Limits of the time and of access
+
 `Drain` is the time one actor gets to finish its suspended receives and old
 mail, 30 seconds by default. `Add` offers actors of another kind on the same
 socket, through `IAttoDeployTargetV1`.
@@ -203,8 +223,7 @@ the socket must be closed to other users, or the program does not start.
   serial `int` actors it can use [native actor images](ACTOR_IMAGES_V1.md).
 - A promoted version is not stored. After a restart the program runs the version
   it was built with, and `inspect` says so (`after_restart host`).
-- `atto-deploy` cannot pick actors by a start argument (`--key-argument`) or
-  compile the source (`--source`) for a .NET program yet.
+- `atto-deploy` cannot compile the source (`--source`) for a .NET program yet.
 - There is no control socket on Windows.
 - State fields are `int`, `bool`, `String`, enums and `ActorRef`.
 - An enum stores at most 1,024 values, counting every case and the enums inside it.

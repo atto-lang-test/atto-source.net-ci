@@ -281,8 +281,10 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         if (fields.Length < 6 || !Number(fields[5], out ulong number)) return malformed;
         long epoch = (long)Math.Min(number, long.MaxValue);
         // The path is not part of what identifies a request, as in the native endpoint.
-        if (verb == "stage" && fields.Length == 8 && Digest(fields[6]) && fields[7].StartsWith('/'))
-            return await StageAsync(entry, own, sequence, epoch, fields[6], fields[7]);
+        ulong argument = 0;
+        if (verb == "stage" && (fields.Length == 8 || fields.Length == 9 && KeyArgument(fields[8], out argument)) &&
+            Digest(fields[6]) && fields[7].StartsWith('/'))
+            return await StageAsync(entry, own, sequence, epoch, fields[6], fields[7], argument);
         AttoDeployChangeV1? change = (verb, fields.Length) switch
         {
             ("traffic", 7) when Number(fields[6], out ulong bps) && bps <= AttoDeployRouteV1.Buckets => new AttoDeployChangeV1.SetTraffic((int)bps),
@@ -296,9 +298,9 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         lock (_work) return SubmitLocked(entry, own, sequence, string.Join('\t', fields.Skip(5).Prepend(verb)), verb, change, epoch);
     }
 
-    private async Task<string> StageAsync(Entry entry, bool own, long sequence, long epoch, string sha256, string path)
+    private async Task<string> StageAsync(Entry entry, bool own, long sequence, long epoch, string sha256, string path, ulong argument)
     {
-        string request = $"stage\t{epoch}\t{sha256}";
+        string request = $"stage\t{epoch}\t{sha256}\t{argument}";
         lock (_work)
         {
             // A request that is known or bound to be refused loads nothing.
@@ -315,7 +317,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         lock (_work)
         {
             entry.Images.Add(image, sha256);
-            return SubmitLocked(entry, own, sequence, request, "stage", new AttoDeployChangeV1.Stage(image), epoch);
+            return SubmitLocked(entry, own, sequence, request, "stage", new AttoDeployChangeV1.Stage(image, argument), epoch);
         }
     }
 
@@ -378,6 +380,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         void Put(string key, object value) => text.Append(CultureInfo.InvariantCulture, $"{key}\t{value}\n");
         Put("pid", Environment.ProcessId);
         Put("held_canary", 1);
+        Put("rollout_key", 1);
         Put("images", _entries.Sum(entry => entry.Images.Count));
         foreach (Entry entry in _entries)
         {
@@ -392,6 +395,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             Put("candidate_unhealthy", state.CandidateUnhealthy);
             Put("stable", ImageName(entry, state.Stable, "host"));
             Put("candidate", ImageName(entry, state.Candidate, "none"));
+            if (state.Candidate is not null && state.KeyArgument != 0) Put("key", $"argument:{state.KeyArgument}");
             text.Append(AfterRestart);
             if (state.Canary is not { } canary) continue;
             Put("canary", canary.Phase switch
@@ -412,6 +416,12 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
 
     private static bool Number(string text, out ulong value) =>
         ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    private static bool KeyArgument(string text, out ulong argument)
+    {
+        const string prefix = "argument:";
+        argument = 0;
+        return text.StartsWith(prefix, StringComparison.Ordinal) && Number(text[prefix.Length..], out argument) && argument != 0;
+    }
     private static bool Digest(string text) => text.Length == 64 && text.All(char.IsAsciiHexDigitLower);
 
     /// <summary><c>100,1000,10000</c> and <c>samples,milliseconds,failures</c>, then <c>,held</c> if wanted.</summary>

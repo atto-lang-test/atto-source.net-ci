@@ -49,6 +49,11 @@ public static class AttoDeployRouteV1
     /// <summary>deploy_bucket_v1: splitmix64(key XOR salt) mod 10000.</summary>
     public static int Bucket(ulong salt, ulong key) => (int)(SplitMix64(key ^ salt) % Buckets);
 
+    /// <summary>The key of a text: the first 8 bytes of the SHA-256 of its UTF-8
+    /// bytes, most significant first. An <c>int</c> is its own key.</summary>
+    public static ulong TextKey(string text) =>
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
     public static bool BpsValid(long bps) => bps >= 0 && bps <= Buckets;
 
     /// <summary>Out-of-range inputs never route to the candidate (fail closed).</summary>

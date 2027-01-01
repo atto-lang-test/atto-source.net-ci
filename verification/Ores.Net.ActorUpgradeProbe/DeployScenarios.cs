@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Ores.Net.Runtime.Deploy;
 
 internal sealed record Reply(int Code, string Status, IReadOnlyList<(string Key, string Value)> Fields)
 {
@@ -108,7 +109,7 @@ internal sealed class Operator(App app, string socket, Func<string, string> imag
         var (space, sequence) = await Issue(cohort);
         object[] request = verb switch
         {
-            "stage" => [space, sequence, epoch, Option("sha256")!, Option("image")!],
+            "stage" => [space, sequence, epoch, Option("sha256")!, Option("image")!, .. Option("key-argument") is { } argument ? new[] { "argument:" + argument } : []],
             "traffic" => [space, sequence, epoch, Bps(Option("percent")!)],
             "rollback" when before.GetValueOrDefault("canary") == "running" => [space, sequence],
             "rollback" => [space, sequence, epoch, "0"],
@@ -156,8 +157,130 @@ internal static class DeployScenarios
     private static string Show(Dictionary<string, string> cohort, params string[] keys) => string.Join(' ', keys.Select(key => cohort.GetValueOrDefault(key, "-")));
     private static readonly string[] Quick = ["--steps", "50,100", "--samples", "4", "--step-timeout", "60"];
 
+    private static readonly string[] Names = ["ann", "bob", "chloé", "dan", "", "fay"];
+    private static readonly long[] Numbers = [-1, 0, 1, 2, 3, long.MaxValue];
+
+    /// <summary>Which version each customer of the shop should have at a share, by the shared rule.</summary>
+    private static string Split(string sha256, int bps, bool carts)
+    {
+        ulong salt = Convert.ToUInt64(sha256[..16], 16);
+        string Version(ulong key) => AttoDeployRouteV1.Bucket(salt, key) < bps ? "v2" : "v1";
+        return string.Join(' ', carts ? Names.Select(name => Version(AttoDeployRouteV1.TextKey(name))) : Numbers.Select(number => Version((ulong)number)));
+    }
+
+    /// <summary>A share at which only one of ann and bob has the version.</summary>
+    private static int Between(string sha256)
+    {
+        ulong salt = Convert.ToUInt64(sha256[..16], 16);
+        return (AttoDeployRouteV1.Bucket(salt, AttoDeployRouteV1.TextKey("ann")) + AttoDeployRouteV1.Bucket(salt, AttoDeployRouteV1.TextKey("bob")) + 1) / 2;
+    }
+    private static string Percent(int bps) => (bps / 100m).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>Asks every actor of the shop. Both carts of a customer must run one version, unless a canary is moving them.</summary>
+    private static async Task<(string Carts, string Accounts)> Customers(Operator app, bool moving = false)
+    {
+        int from = app.App.Lines.Length;
+        app.App.Send("all");
+        Match[] Answers() => [.. app.App.Lines.Skip(from).Select(line => Regex.Match(line, "^(v[0-9]) (cart|account) (.*?)( [0-9]+)?$")).Where(match => match.Success)];
+        await app.Until("the shop does not answer", () => Task.FromResult(Answers().Length >= 18));
+        string Of(string kind, IEnumerable<string> names) => string.Join(' ', names.Select(name =>
+        {
+            string[] found = [.. Answers().Where(answer => answer.Groups[2].Value == kind && answer.Groups[3].Value == name).Select(answer => answer.Groups[1].Value).Distinct()];
+            if (found.Length == 1 || moving && found.Length != 0) return found[0];
+            throw new Failed($"{kind} \"{name}\" runs {found.Length} versions");
+        }));
+        return (Of("cart", Names), Of("account", Numbers.Select(number => number.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+    }
+
+    private static string[] Started(Operator app, int from) => [.. app.App.Lines.Skip(from).Where(line => line.Contains(" cart ", StringComparison.Ordinal)).Order(StringComparer.Ordinal)];
+    private static Task StageByKey(Operator app, int code, string name, string cohort, string argument) =>
+        app.Deploy(code, "stage", cohort, "--image", app.Image(name), "--sha256", app.Digests(name), "--key-argument", argument);
+
     internal static readonly (string Name, string Program, int Drain, Func<Operator, Task> Run)[] Each =
     [
+        ("the actors of a customer move together", "shop", 30000, async app =>
+        {
+            string version = app.Digests("shop-v2");
+            foreach (string cohort in new[] { "Cart", "Account" }) await StageByKey(app, 0, "shop-v2", cohort, "1");
+            Same(Show(await app.Inspect("Cart"), "key"), "argument:1", "key");
+            int last = Between(version);
+            foreach (int share in new[] { 1, 2000, 5000, 8000, 10000, 0, last })
+            {
+                foreach (string cohort in new[] { "Cart", "Account" }) await app.Traffic(0, Percent(share), cohort);
+                Same(await Customers(app), (Split(version, share, true), Split(version, share, false)), "share " + share);
+                // The two reserved carts belong to nobody yet.
+                int carts = 2 * (Split(version, share, true).Split("v2").Length - 1) + (share == 10000 ? 2 : 0);
+                Same(Show(await app.Inspect("Cart"), "members", "on_candidate"), "14 " + carts, "share " + share);
+            }
+            string[] expected = Split(version, last, true).Split(' ')[..2];
+            Same(expected[0] == expected[1], false, "one of the two customers");
+            string both = string.Join('|', expected.Zip(Names, (code, name) => $"{code} cart {name} 1").Order(StringComparer.Ordinal));
+            int from = app.App.Lines.Length;
+            app.App.Send("new");
+            await app.Until("no new carts", () => Task.FromResult(Started(app, from).Length == 2));
+            Same(string.Join('|', Started(app, from)), both, "new carts");
+            from = app.App.Lines.Length;
+            await app.App.Finish();
+            Same(string.Join('|', Started(app, from)), both, "reserved carts get their version with their customer");
+        }),
+        ("customers keep their state", "shop", 30000, async app =>
+        {
+            string version = app.Digests("shop-state");
+            await StageByKey(app, 0, "shop-state", "Cart", "1");
+            Task ended = app.Deploy(0, "canary", "Cart", "--steps", Percent(Between(version)) + ",100", "--samples", "1", "--step-timeout", "60");
+            int asked = 0;
+            for (; !ended.IsCompleted; ++asked) await Customers(app, moving: true);
+            await ended;
+            Same((await Customers(app)).Carts, Split(version, 10000, true), "promoted");
+            Same(app.App.Lines.Contains($"v2 cart ann {asked + 1}"), true, "the count went on");
+            Same(Show(await app.Inspect("Cart"), "stable", "candidate", "key"), version + " none -", "after");
+            await app.App.Finish();
+        }),
+        ("a key that cannot be used is refused", "shop", 30000, async app =>
+        {
+            await StageByKey(app, 1, "shop-v2", "Cart", "3"); // it takes two
+            string file = app.Image("shop-v2"), version = app.Digests("shop-v2");
+            async Task<string> Ask(params string[] key)
+            {
+                var (space, sequence) = await app.Issue("Cart");
+                Reply reply = await app.Ask(["stage", "Cart", space, sequence, 1, version, file, .. key]);
+                return reply.Status + " " + reply.Get("ran");
+            }
+            foreach (string key in new[] { "argument:0", "argument:", "argument:x", "argument:-1", "argument:18446744073709551616", "address", "", "1" })
+                Same(await Ask(key), "INVALID_ARGUMENT 0", key);
+            Same(await Ask("argument:18446744073709551615"), "INVALID_ARGUMENT 1", "a position that does not exist");
+            Same((await app.Inspect("Cart"))["candidate"], "none", "after");
+            var (space, sequence) = await app.Issue("Cart");
+            async Task<string> Again(params string[] key)
+            {
+                Reply reply = await app.Ask(["stage", "Cart", space, sequence, 1, version, file, .. key]);
+                return reply.Status + " " + reply.Get("replayed");
+            }
+            Same(await Again("argument:2"), "OK 0", "first");
+            Same(await Again("argument:2"), "OK 1", "again");
+            Same((await Again("argument:1")).Split(' ')[0] + (await Again()).Split(' ')[0], "OPERATION_CONFLICTOPERATION_CONFLICT", "another key");
+            Same((await app.Inspect("Cart"))["key"], "argument:2", "key");
+            await app.Deploy(0, "abort", "Cart");
+            // Without a key each cart is chosen by itself again.
+            await app.Stage(0, "shop-v2", "Cart");
+            Same(Show(await app.Inspect("Cart"), "key"), "-", "no key");
+            await app.Traffic(0, "100", "Cart");
+            Same((await Customers(app)).Carts, Split(version, 10000, true), "all");
+            await app.App.Finish();
+        }),
+        ("every process chooses the same customers", "shop", 30000, async app =>
+        {
+            string version = app.Digests("shop-v2");
+            await using Operator other = await Operator.StartAsync("shop", app.Image);
+            int share = Between(version);
+            foreach (Operator each in new[] { app, other })
+            {
+                await StageByKey(each, 0, "shop-v2", "Cart", "1");
+                await each.Traffic(0, Percent(share), "Cart");
+                Same((await Customers(each)).Carts, Split(version, share, true), "customers");
+                await each.App.Finish();
+            }
+        }),
         ("a version is staged, tried, taken back and promoted", "crew", 30000, async app =>
         {
             Same(Show(await app.Inspect(), "actor_type", "members", "on_candidate", "stable", "candidate", "images", "epoch"), "Worker 8 0 host none 0 1", "before");

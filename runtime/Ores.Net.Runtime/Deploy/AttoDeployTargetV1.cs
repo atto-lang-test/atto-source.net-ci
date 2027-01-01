@@ -35,7 +35,10 @@ public interface IAttoDeployTargetV1
 public abstract record AttoDeployChangeV1
 {
     private AttoDeployChangeV1() { }
-    public sealed record Stage(object Image) : AttoDeployChangeV1;
+    /// <param name="KeyArgument">0: each actor is chosen by itself. N: actors
+    /// with equal values of their Nth start argument move together. A target that
+    /// cannot do this answers <see cref="AttoDeployRouteV1.InvalidArgument"/>.</param>
+    public sealed record Stage(object Image, ulong KeyArgument = 0) : AttoDeployChangeV1;
     /// <param name="Bps">The candidate's share of 10,000.</param>
     public sealed record SetTraffic(int Bps) : AttoDeployChangeV1;
     public sealed record Promote : AttoDeployChangeV1;
@@ -87,5 +90,6 @@ public sealed record AttoDeployCanaryV1(AttoDeployCanaryPhaseV1 Phase, int Step,
 /// <param name="Candidate">The handle of the staged image, or null if there is none.</param>
 /// <param name="StableUnhealthy">Members that should run the stable version and do not, or that failed on it.</param>
 /// <param name="Canary">The last canary since the candidate was staged, or null.</param>
+/// <param name="KeyArgument">What the candidate was staged with.</param>
 public sealed record AttoDeployStateV1(long Epoch, int CandidateBps, object? Stable, object? Candidate,
-    int StableMembers, int CandidateMembers, int StableUnhealthy, int CandidateUnhealthy, AttoDeployCanaryV1? Canary);
+    int StableMembers, int CandidateMembers, int StableUnhealthy, int CandidateUnhealthy, AttoDeployCanaryV1? Canary, ulong KeyArgument = 0);

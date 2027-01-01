@@ -32,6 +32,7 @@ internal static class AttoHotDeployContractV1Tests
     {
         string dir = ContractDir();
         CheckProvenance(dir);
+        CheckKeys(dir);
         int buckets = CheckBuckets(dir);
         (int cases, int steps) = CheckLeases(dir);
         int canaries = CheckCanaryDecisions(dir);
@@ -55,7 +56,7 @@ internal static class AttoHotDeployContractV1Tests
             Require(actual == m.Groups[1].Value, m.Groups[2].Value + " was edited; re-vendor from atto-common-source");
             checkedFiles++;
         }
-        Eq(4, checkedFiles, "provenance entries");
+        Eq(5, checkedFiles, "provenance entries");
     }
 
     private static int CheckBuckets(string dir)
@@ -73,6 +74,22 @@ internal static class AttoHotDeployContractV1Tests
         }
         Eq(32, rows, "bucket vector rows");
         return rows;
+    }
+
+    private static void CheckKeys(string dir)
+    {
+        int rows = 0;
+        foreach (string raw in File.ReadAllLines(Path.Combine(dir, "key-vectors-v1.txt")))
+        {
+            if (raw.Length == 0 || raw.StartsWith('#')) continue;
+            string[] f = raw.Split(' ');
+            ulong key = f[0] == "int" ? (ulong)long.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture)
+                : AttoDeployRouteV1.TextKey(f[1] == "-" ? "" : System.Text.Encoding.UTF8.GetString(Convert.FromHexString(f[1])));
+            Eq(Convert.ToUInt64(f[2], 16), key, "key " + raw);
+            Eq(int.Parse(f[3]), AttoDeployRouteV1.Bucket(0xa770de9107, key), "bucket of key " + raw);
+            rows++;
+        }
+        Eq(28, rows, "key vector rows");
     }
 
     private static int CheckCanaryDecisions(string dir)

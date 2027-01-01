@@ -80,6 +80,9 @@ start crew-other crew 's/let int jobs = 0;/let String jobs = "";/' 's/{ set s\.j
 start crew-no-late crew 's/actor Late/actor Later/; s/spawn Late/spawn Later/'
 start shop shop
 start shop-v2 shop 's/"v1 /"v2 /'
+up='upgrade from (int asked, String customer) as |old, s| -> { s.total = old.asked; s.customer = old.customer; }'
+down='downgrade to (int asked, String customer) as |cur, s| -> { s.asked = cur.total; s.customer = cur.customer; }'
+start shop-state shop 's/"v1 /"v2 /; s/set s\.asked <- s\.asked/set s.total <- s.total/; s/to_string(s\.asked)/to_string(s.total)/' "s/let int asked = 0;/let int total = 0; $up $down/"
 for pid in "${pids[@]}"; do wait "$pid"; done
 # What the compiler says before an upgrade. The probe compares it with the live answer.
 check() { # OLDER NEWER EXPECTED_STATUS
