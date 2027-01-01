@@ -36,8 +36,10 @@ stop on. It only reads, so the current version can keep running. It also sees wh
 Java stored. It compares schemas and types, not the values of each actor: a block
 can still fail on some of them.
 
-Trying a version on some shards first, and `ConvertIdle` for keys that get no
-messages, work as in Java.
+Trying a version on some shards first, the automatic rollout
+(`AttoDurableCanaryV1`) and `ConvertIdle` for keys that get no messages work as in
+Java. One difference: `Tick` moves shards itself, so it can wait for a message that
+another carrier is running, at most the table's drain deadline.
 
 ## One file, both backends
 
