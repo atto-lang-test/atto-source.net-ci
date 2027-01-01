@@ -304,6 +304,26 @@ public static class CilEmitter
     public static void EmitLibrary(VerifiedCfgModule module, string outputFile) =>
         CfgCilEmitter.EmitLibrary(module, outputFile);
 
+    // Until the untrusted 128-backedge safepoint emitter is complete, only a
+    // statically bounded, call-free, acyclic verified CFG may reach this
+    // explicitly opt-in prototype path. Never silently fall back to the
+    // normal (trusted) CFG emitter on an unsafe untrusted graph.
+    // This is a compiler admission gate, NOT a hostile-process sandbox.
+    public static void EmitLoopFreeUntrustedPrototypeLibrary(
+        VerifiedCfgFunction program, string outputFile)
+    {
+        UntrustedLoopFreeCfgAdmission.Require(program);
+        CfgCilEmitter.EmitLibrary(program, outputFile);
+    }
+
+    // This separate opt-in path instruments EVERY verified CFG block entry.
+    // 128 cheap countdown visits separate slow hard-fuel checks, and 4096
+    // visits cause a terminal CIL trap. It cannot suspend or preserve an
+    // actor turn across a native stack; keep it out of production paths.
+    public static void EmitMeteredUntrustedPrototypeLibrary(
+        VerifiedCfgFunction program, string outputFile) =>
+        CfgCilEmitter.EmitMeteredUntrustedPrototypeLibrary(program, outputFile);
+
     /// <summary>Build actual verified deterministic CIL in memory, with the
     /// same independent module linkage verification as file emission.</summary>
     public static byte[] BuildLibrary(VerifiedCfgModule module) =>

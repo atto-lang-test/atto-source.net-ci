@@ -280,6 +280,11 @@ static void InvalidSend(Action action, string why)
     throw new Exception("Expected mailbox rejection: " + why);
 }
 
+// Host-only contract. This is not proof of compiler-injected untrusted CIL.
+AmortizedCooperationQuantumTests.Run();
+UntrustedLoopFreeCfgAdmissionTests.Run();
+// Independent verified source->CIL trap-only checkpoint proof (not actor cooperation).
+UntrustedMeteredCfgTests.Run();
 // Reconcile legacy PR #183 onto current main: both .NET source parsers
 // already deny raw ESC/DEL before comment/string parsing. Test the
 // rejection without overwriting the newer main validation logic.

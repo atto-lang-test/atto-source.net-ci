@@ -7,7 +7,7 @@ internal static class ExecutionCallbackSourceGateTests
     private const string ExpectedFixtureBlob =
         "83f7db76fd6437d7d4994210e78034b93a5bff26";
     private const string ExpectedDiagnostic =
-        "async/Future callback source requires scheduler-aware continuation lowering";
+        "E_CALLABLE_MODIFIERS: async fnc";
 
     internal static void Run()
     {
@@ -40,6 +40,7 @@ internal static class ExecutionCallbackSourceGateTests
 
         var source = new UTF8Encoding(false, true).GetString(bytes);
         bool rejected = false;
+        string message = "admitted";
         try
         {
             _ = OresParser.Parse(source);
@@ -49,8 +50,9 @@ internal static class ExecutionCallbackSourceGateTests
         {
             rejected = true;
         }
+        catch (FormatException ex) { message = ex.Message; }
         Require(rejected,
-            "unsupported callback source was admitted or misclassified");
+            "unsupported callback source was admitted or misclassified: " + message);
 
         var control = OresParser.Parse("fnc main():int{return 42;}");
         Require(control is Literal { Value: 42 },

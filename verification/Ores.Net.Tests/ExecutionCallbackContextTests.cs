@@ -269,16 +269,16 @@ internal static class ExecutionCallbackContextTests
         Require(traceIndexRejected,
             "callback trace allowed an out-of-range boundary read");
 
-        bool invalid = false;
+        bool invalidBoundary = false;
         try
         {
             _ = OresExecutionContexts.CaptureCallback((OresCallbackBoundary)99);
         }
         catch (ArgumentOutOfRangeException)
         {
-            invalid = true;
+            invalidBoundary = true;
         }
-        Require(invalid, "invalid callback boundary admitted");
+        Require(invalidBoundary, "invalid callback boundary admitted");
 
         var future = new SelectableI64Future();
         SelectableI64Future.Subscription? subscription = null;

@@ -386,10 +386,11 @@ public static class OresIrLowering
                     case DotnetMathMaxI64:
                     {
                         if (results.Count < 2)
-                            throw new FormatException("CLR Max intrinsic operand underflow");
+                            throw new FormatException("CLR Min/Max intrinsic operand underflow");
                         var right = results.Pop();
                         var left = results.Pop();
-                        results.Push(EmitBinary(IrOpcode.DotnetMathMaxI64, left, right));
+                        results.Push(EmitBinary(node is DotnetMathMinI64
+                            ? IrOpcode.DotnetMathMinI64 : IrOpcode.DotnetMathMaxI64, left, right));
                         break;
                     }
                     case NamedBitXor:
