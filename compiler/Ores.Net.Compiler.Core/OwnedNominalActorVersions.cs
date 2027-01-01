@@ -144,6 +144,7 @@ public static partial class OresStructuredParser
             var (source, target) = block.Reverse ? (own, block.Header) : (block.Header, own);
             string title = block.Title;
             method = new Method(block.Identifier, block.Unit, null, false, false, false, Void, [], block.BodyStart, block.BodyStart);
+            inMigration = true;
             SwitchScope(sourceByIdentity[block.Unit], block.BodyStart);
             scopes.Clear(); localLoans.Clear(); callLoans.Clear(); callTemporaries.Clear(); loops.Clear(); exceptionalFlows.Clear();
             nextBinding = 0;
@@ -223,6 +224,15 @@ public static partial class OresStructuredParser
             Line(1, "}");
             LeaveScope();
             borrowObserver = observer;
+            inMigration = false;
+        }
+
+        private bool inMigration;
+
+        // `PureReads` sees words, and a bare name can also be a function.
+        private void RefuseInMigration()
+        {
+            if (inMigration) throw MigrationError("E_UPGRADE_MIGRATE_IMPURE", Impure);
         }
 
         /// <summary>The old fields that the expression at the current place reads.
@@ -259,7 +269,7 @@ public static partial class OresStructuredParser
                 else if (EnumConstant(at) is int last) at = last;
                 else if (word is "if" or "ifnot" or "unless" or "then" or "elif" or "else" or "fi" or "match" or "over" or "end" or "true" or "false" or "not" or
                     "eq" or "neq" or "copy!" or "copy!!" or "_") { }
-                // What is left is a name bound by a pattern, or an unbound one that is refused later.
+                // What is left is a name bound by a pattern, or one that is refused later: unbound, or a function.
                 else if (word == block.From || word == block.To || next is "(" or "." || word is "self" or "await" or "spawn" or "emit" or
                     "task" or "new" or "pipe" or "try" || word.EndsWith('!')) Deny(at);
             }
