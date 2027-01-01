@@ -1212,7 +1212,8 @@ public static partial class OresStructuredParser
                     string exported = import.ExportedName ?? import.Name;
                     if (import.Kind == "module")
                     {
-                        if (target.ModuleName != exported || import.Package && !target.PublicModule)
+                        if (!OresSourceModuleCompiler.IsLibraryFileWithoutModule(resolved.TargetIdentity, target.ModuleName) &&
+                            (target.ModuleName != exported || import.Package && !target.PublicModule))
                             throw Error("IMPORT", "import does not select the declared public module " + exported);
                     }
                     else if (import.Kind == "namespace")
