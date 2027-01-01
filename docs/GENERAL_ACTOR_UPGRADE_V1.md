@@ -208,6 +208,8 @@ Every actor type of the program is a cohort with its name. The protocol is
 - The canary counts receives that finish and failures on the new version. A
   failed switch and a failed start are failures. It takes the version back when
   there are too many, or too few receives in the time for a step.
+- `atto-deploy` can run one canary in several processes. If one of them dies, also
+  if it starts again at once, the version goes back in all of them.
 - An operation runs once. A repeated request gets the first answer again.
 - A replaced image is unloaded once no actor or suspended receive uses it.
 
