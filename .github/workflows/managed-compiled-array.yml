@@ -31,9 +31,9 @@ jobs:
           test "$(git hash-object 'runtime/Ores.Net.Runtime/MultiPoolReservationLedgerV1.cs')" = 2bf695acd00b0e76e3b8f50d23d71efbc15fb246
           test "$(git hash-object 'runtime/Ores.Net.Runtime/MultiPoolScopedAllocationV1.cs')" = f621f17901f8f2e268ccf3ae7cd8091b8163b656
           test "$(git hash-object 'runtime/Ores.Net.Runtime/GrowingArrayBackingV1.cs')" = b09dbf2f1dbabc7424fb94edbdc840ae23536ebe
-          test "$(git hash-object 'compiler/Ores.Net.Compiler.Core/GrowingArrayGuestEmitterV1.cs')" = 45ebedfad3e45099d5c2bc313b9c3d6e63b29249
+          test "$(git hash-object 'compiler/Ores.Net.Compiler.Core/GrowingArrayGuestEmitterV1.cs')" = 1aa55414302dfd2d92cab81a01dc3c44f7f7e604
           test "$(git hash-object 'verification/managed-array-guest-v1/corpus.mjs')" = 82c95d16096831ae92a4ee32d5645b28c8fb53d4
-          test "$(git hash-object 'compiler/Ores.Net.Compiler/Program.cs')" = 632dc69f1d97aa6570d4f75dfb18a7dfba7bb72d
+          test "$(git hash-object 'compiler/Ores.Net.Compiler/Program.cs')" = f6ea601d244b8607c7bd5085c9bf685b35f24ecb
           dotnet --list-sdks
           dotnet publish compiler/Ores.Net.Compiler/Ores.Net.Compiler.csproj -c Release -r linux-x64 --self-contained true -p:PublishAot=true -o "$RUNNER_TEMP/compiler"
           file "$RUNNER_TEMP/compiler/oresnet" | grep -F 'ELF 64-bit'
