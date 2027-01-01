@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Ores.Net.Runtime.Deploy;
 
@@ -27,6 +28,8 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
     private static readonly UTF8Encoding Utf8 = new(false, throwOnInvalidBytes: true);
 
     private readonly Socket _listener;
+    private readonly SafeFileHandle _alive;
+    private readonly Action<string>? _report;
     private readonly SocketReadinessReactor _reactor;
     private readonly HostContinuationScheduler _scheduler;
     private readonly CancellationTokenSource _stop = new();
@@ -45,17 +48,19 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         // Another process or an earlier run never has this number.
         internal ulong Namespace { get; } = BitConverter.ToUInt64(RandomNumberGenerator.GetBytes(sizeof(ulong))) | 1;
         internal long Issued, High;
+        internal string? Fault; // what its last failed tick said
         internal Receipt?[] Receipts { get; } = new Receipt?[ReceiptCapacity];
     }
 
     private sealed record Receipt(long Sequence, string Request, string Kind, AttoDeployOutcomeV1 Outcome, AttoDeployStateV1 After);
 
-    private AttoDeployEndpointV1(Socket listener, SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
-    { _listener = listener; _reactor = reactor; _scheduler = scheduler; }
+    private AttoDeployEndpointV1(Socket listener, SafeFileHandle alive, SocketReadinessReactor reactor, HostContinuationScheduler scheduler, Action<string>? report)
+    { _report = report; _listener = listener; _alive = alive; _reactor = reactor; _scheduler = scheduler; }
 
     /// <summary>Creates the socket, and replaces one that a dead process left.</summary>
     /// <exception cref="InvalidOperationException">The path cannot be used.</exception>
-    public static async Task<AttoDeployEndpointV1> OpenAsync(string path, SocketReadinessReactor reactor, HostContinuationScheduler scheduler)
+    public static async Task<AttoDeployEndpointV1> OpenAsync(string path, SocketReadinessReactor reactor, HostContinuationScheduler scheduler,
+        Action<string>? report = null)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(reactor);
@@ -63,12 +68,17 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         InvalidOperationException Unusable(Exception? inner = null) => new(
             "the actor control socket needs an unused absolute path in a directory that only this user can enter: " + path, inner);
         Socket? listener = null;
+        SafeFileHandle? alive = null;
         try
         {
             if (OperatingSystem.IsWindows() || !path.StartsWith('/') || Path.GetDirectoryName(path) is not { } directory) throw Unusable();
             uint user = UserId();
             if (FileOf(directory, follow: true) is not (FileKind.Directory, var owner, var access) || owner != user || (access & 0x3F) != 0) throw Unusable();
             var address = new UnixDomainSocketEndPoint(path);
+            // A live socket refuses connections too while many are waiting, so that
+            // alone does not prove its process dead. This lock ends with its process.
+            // The file stays, because another process may be about to lock it.
+            alive = File.OpenHandle(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             if (FileOf(path) is { } existing)
             {
                 if (existing.Kind != FileKind.Socket || existing.Owner != user || !await DeadAsync(address).ConfigureAwait(false)) throw Unusable();
@@ -77,12 +87,14 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
             listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified) { Blocking = false };
             listener.Bind(address);
             listener.Listen(8);
-            return new AttoDeployEndpointV1(listener, reactor, scheduler);
+            return new AttoDeployEndpointV1(listener, alive, reactor, scheduler, report);
         }
-        catch (Exception failure) when (failure is SocketException or ArgumentException or IOException or UnauthorizedAccessException)
+        catch (Exception failure)
         {
             listener?.Dispose();
-            throw Unusable(failure);
+            alive?.Dispose();
+            if (failure is SocketException or ArgumentException or IOException or UnauthorizedAccessException) throw Unusable(failure);
+            throw;
         }
     }
 
@@ -125,6 +137,7 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
         finally
         {
             _listener.Dispose(); // also removes its file
+            _alive.Dispose();
             _stop.Dispose();
         }
     }
@@ -229,15 +242,25 @@ public sealed partial class AttoDeployEndpointV1 : IAsyncDisposable
     {
         bool more = false;
         foreach (Entry entry in _entries)
-        {
-            more |= entry.Target.Tick(Environment.TickCount64);
-            if (entry.Images.Count == 0) continue;
-            AttoDeployStateV1 state = entry.Target.State();
-            foreach (object image in entry.Images.Keys.ToArray())
+            try { more |= Tick(entry); }
+            catch (Exception failure)
             {
-                if (ReferenceEquals(image, state.Stable) || ReferenceEquals(image, state.Candidate)) continue;
-                if (entry.Target.Retire(image)) entry.Images.Remove(image); else more = true;
+                // The other targets go on, and this one is asked again.
+                more = true;
+                if (entry.Fault != failure.Message) _report?.Invoke($"the rollout of {entry.Name} failed: {OneLine(entry.Fault = failure.Message)}");
             }
+        return more;
+    }
+
+    private static bool Tick(Entry entry)
+    {
+        bool more = entry.Target.Tick(Environment.TickCount64);
+        if (entry.Images.Count == 0) return more;
+        AttoDeployStateV1 state = entry.Target.State();
+        foreach (object image in entry.Images.Keys.ToArray())
+        {
+            if (ReferenceEquals(image, state.Stable) || ReferenceEquals(image, state.Candidate)) continue;
+            if (entry.Target.Retire(image)) entry.Images.Remove(image); else more = true;
         }
         return more;
     }
