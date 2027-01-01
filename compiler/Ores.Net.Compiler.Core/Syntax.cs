@@ -1802,6 +1802,17 @@ public static partial class OresParser
                     Expect(")");
                     return inner;
                 }
+                // Integer.div_trunc on two u64 values gives a u64 (the spec's
+                // sized-integer-division decision, rule 4).
+                if (Take("Integer"))
+                {
+                    Expect("."); Expect("div_trunc"); Expect("(");
+                    var dividend = ParseAdd(depth + 1);
+                    Expect(",");
+                    var divisor = ParseAdd(depth + 1);
+                    Expect(")");
+                    return new Binary('/', dividend, divisor);
+                }
                 string unsignedRaw = Current.Text;
                 string digits = unsignedRaw.Replace("_", "", StringComparison.Ordinal);
                 if (digits.Length == 0 || digits.Any(ch => ch is < '0' or > '9') ||
