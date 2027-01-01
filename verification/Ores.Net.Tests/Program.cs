@@ -67,6 +67,12 @@ if (args is ["--interfaces"])
     OwnedNominalNamespaceImportTests.Run();
     return;
 }
+if (args is ["--owned-nominal-call-site-ownership"])
+{
+    OwnedNominalCallSiteOwnershipTests.Run();
+    Console.WriteLine("NET_OWNED_NOMINAL_CALL_SITE_OWNERSHIP_PASS");
+    return;
+}
 if (args is ["--integer-div-trunc"])
 {
     IntegerDivTruncTests.Run();
@@ -1818,6 +1824,7 @@ SuiteLedger.Run("OwnedNominalControlMoveTests.Run", () => OwnedNominalControlMov
 SuiteLedger.Run("OwnedNominalLocalAuthorityTests.Run", () => OwnedNominalLocalAuthorityTests.Run());
 SuiteLedger.Run("OwnedNominalInterfaceTests.Run", () => OwnedNominalInterfaceTests.Run());
 SuiteLedger.Run("OwnedNominalGenericTests.Run", () => OwnedNominalGenericTests.Run());
+SuiteLedger.Run("OwnedNominalCallSiteOwnershipTests.Run", () => OwnedNominalCallSiteOwnershipTests.Run());
 SuiteLedger.Run("OwnedNominalNamespaceImportTests.Run", () => OwnedNominalNamespaceImportTests.Run());
 SuiteLedger.Run("OwnedNominalLifetimeTests.Run", () => OwnedNominalLifetimeTests.Run());
 SuiteLedger.Run("OwnedNominalBorrowReportTests.Run", () => OwnedNominalBorrowReportTests.Run());
