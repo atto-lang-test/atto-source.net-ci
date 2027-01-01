@@ -225,7 +225,7 @@ public static class CilEmitter
                 attributes: MethodBodyAttributes.InitLocals);
             return (bodyOffset, methodCode, localsBlob);
         }, entryName, hostCallIdentity: string.Join(";", program.Instructions
-            .Where(op => op.Opcode is IrOpcode.DotnetMathAbsI64 or IrOpcode.DotnetMathMaxI64 or
+            .Where(op => op.Opcode is IrOpcode.DotnetMathAbsI64 or IrOpcode.DotnetMathMaxI64 or IrOpcode.DotnetMathMinI64 or
                 IrOpcode.StrictRem or IrOpcode.StrictMod or IrOpcode.StrictPow)
             .Select(op => op.Opcode.ToString()).Distinct().Order(StringComparer.Ordinal)),
             unsignedResult: unsignedResult, taskStep: scheduling is not null,
@@ -304,6 +304,26 @@ public static class CilEmitter
     public static void EmitLibrary(VerifiedCfgModule module, string outputFile) =>
         CfgCilEmitter.EmitLibrary(module, outputFile);
 
+    // Until the untrusted 128-backedge safepoint emitter is complete, only a
+    // statically bounded, call-free, acyclic verified CFG may reach this
+    // explicitly opt-in prototype path. Never silently fall back to the
+    // normal (trusted) CFG emitter on an unsafe untrusted graph.
+    // This is a compiler admission gate, NOT a hostile-process sandbox.
+    public static void EmitLoopFreeUntrustedPrototypeLibrary(
+        VerifiedCfgFunction program, string outputFile)
+    {
+        UntrustedLoopFreeCfgAdmission.Require(program);
+        CfgCilEmitter.EmitLibrary(program, outputFile);
+    }
+
+    // This separate opt-in path instruments EVERY verified CFG block entry.
+    // 128 cheap countdown visits separate slow hard-fuel checks, and 4096
+    // visits cause a terminal CIL trap. It cannot suspend or preserve an
+    // actor turn across a native stack; keep it out of production paths.
+    public static void EmitMeteredUntrustedPrototypeLibrary(
+        VerifiedCfgFunction program, string outputFile) =>
+        CfgCilEmitter.EmitMeteredUntrustedPrototypeLibrary(program, outputFile);
+
     /// <summary>Build actual verified deterministic CIL in memory, with the
     /// same independent module linkage verification as file emission.</summary>
     public static byte[] BuildLibrary(VerifiedCfgModule module) =>
@@ -312,14 +332,16 @@ public static class CilEmitter
     private static int WriteVerifiedIr(VerifiedIrFunction program, InstructionEncoder il,
         MetadataBuilder metadata)
     {
-        // Only two exact, pure scalar framework signatures are available.
+        // Only three exact scalar framework signatures are available.
         // Reference assembly lookup is pinned to the existing System.Runtime
         // identity, never dynamic reflection or host object construction.
         MemberReferenceHandle mathAbs = default;
         MemberReferenceHandle mathMax = default;
+        MemberReferenceHandle mathMin = default;
         bool hasAbs = program.Instructions.Any(op => op.Opcode == IrOpcode.DotnetMathAbsI64);
         bool hasMax = program.Instructions.Any(op => op.Opcode == IrOpcode.DotnetMathMaxI64);
-        if (hasAbs || hasMax)
+        bool hasMin = program.Instructions.Any(op => op.Opcode == IrOpcode.DotnetMathMinI64);
+        if (hasAbs || hasMax || hasMin)
         {
             var math = metadata.AddTypeReference(
                 MetadataTokens.AssemblyReferenceHandle(1),
@@ -344,6 +366,18 @@ public static class CilEmitter
                     });
                 mathMax = metadata.AddMemberReference(math,
                     metadata.GetOrAddString("Max"), metadata.GetOrAddBlob(signature));
+            }
+            if (hasMin)
+            {
+                var signature = new BlobBuilder();
+                new BlobEncoder(signature).MethodSignature().Parameters(
+                    2, result => result.Type().Int64(), parameters =>
+                    {
+                        parameters.AddParameter().Type().Int64();
+                        parameters.AddParameter().Type().Int64();
+                    });
+                mathMin = metadata.AddMemberReference(math,
+                    metadata.GetOrAddString("Min"), metadata.GetOrAddBlob(signature));
             }
         }
         // Named signed-64 Integer.rem/mod/pow: closed static calls into the
@@ -416,6 +450,12 @@ public static class CilEmitter
                 case IrOpcode.DotnetMathAbsI64:
                     il.LoadLocal(operation.Left!.Value);
                     il.Call(mathAbs);
+                    break;
+                case IrOpcode.DotnetMathMinI64:
+                    il.LoadLocal(operation.Left!.Value);
+                    il.LoadLocal(operation.Right!.Value);
+                    il.Call(mathMin);
+                    maxStack = 2;
                     break;
                 case IrOpcode.DotnetMathMaxI64:
                     il.LoadLocal(operation.Left!.Value);
