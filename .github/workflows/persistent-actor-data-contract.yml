@@ -6,20 +6,12 @@ on:
       - 'scripts/verify_persistent_actor_data_contract.py'
       - 'scripts/test_persistent_actor_data_contract.py'
       - '.github/workflows/persistent-actor-data-contract.yml'
-      - 'runtime/Ores.Net.Runtime/ActorArena.cs'
-      - 'verification/Ores.Net.Tests/ActorArenaTests.cs'
-      - 'verification/Ores.Net.Tests/Program.cs'
-      - 'runtime/Ores.Net.Runtime/Ores.Net.Runtime.csproj'
   push:
     paths:
       - 'contracts/v1/persistent_actor_data_v1.json'
       - 'scripts/verify_persistent_actor_data_contract.py'
       - 'scripts/test_persistent_actor_data_contract.py'
       - '.github/workflows/persistent-actor-data-contract.yml'
-      - 'runtime/Ores.Net.Runtime/ActorArena.cs'
-      - 'verification/Ores.Net.Tests/ActorArenaTests.cs'
-      - 'verification/Ores.Net.Tests/Program.cs'
-      - 'runtime/Ores.Net.Runtime/Ores.Net.Runtime.csproj'
   workflow_dispatch:
 permissions:
   contents: read
