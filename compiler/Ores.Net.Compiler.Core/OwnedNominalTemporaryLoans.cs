@@ -17,7 +17,7 @@ public static partial class OresStructuredParser
 
         private bool HasManagedTemporaryStorage(NominalType type, HashSet<NominalType> path)
         {
-            if (type.Copy || type.Void || type == BytesType || type.Inverted) return true;
+            if (type.Copy || type.Void || type.Function || type == BytesType || type.Inverted) return true;
             if (!path.Add(type)) return false;
             try
             {
