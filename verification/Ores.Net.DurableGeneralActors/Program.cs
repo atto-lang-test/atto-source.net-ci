@@ -367,27 +367,32 @@ internal static class Checks
     private static void KilledAtRandomMomentsNothingIsLostOrAppliedTwice(int kills, int seed)
     {
         const int messages = 120;
-        var (file, log, random, killed) = (NewFile(), Path.Combine(_folder, "outputs.log"), new Random(seed), 0);
-        for (var run = 0; ; run++) {
-            Require(run < kills + 1, "the child finishes, seed " + seed);
-            var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardOutput = true };
-            if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet") start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Ores.Net.DurableGeneralActors.dll"));
-            foreach (var argument in new[] { "--child", file, log, messages.ToString(), new[] { "old", "both", "new", "both" }[run % 4] }) start.ArgumentList.Add(argument);
-            using var child = Process.Start(start)!;
-            if (killed < kills) {
-                Equal("ready", child.StandardOutput.ReadLine(), "child starts");
-                if (!child.WaitForExit(random.Next(5, 60))) { child.Kill(); killed++; } // SIGKILL
+        var (random, killed, done) = (new Random(seed), 0, 0);
+        // A fast machine finishes the messages before the last kill. It then starts again with a new file.
+        for (; killed < kills; done++) OneLife();
+        Console.WriteLine($"kills {killed}, files {done}");
+
+        void OneLife() {
+            var (file, log) = (NewFile(), Path.Combine(_folder, $"outputs{done}.log"));
+            for (var run = 0; ; run++) {
+                var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardOutput = true };
+                if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet") start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Ores.Net.DurableGeneralActors.dll"));
+                foreach (var argument in new[] { "--child", file, log, messages.ToString(), new[] { "old", "both", "new", "both" }[run % 4] }) start.ArgumentList.Add(argument);
+                using var child = Process.Start(start)!;
+                if (killed < kills) {
+                    Equal("ready", child.StandardOutput.ReadLine(), "child starts");
+                    if (!child.WaitForExit(random.Next(5, 60))) { child.Kill(); killed++; } // SIGKILL
+                }
+                Require(child.WaitForExit(120_000), "child ends");
+                if (child.ExitCode == 0) break;
+                Equal(137, child.ExitCode, "killed, not failed");
             }
-            Require(child.WaitForExit(120_000), "child ends");
-            if (child.ExitCode == 0) break;
-            Equal(137, child.ExitCode, "killed, not failed");
+            var model = Outputs(Enumerable.Range(1, messages).Select(Text).ToArray());
+            // A kill can cut a line short; the output is then delivered again in full.
+            var seen = File.ReadAllLines(log).Where(line => line.EndsWith(';')).Select(line => line[..^1]).ToArray();
+            foreach (var key in new[] { "x", "y" })
+                Same(model, seen.Where(line => line.StartsWith(key + " ")).Select(line => line[2..]).Distinct(), $"{key} after {killed} kills, seed {seed}");
         }
-        var model = Outputs(Enumerable.Range(1, messages).Select(Text).ToArray());
-        // A kill can cut a line short; the output is then delivered again in full.
-        var seen = File.ReadAllLines(log).Where(line => line.EndsWith(';')).Select(line => line[..^1]).ToArray();
-        foreach (var key in new[] { "x", "y" })
-            Same(model, seen.Where(line => line.StartsWith(key + " ")).Select(line => line[2..]).Distinct(), $"{key} after {killed} kills, seed {seed}");
-        Equal(kills, killed, "kills before the work was done, seed " + seed);
     }
 
     private static string Text(int n) => n % 5 == 0 ? "wait" : "t" + n;
