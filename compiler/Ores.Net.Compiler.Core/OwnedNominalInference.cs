@@ -42,7 +42,7 @@ public static partial class OresStructuredParser
                 if (!Mentions(formals[slot])) continue;
                 if (!HasOwnType(from, to))
                 {
-                    if (tokens[from].Text is "|" or "||") functions.Add((formals[slot].From, from));
+                    if (AtLambda(tokens, from)) functions.Add((formals[slot].From, from));
                     continue;
                 }
                 index = from;
@@ -70,7 +70,8 @@ public static partial class OresStructuredParser
             (int[] Parameters, int Result)? FunctionFormal(int at)
             {
                 List<Token> types = template.Scope.Tokens;
-                while (types[at].Text == "(" && types[at + 1].Text is "fnc" or "(") at++;
+                while (types[at].Text == "(" && (types[at + 1].Text is "fnc" or "(" || SuspendWord(types[at + 1].Text))) at++;
+                if (SuspendWord(types[at].Text)) at++;
                 if (types[at].Text == "fnc") at++;
                 if (types[at].Text != "(") return null;
                 int[] parameters = [.. Slices(types, at, signature: true).Select(slice => slice.From)];
@@ -175,7 +176,7 @@ public static partial class OresStructuredParser
         // statements, so they are not read twice.
         private bool HasOwnType(int from, int to)
         {
-            if (tokens[from].Text is "|" or "||" or "None" or "Ok" or "Err" or "[" or "fnc") return false;
+            if (AtLambda(tokens, from) || tokens[from].Text is "None" or "Ok" or "Err" or "[" or "fnc") return false;
             for (int at = from; at < to; at++)
                 if (tokens[at].Text is "await" or "{" or "|" or "spawn" or "select" or "match" or "trap" or "trap!" or "nb" or "->") return false;
             return true;
@@ -187,7 +188,11 @@ public static partial class OresStructuredParser
             Dictionary<Binding, BindingLiveness>[] flows = [.. exceptionalFlows.Select(flow => new Dictionary<Binding, BindingLiveness>(flow))];
             var (observer, effects, temporaries) = (borrowObserver, evaluatedEffects, callTemporaries.Count);
             borrowObserver = null;
-            NominalType type = ElementOf(Expression().Type);
+            bool priorTrial = onlyTheType;
+            onlyTheType = true;
+            NominalType type;
+            try { type = ElementOf(Expression().Type); }
+            finally { onlyTheType = priorTrial; }
             borrowObserver = observer;
             evaluatedEffects = effects;
             callTemporaries.RemoveRange(temporaries, callTemporaries.Count - temporaries);

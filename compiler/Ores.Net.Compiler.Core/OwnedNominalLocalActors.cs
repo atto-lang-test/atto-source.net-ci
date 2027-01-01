@@ -67,12 +67,12 @@ public static partial class OresStructuredParser
                 Binding? binding = scopes.Take(scopes.Count - 1).Skip(Math.Max(0, floor))
                     .Select(scope => scope.GetValueOrDefault(name)).FirstOrDefault(found => found is not null);
                 if (binding is null || !binding.Type.Owned || !binding.Live || ContainsNioOwner(binding.Type)) continue;
+                RequireOneTask(binding.Type);
                 if (!binding.Owns)
                     throw Error("OWNERSHIP", $"a task takes over the objects that it uses, and `{name}` is only lent here");
                 if (binding.MovedProjections.Count != 0) throw Error("MOVED", $"part of `{name}` has already moved");
                 if (HasConflictingLoan(BindingPlace(binding), mutable: true))
                     throw Error("BORROW", $"a task cannot take over `{name}` while it is borrowed");
-                RequireOneTask(binding.Type);
                 if (moved.Count == 16) throw Error("LIMIT", "a task can take over 16 objects");
                 borrowObserver?.Unavailable("a task that takes over objects requires its ownership graph");
                 binding.Live = false;
@@ -451,7 +451,7 @@ public static partial class OresStructuredParser
             string code = $"{CallableCode(helper)}({state}{args}{(args.Length == 0 ? "" : ", ")}{context})";
             if (actor.Mail is not null && (helper.Suspend || parksForOutput.Contains(helper)))
             {
-                if (HasActiveLocalLoans || callLoans.Count != 0)
+                if (HasActiveLocalLoans || HasCallLoans)
                     throw Error("BORROW", "suspending actor method cannot retain an active loan");
                 if (helper.Suspend)
                     return new Value(new NominalType("Future", helper.Result), Access.Owned,
@@ -510,7 +510,7 @@ public static partial class OresStructuredParser
 
         private Value ReadSourceTask(bool discard = false)
         {
-            if (method!.ActorKey is not null || inStateGuard || HasActiveLocalLoans || callLoans.Count != 0)
+            if (method!.ActorKey is not null || inStateGuard || HasActiveLocalLoans || HasCallLoans)
                 throw Error("EFFECT", "a task requires a function without active loans, outside an actor");
             // Without `<T>`, the type comes from what the task is used as, or from its first `return`.
             NominalType? wanted = discard ? null : expectedExpression;
@@ -608,7 +608,7 @@ public static partial class OresStructuredParser
             {
                 Expect("await");
                 Value future = Prefix(awaitOperand: true);
-                if (inStateGuard || !method.Suspend || !future.Type.Future || HasActiveLocalLoans || callLoans.Count != 0)
+                if (inStateGuard || !method.Suspend || !future.Type.Future || HasActiveLocalLoans || HasCallLoans)
                     throw Error("TRAP", "actor trap await requires an admitted suspension without active loans");
                 NominalType payload = future.Type.Argument!;
                 future = ConsumeIntrinsicReceiver(future);
