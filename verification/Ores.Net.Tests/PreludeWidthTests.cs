@@ -7,6 +7,8 @@ using Ores.Net.Compiler;
 internal static class PreludeWidthTests
 {
     private static readonly string[] Same = ["int", "i64", "int64"];
+    private static readonly string[] Sized = ["i8", "int8", "i16", "int16", "i32", "int32",
+        "u8", "uint8", "u16", "uint16", "u32", "uint32", "u64", "uint64"];
     // A second function selects the structured reader.
     private const string Keep = "fnc keep(int x): int { return x; } ";
 
@@ -29,13 +31,10 @@ internal static class PreludeWidthTests
         var tooBig = Keep + "fnc main(): int64 { val i64 n = 9223372036854775807; return keep(n) + 1; }";
         if (Execute(tooBig) is not OverflowException) throw new Exception("int64 must trap on overflow");
 
-        foreach (var (name, canonical) in new[]
+        foreach (var name in Sized)
         {
-            ("i8", "i8"), ("int8", "i8"), ("i16", "i16"), ("int16", "i16"), ("i32", "i32"), ("int32", "i32"),
-            ("u8", "u8"), ("uint8", "u8"), ("u16", "u16"), ("uint16", "u16"), ("u32", "u32"), ("uint32", "u32"),
-            ("u64", "u64"), ("uint64", "u64")
-        })
-        {
+            var canonical = name.Replace("uint", "u", StringComparison.Ordinal)
+                .Replace("int", "i", StringComparison.Ordinal);
             var expected = $"E_CORE_TYPE_LOWERING_UNSUPPORTED: core/primitive/{canonical} ";
             Deny($"{Keep}fnc main(): int {{ val {name} n = 42; return keep(42); }}", expected);
             Deny($"fnc id({name} n): int {{ return 42; }} fnc main(): int {{ return 42; }}", expected);
@@ -65,6 +64,28 @@ internal static class PreludeWidthTests
             if (Actor(t) != Actor("int")) throw new Exception("Actor source differs for " + t);
             if (!Task(t).SequenceEqual(Task("int"))) throw new Exception("Task source differs for " + t);
         }
+
+        // Nominal programs, including type aliases.
+        string Nominal(string t) => OresStructuredParser.EmitOwnedNominalCSharp($$"""
+            type Count = {{t}};
+            define class Box as pub val {{t}} size = 1; end
+            fnc add({{t}} a, Count b): {{t}} { return a + b; }
+            pub fnc main(): int { let Box box = new Box(); let {{t}} n = 41; return add(n, box.size); }
+            """);
+        foreach (var t in Same)
+            if (Nominal(t) != Nominal("int")) throw new Exception("Nominal source differs for " + t);
+        foreach (var name in Sized)
+            foreach (var source in new[]
+            {
+                $"type Count = {name}; pub fnc main(): int {{ return 0; }}",
+                $"pub fnc main(): int {{ let int {name} = 1; return 0; }}",
+                $"define class {name} as pub val int x = 1; end pub fnc main(): int {{ return 0; }}"
+            })
+            {
+                try { _ = OresStructuredParser.EmitOwnedNominalCSharp(source); }
+                catch (FormatException) { continue; }
+                throw new Exception("Accepted " + source);
+            }
 
         // Verified refinements read the same names.
         foreach (var t in Same)
