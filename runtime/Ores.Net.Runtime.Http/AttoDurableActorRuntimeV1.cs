@@ -61,25 +61,40 @@ public sealed class AttoDurableActorRuntimeV1 : IAsyncDisposable
     {
         internal readonly SourceActorVersion Version;
         private readonly HashSet<string> _types;
-        internal override string Schema { get; }
+        private readonly Dictionary<string, AttoDurableEnumTypeV1> _enums = new(StringComparer.Ordinal);
+        /// <summary>The types of the fields as a descriptor has them.</summary>
+        private readonly string[] _fieldTypes;
+        internal override string Descriptor { get; }
+        internal override IReadOnlyDictionary<string, AttoDurableEnumTypeV1> Enums => _enums;
 
         internal DurableCode(SourceActorVersion version, string actorType)
         {
             if (version.Name != actorType) throw Refuse("the code is not for actor type " + actorType);
             if (version.Initial.Count != 0 || version.Create is null) throw Refuse("init has parameters, and a key has no values for them");
-            if (version.Messages is null || version.Messages.Any(message => !Saved(message.Definition)))
+            if (version.Messages is null || version.Messages.Any(message => !Scalar(message.Definition)))
                 throw Refuse("it receives a type that cannot be saved yet: only int, bool and String can");
-            if (version.Fields.FirstOrDefault(field => !Saved(field.Type)) is { } other)
-                throw Refuse($"state field {other.Name} cannot be saved yet: only int, bool and String can");
+            if (version.Fields.FirstOrDefault(field => TypeName(field.Type) is null) is { } other)
+                throw Refuse($"state field {other.Name} cannot be saved yet: only int, bool, String and enums of these can");
             Version = version;
+            _fieldTypes = [.. version.Fields.Select(field => TypeName(field.Type)!)];
+            // A block may read an enum that no field of this version has.
+            foreach (SourceActorField field in version.UpgradesFrom.Concat(version.DowngradesTo).SelectMany(block => block.Fields)) TypeName(field.Type);
             _types = [.. version.Messages.Select(message => message.Definition)];
-            Schema = SchemaOf($"atto.actor.state.v1|{actorType}|" + string.Concat(version.Fields.Select((field, i) =>
-                $"{i}:{field.Name}:{field.Type}:{(field.Fixed ? "let" : "mut")}|")));
+            Descriptor = $"atto.actor.state.v1|{actorType}|" + string.Concat(version.Fields.Select((field, i) =>
+                $"{i}:{field.Name}:{_fieldTypes[i]}:{(field.Fixed ? "let" : "mut")}|"));
 
             ArgumentException Refuse(string why) => new($"actor {version.Name}: {why}", nameof(version));
         }
 
-        private static bool Saved(string type) => type is "int" or "bool" or "String";
+        private static bool Scalar(string type) => type is "int" or "bool" or "String";
+
+        /// <summary>A type as a descriptor has it, or null if its values cannot be saved.</summary>
+        private string? TypeName(string definition)
+        {
+            if (Scalar(definition)) return definition;
+            if (AttoDurableEnumTypeV1.Of(definition) is not { } known) return null;
+            return _enums.TryAdd(known.Name, known) || _enums[known.Name].Definition == known.Definition ? known.Name : null;
+        }
 
         internal override bool SameAs(AttoDurableCodeV1 other) => other is DurableCode { Version: var version } && ReferenceEquals(Version, version);
 
@@ -95,25 +110,29 @@ public sealed class AttoDurableActorRuntimeV1 : IAsyncDisposable
             return _types.Contains(type) ? null : $"this version does not receive {type}";
         }
 
-        internal override string? StateProblem(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions)
-        {
-            if (schema != Schema) return Reasons(Saver(schema, saved, versions).RefusalsTo(Version));
-            return saved.Select(field => (field.Name, field.Type)).SequenceEqual(Version.Fields.Select(field => (field.Name, field.Type))) ? null
-                : "the saved state does not have this actor's fields";
-        }
+        internal override string? StateProblem(AttoDurableSavedV1 saved, IReadOnlyList<AttoDurableCodeV1> versions) =>
+            saved.Schema == Schema ? null : Reasons(Saver(saved, versions).RefusalsTo(Version));
 
         private static string? Reasons(IReadOnlyList<string> refusals) =>
             refusals.Count == 0 ? null : "saved by a version with another state schema: " + string.Join("; ", refusals);
 
         /// <summary>The version that saved this state, as far as an upgrade needs to know it.</summary>
-        internal SourceActorVersion Saver(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions) =>
-            versions.OfType<DurableCode>().FirstOrDefault(code => code.Schema == schema)?.Version is { } known ? known
+        internal SourceActorVersion Saver(AttoDurableSavedV1 saved, IReadOnlyList<AttoDurableCodeV1> versions) =>
+            versions.OfType<DurableCode>().FirstOrDefault(code => code.Schema == saved.Schema)?.Version is { } known ? known
             // Not `with`: that would copy what the version has already worked out about its own fields.
             : new(Version.Name, Version.Kind, Version.Serial, Version.Initial, Version.Messages,
-                saved.Select(field => new SourceActorField(field.Name, field.Type)).ToArray(), Version.Resume, Version.Restart, [], []);
+                // An enum that this version does not have differs from every enum that it has.
+                saved.Fields(this).Select(field => new SourceActorField(field.Name, _enums.GetValueOrDefault(field.Type)?.Definition ?? field.Type)).ToArray(),
+                Version.Resume, Version.Restart, [], []);
 
-        internal AttoDurableFieldV1[] FieldsOf(object?[] values) => Version.Fields.Zip(values, (field, value) =>
-            new AttoDurableFieldV1(field.Name, field.Type == "bool" ? (long)value! != 0 : value!)).ToArray();
+        internal AttoDurableFieldV1[] FieldsOf(object?[] values) => values.Select((value, i) => new AttoDurableFieldV1(Version.Fields[i].Name,
+            _enums.TryGetValue(_fieldTypes[i], out var known) ? known.Value(value!) : _fieldTypes[i] == "bool" ? (long)value! != 0 : value!)).ToArray();
+
+        internal object?[] Kept(AttoDurableFieldV1[] fields) => fields.Select(field => field.Value switch {
+            bool flag => flag ? 1L : 0L,
+            AttoDurableEnumV1 one => one.Type.Kept(one),
+            _ => field.Value
+        }).ToArray();
     }
 
     private sealed class DurableNode(DurableCode code, SourceHttpEnvironment environment) : AttoDurableNodeV1
@@ -131,13 +150,13 @@ public sealed class AttoDurableActorRuntimeV1 : IAsyncDisposable
             finally { actor.Abandon(); }
         }
 
-        internal override async ValueTask<object> Start(string schema, AttoDurableFieldV1[] saved, IReadOnlyList<AttoDurableCodeV1> versions)
+        internal override async ValueTask<object> Start(AttoDurableSavedV1 saved, IReadOnlyList<AttoDurableCodeV1> versions)
         {
-            object?[] values = saved.Select(field => field.Value is bool flag ? flag ? 1L : 0L : field.Value).ToArray();
+            object?[] values = code.Kept(code.Read(saved, versions));
             return await ReadyAsync(start =>
             {
                 // On the new actor's own turn, because a migration block is guest code.
-                if (schema != code.Schema) values = code.Saver(schema, saved, versions).Migrate(code.Version, values);
+                if (saved.Schema != code.Schema) values = code.Saver(saved, versions).Migrate(code.Version, values);
                 return Task.FromResult(code.Version.Resume(new SourceLocalActorContext(start.Actor) { Stored = values }));
             }).ConfigureAwait(false);
         }

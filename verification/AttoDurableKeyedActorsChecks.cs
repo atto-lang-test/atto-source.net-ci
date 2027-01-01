@@ -50,6 +50,8 @@ internal static partial class AttoDurableKeyedActorsChecks
         }
 
         public bool Exists(AttoDurableAddressV1 a) => real.Exists(a);
+        public void DescribeState(string schema, string descriptor) => real.DescribeState(schema, descriptor);
+        public string? StateDescription(string schema) => real.StateDescription(schema);
         public bool Bootstrap(AttoDurableAddressV1 a, string schema, byte[] state) => real.Bootstrap(a, schema, state);
         public bool Enqueue(AttoDurableAddressV1 a, AttoDurableRecordV1 message) => real.Enqueue(a, message);
         public AttoDurableActivationV1 Activate(AttoDurableAddressV1 a) => real.Activate(a);

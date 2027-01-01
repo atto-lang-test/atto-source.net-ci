@@ -2,7 +2,8 @@
 // several outputs per message, and receives that wait. The actor is ledger.atto
 // in several versions, compiled. Its state lists every message it handled, so a
 // message that was lost, repeated or reordered shows in what it sends.
-// Arguments: [kills [seed]]
+// gauge.atto keeps enums.
+// Arguments: [kills [seed]], or a part of the names of the checks to run
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Ores.Net.Runtime.Deploy;
@@ -13,6 +14,8 @@ using Resume = Ores.Net.Runtime.Deploy.AttoDurableResumeV1;
 
 if (args is ["--child", var file, var log, var messages, var versions])
     await Checks.ChildAsync(file, log, int.Parse(messages), versions);
+else if (args is [var only] && !int.TryParse(only, out _))
+    await Checks.RunAsync(0, 0, only);
 else
     await Checks.RunAsync(args.Length > 0 ? int.Parse(args[0]) : 20, args.Length > 1 ? int.Parse(args[1]) : Environment.TickCount);
 
@@ -21,7 +24,9 @@ internal static class Checks
     private static readonly SourceActorVersion V1 = LedgerV1.ProgramActors.Versions.Single(), V2 = LedgerV2.ProgramActors.Versions.Single(),
         OneWay = LedgerOneWay.ProgramActors.Versions.Single(), Fails = LedgerFails.ProgramActors.Versions.Single(),
         Numbers = LedgerNumbers.ProgramActors.Versions.Single(), WithInit = LedgerInit.ProgramActors.Versions.Single(),
-        StartFails = LedgerStartFails.ProgramActors.Versions.Single(), Mixed = LedgerMixed.ProgramActors.Versions.Single();
+        StartFails = LedgerStartFails.ProgramActors.Versions.Single(), Mixed = LedgerMixed.ProgramActors.Versions.Single(),
+        Gauge = LedgerGaugeV1.ProgramActors.Versions.Single(), GaugeMore = LedgerGaugeMore.ProgramActors.Versions.Single(),
+        GaugeTone = LedgerGaugeTone.ProgramActors.Versions.Single(), GaugeChanged = LedgerGaugeChanged.ProgramActors.Versions.Single();
     private static string _folder = "";
     private static int _files;
 
@@ -61,7 +66,7 @@ internal static class Checks
         private Host(string file, AttoDurableActorRuntimeV1 actors, int shards, SourceActorVersion[] nodes, SourceActorVersion? newer)
         {
             (_store, _actors) = (new(file), actors);
-            Table = new(_store, "tenant", "test", "Ledger", shards, nodes.Select((code, i) => actors.Node("ab"[i].ToString(), code)).ToArray(),
+            Table = new(_store, "tenant", "test", nodes[0].Name, shards, nodes.Select((code, i) => actors.Node("ab"[i].ToString(), code)).ToArray(),
                 (key, id, value) => {
                     Out.Enqueue((key, $"{id}={value}"));
                     OnOutput?.Invoke(key, $"{id}={value}");
@@ -325,6 +330,110 @@ internal static class Checks
         }
     }
 
+    /// <summary>The same for the enums of gauge.atto. Java's AttoDurableGeneralActorsGuestTest stores these for the same messages.</summary>
+    private static async Task EnumsAreTheSameAsJavasAsync()
+    {
+        const string schema = "state:f5afa2eb362b005f6a529f2ff4c7314414f2ebb190ce4c51de08ac5a9359f884";
+        const string descriptor = "atto.actor.state.v1|Gauge|0:unit:Unit#7aedffe574b6d1560accc79212ce685f:mut|1:level:Level#0e08c845c9ce0f634afa9cd85473e46d:mut|";
+        string[] states = ["4154544F41533031000000020004756E6974040004466F6F7400056C6576656C04000448696768010000000000000002040004466F6F74",
+            "4154544F41533031000000020004756E6974040004466F6F7400056C6576656C0400054E616D656402010300000009C3A4E282ACF09F9880"];
+        AttoDurableAddressV1 At(string key) => new("tenant", "test", "Gauge", key);
+        var file = NewFile();
+        await using (var h = await Host.OpenAsync(file, Gauge)) {
+            await h.TellAsync("k1", 0, "up", "up");
+            await h.TellAsync("k2", 0, "up", "ä€😀");
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(["m1/0=0", "m1/1=high", "m2/0=1", "m2/1=high"], h.Of("k1"), "k1");
+            Same(["m1/0=0", "m1/1=high", "m2/0=1", "m2/1=ä€😀"], h.Of("k2"), "k2");
+        }
+        using (var store = new AttoSqliteActorStoreV1(file)) {
+            Equal(descriptor, store.StateDescription(schema), "descriptor");
+            for (var k = 0; k < 2; k++) {
+                var saved = store.Activate(At("k" + (k + 1))).Snapshot;
+                Equal(schema, saved.Schema, "schema");
+                Equal(states[k], Convert.ToHexString(saved.State), "state");
+                store.Bootstrap(At("j" + (k + 1)), schema, Convert.FromHexString(states[k]));
+                store.Enqueue(At("j" + (k + 1)), new("m3", "Sup"u8.ToArray()));
+            }
+        }
+        await using (var h = await Host.OpenAsync(file, Gauge)) {
+            foreach (var key in new[] { "j1", "j2" }) h.Table.Resume(key, Resume.Retry);
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(["m3/0=2", "m3/1=high"], h.Of("j1"), "continued");
+            Same(["m3/0=100", "m3/1=high"], h.Of("j2"), "continued");
+        }
+    }
+
+    private static async Task EnumsAreConvertedAsync()
+    {
+        var file = NewFile();
+        await using (var h = await Host.OpenAsync(file, Gauge)) {
+            await h.TellAsync("high", 0, "up", "up");
+            await h.TellAsync("text", 0, "é");
+            await h.RunAllAsync();
+        }
+        AttoDurableUpgradeCheckV1 Check(SourceActorVersion version, SourceActorVersion? newer = null)
+        {
+            using var store = new AttoSqliteActorStoreV1(file);
+            return AttoDurableKeyedActorsV1.Check(store, "tenant", "test", "Gauge", version, newer);
+        }
+        Require(Check(Gauge).Ok && Check(GaugeMore).Ok && Check(GaugeTone).Ok, "these can continue");
+        Require(Check(GaugeChanged).States.Single().Problem!.Contains("field 'level' changed its type"), "an enum with one more case");
+        await using (var h = await Host.OpenAsync(file, GaugeChanged)) {
+            await h.TellAsync("high", 2, "a");
+            Require((await h.RunAllAsync())?.Failure?.Message.Contains("field 'level' changed its type") == true, "such a key stops");
+        }
+        await using (var h = await Host.OpenAsync(file, Gauge, GaugeTone, shards: 1)) {
+            await h.Table.MoveAsync(0, "b", 1);
+            h.Table.Resume("high", Resume.Retry);
+            await h.TellAsync("text", 1, "up");
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(["m3/0=12", "m3/1=a"], h.Of("high"), "converted by the block");
+            Same(["m2/0=100", "m2/1=high"], h.Of("text"), "converted by the block");
+        }
+        Require(!Check(Gauge).Ok && Check(Gauge, GaugeTone).Ok, "only the newer version has the way back");
+        await using (var h = await Host.OpenAsync(file, Gauge, newer: GaugeTone)) {
+            await h.TellAsync("high", 3, "up");
+            await h.TellAsync("text", 2, "up");
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(["m4/0=100", "m4/1=high"], h.Of("high"), "converted back");
+            Same(["m3/0=91", "m3/1=high"], h.Of("text"), "converted back"); // 101 - 10
+        }
+        await using (var h = await Host.OpenAsync(file, GaugeMore)) {
+            await h.TellAsync("high", 4, "up");
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(["m5/0=101", "m5/1=high"], h.Of("high"), "carried next to a new field");
+        }
+    }
+
+    /// <summary>State that was saved before the store kept descriptions: enough for a conversion, unless there is an enum in it.</summary>
+    private static async Task StateWithoutADescriptionIsConvertedIfItsBytesSayEnoughAsync()
+    {
+        var file = NewFile();
+        using (var store = new AttoSqliteActorStoreV1(file)) {
+            foreach (var (type, schema, state) in new[] {
+                ("Ledger", "state:f444e88e2b382206d60b8078b2928e216f76a77caa87b3b33b15721a2796ea7e", "4154544F415330310000000300036C6F67030000000673746172742C0005636F756E7401000000000000000000036F64640200"),
+                ("Gauge", "state:f5afa2eb362b005f6a529f2ff4c7314414f2ebb190ce4c51de08ac5a9359f884", "4154544F41533031000000020004756E6974040004466F6F7400056C6576656C04000448696768010000000000000002040004466F6F74") })
+                store.Bootstrap(new("tenant", "test", type, "x"), schema, Convert.FromHexString(state));
+        }
+        await using (var h = await Host.OpenAsync(file, V2)) {
+            await h.TellAsync("x", 0, "a");
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(Outputs("a"), h.Of("x"), "converted");
+        }
+        await using (var h = await Host.OpenAsync(file, GaugeMore)) {
+            await h.TellAsync("x", 0, "a");
+            Require((await h.RunAllAsync())?.Failure?.Message.Contains("field unit of the saved state holds an enum") == true, "the reason");
+        }
+        await using (var h = await Host.OpenAsync(file, Gauge)) { // the version that saved it knows its enums
+            h.Table.Resume("x", Resume.Retry);
+            Require(await h.RunAllAsync() is null, "nothing stops");
+            Same(["m1/0=2", "m1/1=a"], h.Of("x"), "continued");
+        }
+        using (var store = new AttoSqliteActorStoreV1(file))
+            Require(AttoDurableKeyedActorsV1.Check(store, "tenant", "test", "Gauge", GaugeMore).Ok, "and has left the description");
+    }
+
     /// <summary>More keys than a compiled program may have actors, and then all of them again.</summary>
     private static async Task ManyKeysRunAsync()
     {
@@ -418,14 +527,15 @@ internal static class Checks
         await h.RunAllAsync();
     }
 
-    internal static async Task RunAsync(int kills, int seed)
+    internal static async Task RunAsync(int kills, int seed, string only = "")
     {
         _folder = Directory.CreateTempSubdirectory("atto-durable-").FullName;
         try {
             foreach (var check in new Func<Task>[] { StateAndUnreadMessagesSurviveARestartAsync, AFailureStopsOnlyItsKeyAndNothingOfItLeavesAsync,
                 ATakeoverDoesNotWaitForAReceiveThatWaitsAsync, AWaitingReceiveHoldsNoThreadAsync, OnStartRunsOnceForSeveralFirstMessagesAsync, ABlockConvertsSavedStateAndAnotherGoesBackAsync, AFailedBlockStopsTheKeyAndChangesNothingAsync,
-                TwoVersionsRunSideBySideAsync, OneKeyReceivesEveryTypeAsync, AVersionIsCheckedBeforeItRunsAsync, CodeThatCannotBeSavedIsRefusedAsync, SavedStateIsTheSameAsJavasAsync,
+                TwoVersionsRunSideBySideAsync, OneKeyReceivesEveryTypeAsync, AVersionIsCheckedBeforeItRunsAsync, CodeThatCannotBeSavedIsRefusedAsync, SavedStateIsTheSameAsJavasAsync, EnumsAreTheSameAsJavasAsync, EnumsAreConvertedAsync, StateWithoutADescriptionIsConvertedIfItsBytesSayEnoughAsync,
                 ManyKeysRunAsync, NothingIsLostRepeatedOrReorderedWhileShardsMoveAsync }) {
+                if (!check.Method.Name.Contains(only)) continue;
                 var clock = Stopwatch.StartNew();
                 await check().WaitAsync(TimeSpan.FromMinutes(3));
                 Console.WriteLine($"ok {check.Method.Name} {clock.ElapsedMilliseconds} ms");
