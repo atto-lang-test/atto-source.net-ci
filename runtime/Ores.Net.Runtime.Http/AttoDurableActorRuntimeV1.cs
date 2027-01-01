@@ -146,7 +146,7 @@ public sealed class AttoDurableActorRuntimeV1 : IAsyncDisposable
         private async Task<SourceMailActorRef> ReadyAsync(Func<SourceLocalActorContext, Task<SourceMailActorBehavior>> factory)
         {
             SourceMailActorRef actor = environment.SpawnDurableActor(code.Version, factory);
-            await actor.GetReady().ConfigureAwait(false);
+            await actor.Ready.ConfigureAwait(false);
             return actor;
         }
 

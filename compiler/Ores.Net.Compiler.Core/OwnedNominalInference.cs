@@ -70,6 +70,7 @@ public static partial class OresStructuredParser
             (int[] Parameters, int Result)? FunctionFormal(int at)
             {
                 List<Token> types = template.Scope.Tokens;
+                while (types[at].Text == "Sendable" && types[at + 1].Text == "<") at += 2;
                 while (types[at].Text == "(" && (types[at + 1].Text is "fnc" or "(" || SuspendWord(types[at + 1].Text))) at++;
                 if (SuspendWord(types[at].Text)) at++;
                 if (types[at].Text == "fnc") at++;
@@ -108,7 +109,7 @@ public static partial class OresStructuredParser
             void Unify(int at, NominalType actual)
             {
                 List<Token> types = template.Scope.Tokens;
-                if (actual.Function && FunctionFormal(at) is { } signature)
+                if (actual.Callable && FunctionFormal(at) is { } signature)
                 {
                     foreach (var (parameter, type) in signature.Parameters.Zip(ParameterTypes(actual))) Unify(parameter, type);
                     Unify(signature.Result, actual.Argument!);
@@ -140,10 +141,11 @@ public static partial class OresStructuredParser
             for (int at = open; source[at].Text.Length != 0; at++)
             {
                 string text = source[at].Text;
-                // The commas between the parameters of a lambda.
-                if (!signature && text == "|" && at == from)
+                // The commas between the parameters of a lambda, and in its result type.
+                if (!signature && text is ("|" or "||") && (at == from || at == from + 1 && SuspendWord(source[from].Text)))
                 {
-                    at = source.FindIndex(at + 1, token => token.Text is "|" or "");
+                    if (text == "|") at = source.FindIndex(at + 1, token => token.Text is "|" or "");
+                    if (source[at].Text.Length != 0 && source[at + 1].Text == ":") at = source.FindIndex(at + 1, token => token.Text is "->" or "");
                     if (source[at].Text.Length == 0) break;
                     continue;
                 }
@@ -168,7 +170,7 @@ public static partial class OresStructuredParser
                 string text = source[at].Text;
                 depth += text == "<" ? 1 : text == ">" ? -1 : 0;
                 if (depth == 0) return signature || source[at + 1].Text == "(" ? at : 0;
-                if (text is not ("<" or ">" or "," or "." or "(" or ")" or "=>") && !char.IsAsciiLetter(text.FirstOrDefault())) return 0;
+                if (text is not ("<" or ">" or "," or "." or "(" or ")" or "=>" or "->") && !char.IsAsciiLetter(text.FirstOrDefault())) return 0;
             }
         }
 

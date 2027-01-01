@@ -82,6 +82,11 @@ if (args is ["--interfaces"])
     OwnedNominalNamespaceImportTests.Run();
     return;
 }
+if (args is ["--lambdas"])
+{
+    OwnedNominalLambdaTests.Run();
+    return;
+}
 if (args is ["--inverted"])
 {
     OwnedNominalInvertedTests.Run();

@@ -12,6 +12,7 @@ public static partial class OresStructuredParser
         private static readonly NominalType SendAckType = new("$SendAck");
         private static readonly NominalType SendErrorType = new("$SendError");
         private readonly HashSet<string> mailActorKeys = new(StringComparer.Ordinal);
+        private bool HasActors => localActors.Count != 0 || httpActors.Count != 0 || mailActorKeys.Count != 0;
         private readonly Dictionary<string, (SourceScope Scope, int At)> forwardActors = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Dictionary<string, Method>> mailHelpers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Class> attachedStates = new(StringComparer.Ordinal);
@@ -28,6 +29,9 @@ public static partial class OresStructuredParser
         // loop, so the list is completed at the end of the function.
         private readonly List<(string Code, string Type, string Kind)[]> savedAwaits = [];
         private readonly HashSet<string> capturedLocals = new(StringComparer.Ordinal);
+
+        // Stands for an `await` until the locals to save around it are known.
+        private const char SavedAwaitMark = '\u0001';
 
         private string SavedAwait(string save, string arguments)
         {

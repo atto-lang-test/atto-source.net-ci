@@ -29,12 +29,19 @@ public static partial class OresStructuredParser
         private bool ContainsFuture(NominalType type, HashSet<string>? visited = null)
         {
             if (type.Future) return true;
+            if (type.Sendable) return false;
             if (type.Argument is { } argument && ContainsFuture(argument, visited) ||
                 type.Error is { } error && ContainsFuture(error, visited)) return true;
             if (!classes.TryGetValue(type.Name, out Class? declaration)) return false;
             visited ??= new HashSet<string>(StringComparer.Ordinal);
             return visited.Add(type.Name) && declaration.Fields.Any(field => ContainsFuture(field.Type, visited));
         }
+
+        // A function that returns a Future, or can store one in an object of its caller,
+        // leaves its tasks to the scope of its caller. Its own scope would cancel them.
+        private bool HandsOutFutures(Method declaration) => ContainsFuture(declaration.Result) ||
+            declaration is { MutableReceiver: true, Owner: { } owner } && ContainsFuture(new NominalType(owner)) ||
+            declaration.Parameters.Any(parameter => parameter.Mode == ParameterMode.MutBorrow && ContainsFuture(parameter.Type));
 
         // A task used as a Future gives up its handle and keeps its result and `cancel()`.
         private Value TaskReceipt(Value value, NominalType type) =>
@@ -399,6 +406,7 @@ public static partial class OresStructuredParser
                     receiver.Code + (member == "message" ? ".Message" : member == "code" ? ".Code" : ".Sequence"));
             if (receiver.Type.Name == "Future")
             {
+                if (member == "map") return MapFuture(receiver);
                 EnsureReadable(receiver);
                 Expect("("); Expect(")");
                 if (member == "cancel") return new Value(Void, Access.Value, receiver.Code + ".Cancel()");
@@ -406,6 +414,7 @@ public static partial class OresStructuredParser
             }
             if (receiver.Type.Name == "TaskFuture")
             {
+                if (member == "map") return MapFuture(receiver);
                 Expect("("); Expect(")");
                 if (member is "cancel_task" or "cancel") return new Value(Void, Access.Value, receiver.Code + ".Cancel()");
                 if (member == "get_ready") return new Value(new NominalType("Future", receiver.Type.Argument), Access.Owned,
@@ -532,6 +541,8 @@ public static partial class OresStructuredParser
             var ownedCaptures = new List<(Binding Original, Binding Child)>();
             int priorLoopFloor = loopBreakFloor;
             loopBreakFloor = loops.Count;
+            bool priorFinally = inFinally;
+            inFinally = false;
             output = new StringBuilder();
             taskCaptureScope = scopes.Count;
             parentTaskCaptureScope = priorCapture;
@@ -563,6 +574,7 @@ public static partial class OresStructuredParser
                 LeaveScope(); borrowObserver?.LeaveChild(); method = priorMethod; output = priorOutput; taskCaptureScope = priorCapture;
                 parentTaskCaptureScope = priorParentCapture; taskOwnedCaptures = priorOwnedCaptures;
                 loopBreakFloor = priorLoopFloor;
+                inFinally = priorFinally;
             }
             string discardArgument = discard ? ", discard: true" : "";
             // The handle of a task without a value carries an unused `true`.
@@ -627,6 +639,9 @@ public static partial class OresStructuredParser
             }
             Value operand = Prefix();
             RequireRetainableValue(operand);
+            // `trap! (await f())` and `trap! g(await f())` suspend too.
+            suspending |= method!.Suspend && (operand.Code.Contains("await ", StringComparison.Ordinal) ||
+                operand.Code.Contains(SavedAwaitMark));
             if (operand.Type.Void)
             {
                 string settled = suspending

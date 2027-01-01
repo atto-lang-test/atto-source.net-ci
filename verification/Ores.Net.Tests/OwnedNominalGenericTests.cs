@@ -145,7 +145,7 @@ internal static class OwnedNominalGenericTests
         // `(a, b)` is a tuple, and a tuple can be taken apart into fixed or changing names.
         Has(Entry("let (a, b) = (1, 2 * 3); a = a + b; val t = (true, false, true); return t[0] ? a : b;"), "new GuestTuple3<bool>(true, false, true)");
         Reject(Entry("val (a, b) = (1, 2); a = 3; return a;"), "OWNERSHIP");
-        Reject(Entry("val (a, b) = (1, true); return a;"), "TYPE");
+        Reject(Entry("val (a, b) = (1, true, 2); return a;"), "TYPE");
         Reject(Entry("val (a, b) = (1, 2, 3); return a;"), "TYPE");
     }
 

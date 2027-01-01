@@ -207,6 +207,15 @@ public sealed class SourceTaskReady<T>
         return _task;
     }
 
+    /// <summary>The task itself. A value that cannot be copied has one reader, so
+    /// watching it takes the result.</summary>
+    internal Task<T> Watch(bool copies)
+    {
+        if (!copies) return TakeAsync();
+        _observe?.Invoke();
+        return _task;
+    }
+
     /// <summary>Asks the task or the pending operation to stop. Another Future
     /// cannot be cancelled.</summary>
     public void Cancel()
@@ -242,6 +251,7 @@ public sealed class SourceVoidReady
     public static implicit operator Task(SourceVoidReady ready) => ready.TakeAsync();
     public System.Runtime.CompilerServices.TaskAwaiter GetAwaiter() => TakeAsync().GetAwaiter();
     public Task TakeAsync() => _task ?? _ready!.TakeAsync();
+    internal Task Watch() => _task ?? _ready!.Watch(copies: true);
     public void Cancel()
     {
         (_ready ?? SourceTaskReady<bool>.FromTask(Task.FromResult(true))).Cancel();
