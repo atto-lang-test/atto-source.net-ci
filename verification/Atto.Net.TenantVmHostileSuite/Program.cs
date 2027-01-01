@@ -4,7 +4,12 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Atto.Net.Tenancy;
 
-if (args.Length != 4) { Console.Error.WriteLine("usage: TENANT_VM_LIBRARY GUEST_LIBRARY SHA256 CASES_TSV"); return 2; }
+if (args is ["atto", _, _, _]) return AttoSuite.Run(Path.GetFullPath(args[1]), args[2], args[3]);
+if (args.Length != 4)
+{
+    Console.Error.WriteLine("usage: TENANT_VM_LIBRARY GUEST_LIBRARY SHA256 CASES_TSV\n       atto TENANT_VM_LIBRARY GUESTS_FOLDER ATTO_CASES_TSV");
+    return 2;
+}
 
 var suite = new Suite();
 return suite.Run(Path.GetFullPath(args[0]), args[1], args[2], args[3]);
