@@ -85,7 +85,7 @@ internal static class AttoHotDeployContractV1Tests
             string[] f = raw.Split(' ');
             ulong key = f[0] == "int" ? (ulong)long.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture)
                 : AttoDeployRouteV1.TextKey(f[1] == "-" ? "" : System.Text.Encoding.UTF8.GetString(Convert.FromHexString(f[1])));
-            Eq(Convert.ToUInt64(f[2], 16), key, "key " + raw);
+            Require(Convert.ToUInt64(f[2], 16) == key, "key " + raw);
             Eq(int.Parse(f[3]), AttoDeployRouteV1.Bucket(0xa770de9107, key), "bucket of key " + raw);
             rows++;
         }
