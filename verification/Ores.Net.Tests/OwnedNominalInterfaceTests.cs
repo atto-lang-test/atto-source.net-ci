@@ -174,6 +174,11 @@ internal static class OwnedNominalInterfaceTests
         Reject(shapes + shapes + Entry("return geo.shapes.one();"), "IMPORT");
         Reject("define module geo.shapes { pub fnc one(): int { return 1; } end" + Entry("return geo.shapes.one();"), "SYNTAX");
         Reject("define module geo.shapes as pub fnc one(): int { return 1; } }" + Entry("return geo.shapes.one();"), "SYNTAX");
-        Reject("define module geo.class { pub fnc one(): int { return 1; } }" + Entry("return 0;"), "NAME");
+        foreach (string name in new[] { "class", "class.geo", "geo.class", "geo.unless" })
+        {
+            string source = "define module " + name + " { pub fnc one(): int { return 1; } }" + Entry("return 0;");
+            try { OresStructuredParser.EmitOwnedNominalCSharp(source); Failures.Add("expected a reserved module name for " + source); }
+            catch (FormatException error) when (error.Message.StartsWith("E_RESERVED:", StringComparison.Ordinal)) { }
+        }
     }
 }
