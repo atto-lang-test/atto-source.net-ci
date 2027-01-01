@@ -4,4 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Ores.Net.Compiler.Core/PrimitiveSpelling.cs" Link="PrimitiveSpelling.cs" />
+  </ItemGroup>
 </Project>

@@ -106,7 +106,8 @@ public static class OresNominalEnumV1
 
             if (output.Count >= 10_000)
                 throw new FormatException("ADT v1 token budget exceeded");
-            output.Add(new Token(source[startToken..at], startToken, identifier));
+            output.Add(new Token(PrimitiveSpelling.Resolve(source[startToken..at],
+                output.Count > 0 && output[^1].Value == "."), startToken, identifier));
         }
         output.Add(new Token("", source.Length, false));
         return output;

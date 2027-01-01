@@ -36,7 +36,7 @@ internal static class ReadonlyReferenceV1
                 var m = scanner.Match(source, i);
                 if (!m.Success || m.Index != i) throw Bad("token");
                 i += m.Length;
-                if (!string.IsNullOrWhiteSpace(m.Value) && !m.Value.StartsWith("//", StringComparison.Ordinal)) tokens.Add(m.Value);
+                if (!string.IsNullOrWhiteSpace(m.Value) && !m.Value.StartsWith("//", StringComparison.Ordinal)) tokens.Add(global::Ores.Net.Compiler.PrimitiveSpelling.Resolve(m.Value, tokens.Count > 0 && tokens[^1] == "."));
                 if (tokens.Count > 1024) throw Bad("token budget");
             }
         }

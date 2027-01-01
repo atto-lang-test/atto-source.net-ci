@@ -52,7 +52,7 @@ internal sealed class CheckedI32Compiler
             else if("(){};:=+-*<>".Contains(s[i]))i++;
             else throw SourceError("unsupported token");
             if(_tokens.Count==512)throw SourceError("token budget");
-            _tokens.Add(s[start..i]);
+            _tokens.Add(Ores.Net.Compiler.PrimitiveSpelling.Resolve(s[start..i],false));
         }
     }
     private string Peek()=>_at<_tokens.Count?_tokens[_at]:"";

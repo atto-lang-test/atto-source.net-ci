@@ -384,6 +384,7 @@ public static partial class OresStructuredParser
             if (word.Length is < 1 or > 128 ||
                 !(char.IsAsciiLetter(word[0]) || word[0] == '_') ||
                 word.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '_')) ||
+                PrimitiveSpelling.IsSized(word) ||
                 word is "self" or "new" or "val" or "let" or "const" or "int" or "bool" or "void" or "String" or "string" or
                     "define" or "class" or "pub" or "private" or "return" or "fnc" or "mtd" or "as" or
                     "end" or "mut" or "if" or "then" or "else" or "do" or "fi" or "true" or "false" or
