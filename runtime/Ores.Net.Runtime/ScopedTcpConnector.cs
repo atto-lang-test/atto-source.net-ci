@@ -30,6 +30,15 @@ internal static class ScopedTcpConnector
         return new IPEndPoint(selected, port);
     }
 
+    // 0.0.0.0 can reach a loopback listener. Name resolution treats it
+    // differently between .NET versions, so it is refused here.
+    internal static void DenyUnspecifiedAddress(string host)
+    {
+        if (IPAddress.TryParse(host, out IPAddress? address) &&
+            (address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)))
+            throw new UnauthorizedAccessException("unspecified network address denied");
+    }
+
     public static async Task<Socket> ConnectAsync(
         ScopedPermissionPolicy policy, string host, int port,
         CancellationToken cancellationToken = default)
@@ -41,6 +50,7 @@ internal static class ScopedTcpConnector
             port.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (!policy.Allows(ScopedPermissionPolicy.Kind.Net, requested))
             throw new UnauthorizedAccessException("requested network endpoint denied");
+        DenyUnspecifiedAddress(host);
 
         // Resolve only after the hostname policy has been checked. Never call
         // Socket.ConnectAsync(host, port), which could resolve a different IP.

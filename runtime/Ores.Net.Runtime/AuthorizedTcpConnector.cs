@@ -22,6 +22,7 @@ internal static class AuthorizedTcpConnector
         var requested = host + ":" + port;
         if (!policy.Allows(ScopedPermissionPolicy.Kind.Net, requested))
             throw new UnauthorizedAccessException("requested TCP endpoint denied");
+        ScopedTcpConnector.DenyUnspecifiedAddress(host);
 
         // Validate the deadline before any DNS activity. Share one absolute
         // cancellation budget across resolution and the pinned socket connect:
