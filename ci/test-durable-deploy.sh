@@ -16,6 +16,7 @@ trap 'rm -rf -- "$work"' EXIT
 program=verification/Ores.Net.DurableKeyedActors
 versions=verification/fixtures/actor-migration-v1
 
+dotnet restore verification/Ores.Net.ActorImageProbe -r "$rid" -v q # has the native compiler of build-actor-image.sh
 # One after the other: both write the runtime library's build output.
 dotnet publish "$program" -c Release -r "$rid" -p:PublishAot=true -o "$work/native" --nologo -v q
 dotnet build "$program" -c Release -r "$rid" -o "$work/clr" --nologo -v q
