@@ -168,7 +168,7 @@ internal static class StructuredSourceTests
         // Do not speculate a later condition after an earlier true guard.
         string early = "fnc main():int{let int zero=0;if true then return 42; fi " +
             string.Concat(Enumerable.Range(0,65).Select(i =>
-                "if 1/zero eq " + i + " then return 7; fi ")) + "return 100;}";
+                "if Integer.div_trunc(1, zero) eq " + i + " then return 7; fi ")) + "return 100;}";
         Require(CfgReferenceEvaluator.Evaluate(OresStructuredCfgLowering.Lower(early)) == 42,
             "shared literal return does not evaluate later failing guards");
         string tooLarge = "fnc main():int{" +
@@ -1578,9 +1578,9 @@ pub async routine main(): void {
         Reject("fnc main():int{let bool b=true;return b+1;}",
             "boolean arithmetic");
         Require(CfgReferenceEvaluator.Evaluate(OresStructuredCfgLowering.Lower(
-            "fnc main():int{return -7/3;}")) == -2,
+            "fnc main():int{return Integer.div_trunc(-7, 3);}")) == -2,
             "signed integer division truncates toward zero");
-        Reject("fnc main():int{return 1/false;}", "division requires both operands to be int");
+        Reject("fnc main():int{return Integer.div_trunc(1, false);}", "division requires both operands to be int");
         Reject("fnc main():int{let int x=9223372036854775808;return x;}",
             "literal exceeding i64 range");
         Reject("fnc main():int{let int x=-9223372036854775809;return x;}",

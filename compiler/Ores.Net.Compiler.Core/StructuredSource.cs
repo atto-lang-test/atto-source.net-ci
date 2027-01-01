@@ -1420,7 +1420,7 @@ public static partial class OresStructuredParser
             else if (ch == '\u2022') index++;
             else if (attachedStructTarget && ch == '<' && index + 1 < source.Length && source[index + 1] == '-') index += 2;
             else if (ownedNominal && index + 1 < source.Length && source.Substring(index, 2) is "++" or "--") index += 2;
-            else if (ch == '~')
+            else if (ch == '~' && !(ownedNominal && source[(index + 1)..].TrimStart() is not (['{' or '[', ..] or [])))
                 throw new FormatException(
                     $"TILDE_AGGREGATE_BACKEND_UNSUPPORTED: typed Map/Record literals require a checked AST, key domains, ownership, transactional constructor and NativeAOT layout at offset {offset}");
             else if (ch == '%')
@@ -4613,12 +4613,13 @@ public static partial class OresStructuredParser
             while (Current.Text is "*" or "/")
             {
                 int at = Current.Offset;
-                var operation = Current.Text == "*" ? StructuredOperator.Multiply : StructuredOperator.Divide;
+                // int / int is a double, and this lane has no floating-point type.
+                if (Current.Text == "/") throw IntDivision.Refuse(at);
                 index++;
                 var right = PropagatePostfix(depth + 1);
-                Require(left, IrValueType.I64, "Multiplication and division require int operands");
-                Require(right, IrValueType.I64, "Multiplication and division require int operands");
-                left = CheckedBinary(at, operation,
+                Require(left, IrValueType.I64, "Multiplication requires int operands");
+                Require(right, IrValueType.I64, "Multiplication requires int operands");
+                left = CheckedBinary(at, StructuredOperator.Multiply,
                     left, right, IrValueType.I64);
             }
             return left;

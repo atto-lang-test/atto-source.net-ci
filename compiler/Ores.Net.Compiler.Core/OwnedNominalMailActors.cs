@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text;
+
 namespace Ores.Net.Compiler;
 
 public static partial class OresStructuredParser
@@ -13,6 +16,99 @@ public static partial class OresStructuredParser
         private readonly Dictionary<string, Dictionary<string, Method>> mailHelpers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Class> attachedStates = new(StringComparer.Ordinal);
         private bool InMailActor => method?.ActorKey is { } key && mailActorKeys.Contains(key);
+
+        // A foreach variable cannot be passed by reference.
+        private readonly HashSet<Binding> loopElements = [];
+        private bool SavesActorFrames => mailActorKeys.Count != 0;
+
+        // Moves every live value that the actor's heap can hold into it for the
+        // time of the suspension. The rest stays in the C# state machine.
+        // A value that a task or stream closure uses stays too: the closure may
+        // run while this function waits. Closures can follow the await in a
+        // loop, so the list is completed at the end of the function.
+        private readonly List<(string Code, string Type, string Kind)[]> savedAwaits = [];
+        private readonly HashSet<string> capturedLocals = new(StringComparer.Ordinal);
+
+        private string SavedAwait(string save, string arguments)
+        {
+            savedAwaits.Add(scopes.Skip(Math.Max(0, taskCaptureScope)).SelectMany(scope => scope.Values)
+                .Where(binding => binding is { Live: true, Loan: null } && !loopElements.Contains(binding))
+                .Select(binding => (binding.Code, Type: TypeCode(binding.Type), Kind: FrameKind(binding)!))
+                .Where(value => value.Kind is not null).ToArray());
+            int id = savedAwaits.Count - 1;
+            return $"\u0001{id}\u0001SourceActorFrame.{save}({arguments})\u0002{id}\u0002";
+        }
+
+        private void CompleteSavedAwaits(int start)
+        {
+            if (savedAwaits.Count == 0) return;
+            string body = System.Text.RegularExpressions.Regex.Replace(output.ToString(start, output.Length - start),
+                "([\u0001\u0002])([0-9]+)\\1", match =>
+                {
+                    bool opens = match.Value[0] == '\u0001';
+                    var values = savedAwaits[int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture)]
+                        .Where(value => !capturedLocals.Contains(value.Code)).ToArray();
+                    if (values.Length == 0) return opens ? "(await " : ").Done()";
+                    string shape = string.Join(", ", values.Select((value, at) => $"ref {value.Type} v{at}"));
+                    if (!savedShapes.TryGetValue(shape, out var saved))
+                        savedShapes.Add(shape, saved = (savedShapes.Count, [.. values.Select(value => value.Kind)]));
+                    string locals = string.Join(", ", values.Select(value => "ref " + value.Code));
+                    return opens ? $"SavedFrames.Load{saved.Id}(await SavedFrames.Save{saved.Id}(" : $", {locals}), {locals})";
+                });
+            output.Length = start;
+            output.Append(body);
+        }
+
+        // By parameter list: one pair of helpers for each combination of types.
+        private readonly Dictionary<string, (int Id, string[] Kinds)> savedShapes = new(StringComparer.Ordinal);
+
+        // Not inlined: their temporaries would stay on the machine stack of
+        // every caller while the next nested call runs.
+        private void EmitSavedFrames()
+        {
+            if (savedShapes.Count == 0) return;
+            Line(0, "internal static class SavedFrames");
+            Line(0, "{");
+            foreach (var (shape, (id, kinds)) in savedShapes)
+            {
+                string Steps(string step) => string.Concat(kinds.Select((kind, at) => kind.Split(':') is [var name, var write, var read]
+                    ? $".{step}{name}(ref v{at}, {(step == "Put" ? write : read)})" : $".{step}{kind}(ref v{at})"));
+                Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
+                Line(1, $"internal static SourceSaving<TResult> Save{id}<TResult>(SourceSaving<TResult> frame, {shape}) => frame{Steps("Put")};");
+                Line(1, "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
+                Line(1, $"internal static TResult Load{id}<TResult>(SourceResumed<TResult> frame, {shape}) => frame{Steps("Take")}.Done();");
+            }
+            foreach (var (type, (id, write, read)) in savedValues)
+            {
+                Line(1, $"private static string Write{id}({type} value) {{ var cells = new StringBuilder(); {write} return cells.ToString(); }}");
+                Line(1, $"private static {type} Read{id}(string text) {{ ReadOnlySpan<char> cells = text; return {read}; }}");
+            }
+            Line(0, "}");
+        }
+
+        private string OutputAwait(string task, string mail) => SavesActorFrames
+            ? SavedAwait("SaveOutput", task + ", " + mail) : $"await SourceHttpEnvironment.Await({task}, {mail})";
+
+        // An object comes back as a new one, so nothing else may hold it during
+        // the wait. The language allows no loan of a local across an await, with
+        // one exception: the awaited call may borrow it. Such a local is named
+        // in the statement before the end of the call, and stays for this wait.
+        private string? FrameKind(Binding binding)
+        {
+            NominalType type = binding.Type;
+            if (type.Scalar || IsMailActorReference(type)) return "";
+            if (type.Enum) return EnumOf(type).Plain ? "Tag" : "Cells";
+            if (!Storable(type) || !binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
+            for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
+            if (!type.Option && !type.Result && !type.Array) return "Cells";
+            string code = TypeCode(type);
+            if (!savedValues.TryGetValue(code, out var saved))
+                savedValues.Add(code, saved = (savedValues.Count, WriteCell(type, "value"), ReadCell(type)));
+            return $"Value:SavedFrames.Write{saved.Id}:SavedFrames.Read{saved.Id}";
+        }
+
+        // By type: how a value that has no functions of its own is stored.
+        private readonly Dictionary<string, (int Id, string Write, string Read)> savedValues = new(StringComparer.Ordinal);
 
         // Names are collected before bodies, so actors may refer to each other
         // and an out-of-line method or state block may precede its actor.
@@ -89,7 +185,7 @@ public static partial class OresStructuredParser
         }
 
         // mtd (Counter self) name(...), mtd (self: Counter) and mtd (mut self: Counter).
-        private void ReadAttachedActorMethod(bool suspend)
+        private void ReadAttachedActorMethod(bool suspend, bool isPublic)
         {
             Expect("(");
             bool mutable = Take("mut");
@@ -106,6 +202,11 @@ public static partial class OresStructuredParser
                 Expect("self");
             }
             Expect(")");
+            if (classes.TryGetValue(key, out Class? owner) && owner is { Interface: false, ActorState: false } && owner.Unit == currentScope.Unit.Identity)
+            {
+                AddMember(owner, ReadMethod(key, isPublic, suspend: suspend) with { MutableReceiver = mutable, PlainReceiver = false });
+                return;
+            }
             if (!mailActorKeys.Contains(key))
                 throw Error(forwardActors.ContainsKey(key) ? "UNLINKED" : "ACTOR", "method receiver is not a defined actor: " + actor);
             Method helper = ReadMethod(null, false, suspend: suspend, actorKey: key);
@@ -314,12 +415,18 @@ public static partial class OresStructuredParser
                 tokens[cursor + 1].Text is "+" or "-" && tokens[cursor + 2].Text == "=");
         }
 
+        // `match` takes an Option or Result it owns. One that is only borrowed stays
+        // where it is, and an arm then borrows the value inside it.
         private bool ReadResultMatch(Value outcome, int indentation)
         {
-            outcome = ConsumeIntrinsicReceiver(outcome);
+            bool option = outcome.Type.Option, borrowed = outcome.Mode != Access.Owned &&
+                (outcome.Mode != Access.Place || outcome.Binding is not { Owns: true } || outcome.Path.Length != 0);
+            if (borrowed) EnsureReadable(outcome);
+            else outcome = ConsumeIntrinsicReceiver(outcome);
             Expect("over");
             string result = "__result_match_" + nextBinding++;
             Line(indentation, $"var {result} = {outcome.Code};");
+            string first = option ? "Some" : "Ok", second = option ? "None" : "Err";
             var before = LiveBindings();
             Dictionary<Binding, BindingLiveness>? merged = null;
             var variants = new HashSet<string>(StringComparer.Ordinal);
@@ -327,22 +434,24 @@ public static partial class OresStructuredParser
             while (Take("on") || Take("is"))
             {
                 Restore(before);
-                if (!(Current.Text is "Ok" or "Err") || !variants.Add(Current.Text))
-                    throw Error("MATCH", "Result match requires one Ok and one Err arm");
-                bool ok = Current.Text == "Ok";
+                if (Current.Text != first && Current.Text != second || !variants.Add(Current.Text))
+                    throw Error("MATCH", $"{(option ? "Option" : "Result")} match requires one {first} and one {second} arm");
+                bool ok = Current.Text == first;
                 index++;
-                NominalType payload = ok ? outcome.Type.Argument! : outcome.Type.Error!;
+                NominalType payload = ok ? outcome.Type.Argument! : option ? Void : outcome.Type.Error!;
                 string? binder = null;
                 if (Take("(")) { if (!Take("_")) binder = Name(); Expect(")"); }
-                if (binder is not null && payload.Void) throw Error("MATCH", "a void Ok has no value to bind");
+                if (binder is not null && payload.Void) throw Error("MATCH", "this arm has no value to bind");
                 Expect("->"); Expect("{");
-                Line(indentation, $"{(variants.Count == 1 ? "if" : "else if")} ({result}.{(ok ? "IsOk" : "IsErr")}())");
+                Line(indentation, $"{(variants.Count == 1 ? "if" : "else if")} ({result}.Is{(ok ? first : second)}())");
                 Line(indentation, "{");
                 scopes.Add(new Dictionary<string, Binding>(StringComparer.Ordinal));
                 if (binder is not null)
                 {
-                    Binding bound = Bind(binder, payload, owner: payload.Owned, mutable: false, writable: false);
-                    Line(indentation + 1, $"{TypeCode(payload)} {bound.Code} = {result}.{(ok ? "Unwrap" : "UnwrapErr")}();");
+                    Loan? loan = borrowed && payload.Owned && outcome.Binding is { } root ? ReturnedOrLexicalLoan(outcome, root, writable: false) : null;
+                    Binding bound = Bind(binder, payload, owner: payload.Owned && !borrowed, mutable: false, writable: false, loan: loan);
+                    string read = borrowed ? ok ? "Peek" : "PeekErr" : ok ? "Unwrap" : "UnwrapErr";
+                    Line(indentation + 1, $"{TypeCode(payload)} {bound.Code} = {result}.{read}();");
                 }
                 bool returns = Statements(indentation + 1, "}");
                 Expect("}"); LeaveScope(); Line(indentation, "}");
@@ -356,8 +465,8 @@ public static partial class OresStructuredParser
                 Take(",");
             }
             Expect("end"); Take(";");
-            if (variants.Count != 2) throw Error("MATCH", "Result match requires Ok and Err");
-            Line(indentation, "else throw new InvalidOperationException(\"Consumed Result\");");
+            if (variants.Count != 2) throw Error("MATCH", $"match requires {first} and {second}");
+            Line(indentation, "else throw new InvalidOperationException(\"Consumed value\");");
             Restore(merged ?? before);
             return allReturn;
         }

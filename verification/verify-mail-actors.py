@@ -15,6 +15,14 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 PROGRAMS = REPO / "contracts/mail-actors-v1"
+
+
+def saved_locals(n):
+    even, text = n % 2 == 0, f"é😀-{n}"
+    return f"{n} {str(even).lower()} true [] {text}{-n} {10 * n} {8 * n}"
+
+
+SAVED_LOCALS = {saved_locals(n) for n in range(1, 9)}
 # name: (exit code, lines in order, or a set when actors may interleave)
 EXPECTED = {
     "receive-frames": (0, ["all kept their locals"]),
@@ -47,13 +55,54 @@ EXPECTED = {
     # main reports the closed mailbox while the actor is still working.
     "restart-stored-state": (0, {"on_start", "101", "saw 1", "106", "saw 5", "tear_down",
                                  "CLOSED: actor Counter is stopping", "TERMINATED: actor Counter has ended"}),
+    "class-mail": (0, {"1é;😀/3:xlowred-3,4,7true", "-2/57;green0,9,7false", "counted 42", "nothing", "int 5"}),
+    "class-mail-reply": (0, {"answer 49", "asker has ended", "answer 81"}),
+    "class-mail-containers": (0, ["-12 2b;falsefalse", "494500 3truetrue"]),
+    "saved-owned-values": (0, ["1lent3lent:11high14,-1,3,3", "no 1 -1é1", "2lent3lent:12high24,-1,3,3", "ok 2 10é2"]),
+    "saved-large-array": (0, ["604999450000", "after"]),
+    "saved-owned-off-gc-heap": (0, {str(n * 12500) for n in range(1, 5)}),
+    "queued-class-off-gc-heap": (0, ["seen 400"]),
+    "queued-class-dropped": (2, ["got this"]),
+    "saved-class-off-gc-heap": (0, {str(n) for n in range(1, 9)}),
+    "queued-mail-off-gc-heap": (0, ["seen 400"]),
+    "queued-mail-freed": (0, ["seen 300"]),
+    "queued-mail-dropped": (2, ["got this"]),
+    "saved-enum-mail": (0, {f"é1:2;{level}g" for level in range(70)} | {"clear", "garage", "hall"}),
+    "saved-locals": (0, SAVED_LOCALS),
+    "saved-text-mail": (0, {"|", "a|a", "é😀|é😀", "0123456789" * 4 + "|" + "0123456789" * 4}),
+    "saved-frames-reused": (0, {"5000", "10000", "15000", "20000"}),
+    "saved-frames-for-of": (0, ["at 4", "at 5", "at 6", "at 15"]),
+    "saved-frames-tasks": (0, {"1 12", "2 23", "3 34"}),
+    "saved-frames-deep": (0, {"2500 2500", "2501 2501"}),
+    "saved-frames-off-gc-heap": (0, {"1", "2", "3", "4"}),
+    "saved-frames-restart": (0, ["value 60 done 1", "value 120 done 2", "value 180 done 3"]),
     "serial-receives": (0, ["start 300", "end 300 done 1", "start 150", "end 150 done 2", "start 20", "end 20 done 3"]),
     "spawn-inside-actor": (0, ["true"]),
     "supervised-children": (0, ["360"] + ["leaf stops"] * 8 + ["root stops", "tally stops"]),
     "text-state": (0, ["ab", "abcdefghijklmnopqrstuvwxyz0123456789-é", "abcdefghijklmnopqrstuvwxyz0123456789-é"]),
 }
+# While they wait, these programs may keep at most 6 MiB on the .NET heap. The
+# Strings that wait in them are 8 MB (saved) and 24 MB (queued).
+GC_CHECK = """if (args[0].EndsWith("-off-gc-heap"))
+    _ = System.Threading.Tasks.Task.Run(async () =>
+    {
+        await System.Threading.Tasks.Task.Delay(1000);
+        long bytes = System.GC.GetTotalMemory(forceFullCollection: true);
+        if (bytes <= 6 << 20) return;
+        System.Console.Error.WriteLine($"{bytes} bytes on the .NET heap");
+        System.Environment.Exit(70);
+    });
+"""
+# Every way for an actor and its mail to end must give the native memory back.
+LEAK_CHECK = """
+long left = Ores.Net.Runtime.ActorArenaBudget.Process.ReservedBytes;
+if (left == 0) return code;
+System.Console.Error.WriteLine($"{left} bytes of native memory left");
+return 71;
+"""
 STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
+    "class-mail-changed": "BORROW", "class-mail-assigned": "OWNERSHIP",
     "actor-message-mismatch": "TYPE", "actor-ref-state-access": "PRIVATE", "bare-receive-type": "",
     "critical-read-mutation": "OWNERSHIP", "critical-state-escape": "STATE", "critical-suspension": "STATE",
     "direct-state-in-mtd": "SEALED", "direct-state-in-receive": "SEALED", "immutable-critical-write": "STATE",
@@ -103,8 +152,8 @@ def main():
                 assert "namespace Oreslang.Generated;" in code
                 out.write_text(code.replace("namespace Oreslang.Generated;", f"namespace {space};"), encoding="utf-8")
                 cases.append(f'    "{name}" => await {space}.NominalProgram.RunAsync(),')
-        (work / "Program.cs").write_text("return checked((int)(args[0] switch\n{\n" + "\n".join(cases) +
-                                         "\n    _ => 99L\n}));\n")
+        (work / "Program.cs").write_text(GC_CHECK + "int code = checked((int)(args[0] switch\n{\n" + "\n".join(cases) +
+                                         "\n    _ => 99L\n}));\n" + LEAK_CHECK)
         runtime = REPO / "runtime/Ores.Net.Runtime.Http/Ores.Net.Runtime.Http.csproj"
         (work / "MailActors.csproj").write_text(f"""<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable>

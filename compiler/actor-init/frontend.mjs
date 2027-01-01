@@ -106,14 +106,15 @@ export function lower(source) {
   need(') : void {');
   if (counter) {
     // Admit the explicit faulting counter operation only as a whole.
-    const update = (op) => {
+    const update = (next) => {
       const field = guarded('write', mail);
-      need('{ ' + field + ' = ' + field + ' ' + op + ' ' + mail + ' . value ; } ) ;');
+      need('{ ' + field + ' = ' + next(field) + ' ; } ) ;');
     };
     need('if ' + mail + ' . value == 0 ; do');
-    update('/');
+    // `/` gives a double, so the faulting integer operation is div_trunc.
+    update((field) => 'Integer . div_trunc ( ' + field + ' , ' + mail + ' . value )');
     need('fi');
-    update('+');
+    update((field) => field + ' + ' + mail + ' . value');
   }
   need('self . send (');
   need(guarded('read', mail) + ' ) ) ;');

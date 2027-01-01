@@ -1,5 +1,7 @@
-using System.Runtime.CompilerServices;
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Ores.Net.Runtime.Http;
@@ -11,59 +13,81 @@ public sealed record SourceSendError(long Code, string Message);
 public sealed record SourceMailActorBehavior(Func<SourceMail, Task> RunReceive, SourceActorState? State,
     Func<SourceLocalActorContext, Task>? TearDown = null);
 
-public readonly struct SourceStepAwait(Task task)
-{
-    public Awaiter GetAwaiter() => new(task);
-
-    public readonly struct Awaiter(Task task) : ICriticalNotifyCompletion
-    {
-        public bool IsCompleted => task.IsCompleted;
-        public void GetResult()
-        {
-            SourceMailActorRef.CommitStep(task);
-            GuestAwaitResults.ObserveCompleted(task);
-        }
-        public void OnCompleted(Action continuation) => task.GetAwaiter().OnCompleted(continuation);
-        public void UnsafeOnCompleted(Action continuation) => task.GetAwaiter().UnsafeOnCompleted(continuation);
-    }
-}
-
-public readonly struct SourceStepAwait<T>(Task<T> task)
-{
-    public Awaiter GetAwaiter() => new(task);
-
-    public readonly struct Awaiter(Task<T> task) : ICriticalNotifyCompletion
-    {
-        public bool IsCompleted => task.IsCompleted;
-        public T GetResult()
-        {
-            SourceMailActorRef.CommitStep(task);
-            return GuestAwaitResults.ReadCompleted(task);
-        }
-        public void OnCompleted(Action continuation) => task.GetAwaiter().OnCompleted(continuation);
-        public void UnsafeOnCompleted(Action continuation) => task.GetAwaiter().UnsafeOnCompleted(continuation);
-    }
-}
-
 public sealed class SourceActorFailureException(string message, Exception inner) : Exception(message, inner);
 
 /// <summary>One admitted message. Its receive may suspend: every resumed
 /// segment runs as a separate physical turn of the owning actor.</summary>
 public sealed class SourceMail : SourceLocalActorContext
 {
+    private readonly SourceMailActorRef? _owner;
     private object? _payload;
+    // While the receive is suspended a message that can be stored is
+    // here. The codec is null for an int and a bool.
+    private SourceFrameBlock? _saved;
+    private char _savedKind;
+    private SourceMessageCodec? _savedCodec;
     public long Sequence { get; }
-    internal SourceMail(ActorContext actor, long sequence, object payload) : base(actor)
-    { Sequence = sequence; _payload = payload; }
+    internal SourceMail(ActorContext actor, long sequence, object payload, SourceMailActorRef? owner = null) : base(actor)
+    { Sequence = sequence; _payload = payload; _owner = owner; }
 
-    public bool Is<T>() => _payload is T;
-    public T Value<T>() => _payload is T value ? value :
+    /// <summary>Reads a message that waited in native memory. It runs as part
+    /// of the receive, because an actor reference in the message is looked up
+    /// in the running process, and a failure must fail only this receive.</summary>
+    internal void EndWait()
+    {
+        if (_payload is SourceQueuedMessage waiting) _payload = waiting.Take();
+    }
+
+    public bool Is<T>() => Payload is T;
+    public T Value<T>() => Payload is T value ? value :
         throw new InvalidOperationException("Actor mail has a different message type or was already taken");
     public T TakeValue<T>()
     {
         T value = Value<T>();
         _payload = null;
         return value;
+    }
+
+    private object? Payload
+    {
+        get
+        {
+            if (_savedKind == '\0') return _payload;
+            _payload = _savedKind switch
+            {
+                'i' => _saved!.Number(),
+                'b' => _saved!.Number() != 0,
+                _ => _savedCodec!.Decode(_saved!.Text())
+            };
+            DropSaved();
+            return _payload;
+        }
+    }
+
+    internal void Save()
+    {
+        SourceMessageCodec? codec = _payload is null ? null : SourceQueuedMessage.CodecOf(_payload);
+        if (codec is null && _payload is not (long or bool)) return;
+        SourceMailActorRef owner = _owner!.OpenFrame(null, false);
+        char kind;
+        switch (_payload)
+        {
+            case long number: owner.PutFrame(number); kind = 'i'; break;
+            case bool flag: owner.PutFrame(flag ? 1 : 0); kind = 'b'; break;
+            default: owner.PutFrame(codec!.Encode(_payload!)); kind = 's'; break;
+        }
+        _saved = owner.StoreFrame();
+        _savedKind = kind;
+        _savedCodec = codec;
+        _payload = null;
+    }
+
+    internal void DropSaved()
+    {
+        if (_savedKind == '\0') return;
+        _savedKind = '\0';
+        _saved!.Release();
+        _saved = null;
     }
 }
 
@@ -99,9 +123,8 @@ internal sealed class SourceMailQuiescence
 public sealed class SourceMailActorRef
 {
     internal const int DataCapacity = 512, MaximumLiveReceives = 64, MaximumRestarts = 3;
-    private const int InlineTextBytes = 256 * 1024;
     private static readonly long RestartWindow = 10 * System.Diagnostics.Stopwatch.Frequency;
-    private enum Token : byte { Start, Int, Bool, Text, Object, Resume, Pump, Stop }
+    private enum Token : byte { Start, Int, Bool, Object, Resume, Pump, Stop }
 
     private readonly object _gate = new();
     private readonly ActorRuntime _runtime;
@@ -131,6 +154,15 @@ public sealed class SourceMailActorRef
     // Turn-confined: sends of the running turn. Each target already counts
     // them, so room is reserved; they are published when the turn commits.
     private readonly List<(SourceMailActorRef Target, long Sequence, byte[] Bytes)> _outbox = [];
+    // Turn-confined: blocks for saved frames in this actor's heap. The heap
+    // only shrinks from its end, so a block is reused for a later frame of its
+    // size instead of being released.
+    private const int MinimumFrame = 64, FrameChunk = 4096, MaximumScratch = 64 * 1024;
+    private readonly List<ActorArenaHandle> _frameChunks = [];
+    private readonly Stack<SourceFrameBlock>?[] _freeFrames = new Stack<SourceFrameBlock>?[32];
+    private ArrayBufferWriter<byte> _frameScratch = new(256);
+    private Task? _frameTask;
+    private bool _frameOutput;
     private ActorRef _actor;
     private SourceMailActorBehavior? _behavior;
     private Exception? _failure;
@@ -146,10 +178,71 @@ public sealed class SourceMailActorRef
         _quiescence = quiescence; _report = report; _enter = enter; _factory = factory;
     }
 
-    internal long Id { get; private init; }
+    public long Id { get; private init; }
+
+    /// <summary>The actor with this number; a released one if it has ended and is gone.</summary>
+    public static SourceMailActorRef OfId(long id) => SourceHttpEnvironment.MailActor(id);
     internal ActorRuntime.ActorWorkersSupervisor? Workers { get; private init; }
     // The actor whose guest code is running on this carrier, if any.
     internal static SourceMailActorRef? Current => (TaskScheduler.Current as Frame)?.Owner;
+
+    // The actor whose turn this carrier is running right now, if any.
+    internal static SourceMailActorRef? Running => Frame.Active?.Owner;
+    internal ActorContext FrameTurn => Frame.Active is { } frame && frame.Owner == this ? frame.Turn
+        : throw new InvalidOperationException("Saved frame belongs to another actor turn");
+
+    internal SourceMailActorRef OpenFrame(Task? task, bool output)
+    {
+        _frameScratch.ResetWrittenCount();
+        _frameTask = task;
+        _frameOutput = output;
+        return this;
+    }
+
+    internal void PutFrame(long value)
+    {
+        BinaryPrimitives.WriteInt64LittleEndian(_frameScratch.GetSpan(sizeof(long)), value);
+        _frameScratch.Advance(sizeof(long));
+    }
+
+    internal void PutFrame(string value)
+    {
+        PutFrame(value.Length);
+        _frameScratch.Write(MemoryMarshal.AsBytes(value.AsSpan()));
+    }
+
+    /// <summary>Moves the collected values into this actor's heap.</summary>
+    internal SourceFrameBlock StoreFrame()
+    {
+        ActorContext turn = FrameTurn;
+        ReadOnlySpan<byte> bytes = _frameScratch.WrittenSpan;
+        int size = BitOperations.Log2(BitOperations.RoundUpToPowerOf2((uint)Math.Max(MinimumFrame, bytes.Length)));
+        Stack<SourceFrameBlock> free = _freeFrames[size] ??= new();
+        if (free.Count == 0)
+        {
+            // Small frames share one allocation, so deep calls do not use up
+            // the actor's allocation slots.
+            int length = Math.Max(1 << size, FrameChunk);
+            ActorArenaHandle chunk = turn.AllocatePersistent(length);
+            _frameChunks.Add(chunk);
+            for (int at = length - (1 << size); at >= 0; at -= 1 << size) free.Push(new(this, chunk, at, size));
+        }
+        SourceFrameBlock block = free.Pop();
+        block.Store(turn, bytes, _frameTask, _frameOutput);
+        _frameTask = null;
+        if (_frameScratch.Capacity > MaximumScratch) _frameScratch = new(256);
+        else _frameScratch.Clear();
+        return block;
+    }
+
+    internal void ReuseFrame(SourceFrameBlock block) => _freeFrames[block.Size]!.Push(block);
+
+    private void ReleaseFrames(ActorContext turn)
+    {
+        for (int i = _frameChunks.Count - 1; i >= 0; --i) turn.ReleasePersistent(_frameChunks[i]);
+        _frameChunks.Clear();
+        Array.Clear(_freeFrames);
+    }
 
     // Stands in for an actor whose record was already released.
     internal static SourceMailActorRef Released()
@@ -216,15 +309,20 @@ public sealed class SourceMailActorRef
             if (_stopping) return Refuse(2, "CLOSED: actor " + _name + " is stopping");
             if (_queued >= _capacity) return Refuse(1, "FULL: mailbox of actor " + _name + " is full");
             long sequence = _nextSequence;
-            Token token = message switch { long => Token.Int, bool => Token.Bool, string => Token.Text, _ => Token.Object };
-            int size = message is string text ? Encoding.UTF8.GetByteCount(text) : 8;
-            if (size > InlineTextBytes) { token = Token.Object; size = 8; }
-            byte[] bytes = new byte[9 + (token == Token.Object ? 0 : size)];
+            Token token = message switch { long => Token.Int, bool => Token.Bool, _ => Token.Object };
+            byte[] bytes = new byte[token switch { Token.Int => 17, Token.Bool => 10, _ => 9 }];
             bytes[0] = (byte)token;
             BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(1), sequence);
-            if (token == Token.Int) BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(9), (long)(object)message);
-            else if (token == Token.Bool) bytes[9] = (bool)(object)message ? (byte)1 : (byte)0;
-            else if (token == Token.Text) Encoding.UTF8.GetBytes((string)(object)message, bytes.AsSpan(9));
+            if (token == Token.Int) BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(9), (long)message);
+            else if (token == Token.Bool) bytes[9] = (bool)message ? (byte)1 : (byte)0;
+            else if (SourceQueuedMessage.CodecOf(message) is { } codec)
+            {
+                try { _objects.Add(sequence, SourceQueuedMessage.Store(message, codec, _runtime)); }
+                catch (Exception error) when (error is InvalidOperationException or OutOfMemoryException or OverflowException)
+                {
+                    return Refuse(1, "FULL: no memory for a message to actor " + _name);
+                }
+            }
             else _objects.Add(sequence, message);
             // Count before publication: the actor may finish at once.
             _quiescence.Add();
@@ -236,7 +334,7 @@ public sealed class SourceMailActorRef
                 try { _runtime.PostHostMessage(_actor, bytes); }
                 catch (InvalidOperationException)
                 {
-                    _objects.Remove(sequence);
+                    DropObject(sequence);
                     _quiescence.Release();
                     return Refuse(1, "FULL: mailbox of actor " + _name + " cannot admit the message");
                 }
@@ -254,16 +352,19 @@ public sealed class SourceMailActorRef
         lock (_gate)
         {
             if (_ended) return;
-            try { _runtime.PostHostMessage(_actor, bytes); }
-            catch (InvalidOperationException) when ((Token)bytes[0] == Token.Text)
-            {
-                // Text beyond the mailbox's byte budget waits beside it.
-                _objects.Add(sequence, Encoding.UTF8.GetString(bytes.AsSpan(9)));
-                byte[] token = bytes[..9];
-                token[0] = (byte)Token.Object;
-                _runtime.PostHostMessage(_actor, token);
-            }
+            _runtime.PostHostMessage(_actor, bytes);
         }
+    }
+
+    private void DropObject(long sequence)
+    {
+        if (_objects.Remove(sequence, out object? message)) (message as SourceQueuedMessage)?.Free();
+    }
+
+    private void FreeObjectsLocked()
+    {
+        foreach (object message in _objects.Values) (message as SourceQueuedMessage)?.Free();
+        _objects.Clear();
     }
 
     private void DiscardReserved(long sequence)
@@ -271,7 +372,7 @@ public sealed class SourceMailActorRef
         lock (_gate)
         {
             if (_ended) return;
-            _objects.Remove(sequence);
+            DropObject(sequence);
             --_queued;
             if (--_outstanding == 0 && _stopping) PostStopLocked();
         }
@@ -343,7 +444,6 @@ public sealed class SourceMailActorRef
             {
                 Token.Int => BinaryPrimitives.ReadInt64LittleEndian(bytes[9..]),
                 Token.Bool => bytes[9] != 0,
-                Token.Text => Encoding.UTF8.GetString(bytes[9..]),
                 _ => _objects.Remove(sequence, out object? moved) ? moved : null
             };
         }
@@ -392,11 +492,11 @@ public sealed class SourceMailActorRef
     private void Begin(ActorContext context, long sequence, object payload)
     {
         lock (_gate) --_queued;
-        var mail = new SourceMail(context, sequence, payload);
+        var mail = new SourceMail(context, sequence, payload, this);
         var frame = new Frame(this, mail, null);
         _live.Add(frame);
         SourceMailActorBehavior behavior = _behavior!;
-        Begin(context, frame, () => behavior.RunReceive(mail));
+        Begin(context, frame, () => { mail.EndWait(); return behavior.RunReceive(mail); });
     }
 
     private void Begin(ActorContext context, Frame frame, Func<Task> body)
@@ -424,6 +524,7 @@ public sealed class SourceMailActorRef
         if (outcome.IsCompleted)
         {
             frame.Retired = true;
+            frame.InTurn(context, static mail => mail.DropSaved());
             if (_holder == frame) _holder = null;
             CommitTurn();
             if (frame.Completed is { } completed)
@@ -437,8 +538,13 @@ public sealed class SourceMailActorRef
                 Settle(1);
             }
         }
-        // An explicit suspension is a commit point; held output is not.
-        else if (_holder != frame) CommitTurn();
+        else
+        {
+            try { frame.InTurn(context, static mail => mail.Save()); }
+            catch (InvalidOperationException full) { Fail(context, full); return; }
+            // An explicit suspension is a commit point; held output is not.
+            if (_holder != frame) CommitTurn();
+        }
         SchedulePump();
     }
 
@@ -506,6 +612,7 @@ public sealed class SourceMailActorRef
         }
         _report("actor " + _name + " restarted after a failure: " + failure.Message);
         SourceActorState? state = _behavior!.State;
+        ReleaseFrames(context);
         _stored = state?.ExportCommitted(context);
         state?.Release(context);
         _behavior = null;
@@ -524,9 +631,10 @@ public sealed class SourceMailActorRef
             _ended = _stopping = true;
             abandoned = _outstanding;
             _outstanding = _queued = 0;
-            _objects.Clear();
+            FreeObjectsLocked();
             _resumes.Clear();
         }
+        foreach (var (_, message) in _deferred) (message as SourceQueuedMessage)?.Free();
         _deferred.Clear();
         _heldResumes.Clear();
         foreach (Frame frame in _live) frame.Retired = true;
@@ -547,6 +655,7 @@ public sealed class SourceMailActorRef
             abandoned = _outstanding;
             _outstanding = _queued = 0;
             _ended = _stopping = true;
+            FreeObjectsLocked();
         }
         if (abandoned != 0) _quiescence.Release(abandoned);
         DiscardOutbox();
@@ -567,12 +676,6 @@ public sealed class SourceMailActorRef
     {
         if (TaskScheduler.Current is Frame frame) frame.Hold();
     }
-
-    /// <summary>An await a source program wrote. The step it ends commits
-    /// even when the work had already finished and the receive never paused.</summary>
-    public static SourceStepAwait AwaitStep(Task task) => new(task);
-    /// <inheritdoc cref="AwaitStep(Task)"/>
-    public static SourceStepAwait<T> AwaitStep<T>(Task<T> task) => new(task);
 
     // A throw, a cancellation or another actor's failure appears after the
     // await. A panic belongs to the step that was running, which it undoes.
@@ -597,8 +700,20 @@ public sealed class SourceMailActorRef
         internal SourceMailActorRef Owner => owner;
         internal bool Retired { get; set; }
 
+        internal static Frame? Active => s_running;
+        internal ActorContext Turn => context.Actor;
         internal bool Running => s_running == this;
         internal void Hold() { if (s_running == this) owner._holder = this; }
+
+        internal void InTurn(ActorContext turn, Action<SourceMail> action)
+        {
+            if (context is not SourceMail mail) return;
+            Frame? prior = s_running;
+            s_running = this;
+            context.Actor = turn;
+            try { action(mail); }
+            finally { s_running = prior; }
+        }
 
         internal void RunTurn(ActorContext turn, Task segment)
         {

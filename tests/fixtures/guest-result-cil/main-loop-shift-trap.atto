@@ -5,7 +5,7 @@ pub fnc main(): int {
     if count eq 21 { break; } fi
     continue;
   }
-  val result = trap ((count <<< 2) / 2);
+  val result = trap Integer.div_trunc(count <<< 2, 2);
   guard result.is_ok() { return 1; }
   return result.unwrap();
 }

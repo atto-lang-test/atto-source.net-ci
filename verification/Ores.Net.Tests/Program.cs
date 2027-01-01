@@ -48,6 +48,11 @@ if (args is ["--temporal-rank-mut"])
     return;
 }
 
+if (args is ["--interfaces"])
+{
+    OwnedNominalInterfaceTests.Run();
+    return;
+}
 if (args is ["--integer-div-trunc"])
 {
     IntegerDivTruncTests.Run();
@@ -1794,6 +1799,7 @@ SuiteLedger.Run("OwnedNominalChannelImmediateTests.Run", () => OwnedNominalChann
 SuiteLedger.Run("OwnedNominalSuspendingLoanTests.Run", () => OwnedNominalSuspendingLoanTests.Run());
 SuiteLedger.Run("OwnedNominalControlMoveTests.Run", () => OwnedNominalControlMoveTests.Run());
 SuiteLedger.Run("OwnedNominalLocalAuthorityTests.Run", () => OwnedNominalLocalAuthorityTests.Run());
+SuiteLedger.Run("OwnedNominalInterfaceTests.Run", () => OwnedNominalInterfaceTests.Run());
 SuiteLedger.Run("OwnedNominalLifetimeTests.Run", () => OwnedNominalLifetimeTests.Run());
 SuiteLedger.Run("OwnedNominalBorrowReportTests.Run", () => OwnedNominalBorrowReportTests.Run());
 SuiteLedger.Run("OwnedNominalTcpSourceTests.Run", () => OwnedNominalTcpSourceTests.Run());
