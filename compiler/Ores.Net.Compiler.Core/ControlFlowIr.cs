@@ -85,7 +85,11 @@ public enum CfgOpcode
     // Emitted only by compile-coverage-v1.
     CoverageHit,
     // Static call of a void method, for its effects only. Its Bool slot is never written or read.
-    CallVoid
+    CallVoid,
+    // Append-only opcode identity; closed capability-gated static scalar calls.
+    DotnetMathMinI64,
+    DotnetMathMaxI64,
+    DotnetMathAbsI64
 }
 
 public readonly record struct CfgParameter(int Id, IrValueType Type);
@@ -183,9 +187,11 @@ public static class OresCfgVerifier
     private readonly record struct Definition(int Block, int Instruction, IrValueType Type);
 
     public static VerifiedCfgFunction Verify(CfgFunction function,
-        IReadOnlyDictionary<string, CfgCallSignature>? callees = null)
+        IReadOnlyDictionary<string, CfgCallSignature>? callees = null,
+        DotnetHostImportPolicy? hostPolicy = null)
     {
         ArgumentNullException.ThrowIfNull(function);
+        hostPolicy ??= DotnetHostImportPolicy.DenyAll;
         if (!FunctionIdentifier(function.Name) ||
             !(IsValueType(function.ResultType) || function.ResultType is IrValueType.Void or IrValueType.OptionI64) ||
             !Identifier(function.Entry))
@@ -345,7 +351,8 @@ public static class OresCfgVerifier
                 if (++overflowRegionCount > 1 ||
                     block.Terminator is not CfgJump protectedExit ||
                     !indexes.TryGetValue(block.OverflowTarget, out int handlerIndex) ||
-                    handlerIndex != i + 1 ||
+                    handlerIndex != i + 1 || handlerIndex == entry ||
+                    protectedExit.Target == block.Name ||
                     block.OverflowTarget == protectedExit.Target)
                     throw new FormatException("Invalid CFG arithmetic-overflow region");
 
@@ -374,7 +381,7 @@ public static class OresCfgVerifier
                         CfgOpcode.ShiftLeftI64 or
                         CfgOpcode.ShiftRightLogicalI64 or
                         CfgOpcode.ShiftRightArithmeticI64 or
-                        CfgOpcode.Call))
+                        CfgOpcode.DotnetMathAbsI64 or CfgOpcode.Call))
                     throw new FormatException(
                         "Arithmetic-overflow region has no fallible numeric operation");
 
@@ -468,6 +475,20 @@ public static class OresCfgVerifier
                             Use(i, opIndex, op.Arguments[arg], callee.ParameterTypes[arg]);
                         break;
                     }
+                    case CfgOpcode.DotnetMathAbsI64:
+                        hostPolicy.RequireMathI64();
+                        RequireType(op.Type, IrValueType.I64);
+                        CheckGuestOp(op);
+                        Use(i, opIndex, op.Left!.Value, IrValueType.I64);
+                        break;
+                    case CfgOpcode.DotnetMathMinI64:
+                    case CfgOpcode.DotnetMathMaxI64:
+                        hostPolicy.RequireMathI64();
+                        RequireType(op.Type, IrValueType.I64);
+                        CheckGuestOp(op, right: true);
+                        Use(i, opIndex, op.Left!.Value, IrValueType.I64);
+                        Use(i, opIndex, op.Right!.Value, IrValueType.I64);
+                        break;
                     case CfgOpcode.CallVoid:
                     {
                         RequireType(op.Type, IrValueType.Bool);
