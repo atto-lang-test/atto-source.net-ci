@@ -35,3 +35,20 @@ atto-tenant-run --core core/libtenantvm.so shop.atto 'init:[10]' '{"item":"tea",
 
 Passing does not admit untrusted tenants to this backend. That also needs the Spectre tests and an outside
 security review.
+
+## Files
+
+A tenant reaches only the files that its host grants. `TenantFiles` in `runtime/Atto.Net.Tenancy` does that, and
+`atto-tenant-run` has `--files` and the permissions. This copies `in/a.txt` with the guest `copier.atto` from
+`tests/tenant-vm/lowered/typed`:
+
+```sh
+atto-tenant-run --core core/libtenantvm.so --kind 1 --files 0 --allow-read=in --allow-write=out copier.atto \
+  'init:[{"ActorRef": 0}]' '{"from":"in/a.txt","to":"out/a.txt"}' -- --typed-compiler atto-nominal-wasm --scratch-bytes 131072
+```
+
+`FilesSuite.cs` checks it with the same guest. It makes a folder in the current one, and removes it if all is well:
+
+```sh
+dotnet run -c Release -- files core/libtenantvm.so GUESTS
+```

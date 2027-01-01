@@ -26,10 +26,10 @@ public sealed class TenantVMException(string action, TenantVMStatus status)
     public TenantVMStatus Status { get; } = status;
 }
 
-/// <summary>The C API of libtenantvm, version 4. None of the calls suppress the GC transition, because most can block.</summary>
+/// <summary>The C API of libtenantvm, version 6. None of the calls suppress the GC transition, because most can block.</summary>
 internal static partial class TenantVMCore
 {
-    private const uint RequiredApiVersion = 4;
+    private const uint RequiredApiVersion = 6;
     private const string Library = "tenantvm";
     private static readonly Lock Gate = new();
     private static string? _path;
@@ -113,6 +113,18 @@ internal static partial class TenantVMCore
     [LibraryImport(Library, EntryPoint = "ores_vm_c_to_frame", StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int ToFrame(ActorTypes.TypesHandle types, uint kind, string? type, byte* json, ulong jsonLength,
         byte* output, ulong outputCapacity, out ulong outputLength);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_to_frame_with", StringMarshalling = StringMarshalling.Utf8)]
+    internal static unsafe partial int ToFrameWith(ActorTypes.TypesHandle types, uint kind, string? type, byte* json, ulong jsonLength,
+        nint* actors, uint actorCount, byte* output, ulong outputCapacity, out ulong outputLength);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_wait_idle")]
+    internal static partial TenantVMStatus WaitIdle(nint host, VmHandle vm, uint timeoutMs);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_files_new")]
+    internal static partial nint FilesNew(HostHandle host, uint threads);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_files_free")]
+    internal static partial void FilesFree(nint files);
+    [LibraryImport(Library, EntryPoint = "ores_vm_c_files_open")]
+    internal static unsafe partial nint FilesOpen(FilesHandle files, VmHandle vm, uint kind, ActorTypes.TypesHandle types, nint* grant,
+        out TenantVMStatus status, byte* why, uint whyCapacity);
     [LibraryImport(Library, EntryPoint = "ores_vm_c_from_frame")]
     internal static unsafe partial int FromFrame(ActorTypes.TypesHandle types, uint kind, byte* frame, ulong frameLength,
         byte* output, ulong outputCapacity, out ulong outputLength);
