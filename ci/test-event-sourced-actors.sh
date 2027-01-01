@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Run the shared tests for event-sourced durable actors with actors that oresnet compiled.
+# "host" runs the storage tests in .NET programs, and "native" some of them with NativeAOT.
 # LLVM is a checkout of atto-source.llvm at the commit in
 # verification/fixtures/event-sourced-actor-v1/SOURCE. Needs Linux or macOS, clang, SQLite and
 # Node 24. ORESNET may name a built oresnet.dll; otherwise it is built here.
 #
 # compare needs ATTO_LLVM, a built atto-llvm. power needs root.
 set -euo pipefail
-usage='usage: bash ci/test-event-sourced-actors.sh LLVM storage|syntax|service|compare|power'
+usage='usage: bash ci/test-event-sourced-actors.sh LLVM storage|syntax|service|compare|power|host|native'
 [[ $# -eq 2 ]] || { echo "$usage" >&2; exit 2; }
 llvm="$(cd "$1" && pwd -P)" part=$2
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -30,8 +31,40 @@ exec bash "$root/scripts/build-event-sourced-actor.sh" "\$2" "\$4"
 SH
 chmod +x "$work/compiler.sh"
 
+if [[ $part == host || $part == native ]]; then
+  # The runtime with the faults that the tests order.
+  mkdir "$work/library"
+  TEST_LIBRARY=1 bash "$root/scripts/build-event-sourced-runtime.sh" "$llvm" "$work/library"
+  probe="$root/verification/Ores.Net.EventSourcedProbe"
+  options=(-c Release --nologo -v q)
+  build=(build "${options[@]}" -p:PublishAot=false)
+  if [[ $part == native ]]; then
+    . "$root/scripts/native-image-tools.sh"
+    build=(publish "${options[@]}" -r "$rid")
+  fi
+  # Once for the parts that all programs share.
+  dotnet "${build[@]}" "$probe" -o "$work/shared" >&2
+  cat >"$work/host.sh" <<SH
+#!/usr/bin/env bash
+# ACTOR.atto OUTPUT : writes a program that runs the actor
+set -euo pipefail
+out="\$2.d"
+mkdir "\$out"
+dotnet "$ORESNET" emit-event-sourced-actor-v1 "\$1" --out "\$out/Actor.g.cs"
+name="\$(sed -n 's/^public static unsafe class //p' "\$out/Actor.g.cs")"
+dotnet ${build[@]} --no-restore --no-dependencies "$probe" -p:ActorSource="\$out/Actor.g.cs" -p:ActorName="\$name" \
+  -p:ActorObjects="\$out/obj/" -o "\$out/bin" >&2
+cp "$work/library"/* "\$out/bin/"
+ln -s "\$out/bin/Ores.Net.EventSourcedProbe" "\$2"
+SH
+  chmod +x "$work/host.sh"
+  export ES_HOST="$work/host.sh"
+fi
+
 cd "$llvm"
 case $part in
+  host) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1.test.mjs ;;
+  native) ATTO_LLVM="$work/compiler.sh" node --test --test-name-pattern='random kills|effects are sent|unknown outcome' tests/event_sourced_actor_v1.test.mjs ;;
   storage) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1.test.mjs ;;
   syntax) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_actor_v1_syntax.test.mjs ;;
   service) ATTO_LLVM="$work/compiler.sh" node --test tests/event_sourced_service_v1.test.mjs ;;

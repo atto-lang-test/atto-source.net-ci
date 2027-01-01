@@ -27,11 +27,20 @@ public static class EventSourcedActorEmitter
     private const string ReplayVersion = "atto-source.net-replay-v1";
 
     /// <summary>The actor's functions, for scripts/build-event-sourced-actor.sh.</summary>
-    public static string EmitCSharp(EventSourcedActor actor)
+    public static string EmitCSharp(EventSourcedActor actor) => Emit(actor, forHost: false);
+
+    /// <summary>
+    /// The same functions for a .NET program, with the <c>Program</c> that
+    /// <c>EventSourcedActorV1</c> in Ores.Net.Runtime opens.
+    /// </summary>
+    public static string EmitHostCSharp(EventSourcedActor actor) => Emit(actor, forHost: true);
+
+    private static string Emit(EventSourcedActor actor, bool forHost)
     {
         ArgumentNullException.ThrowIfNull(actor);
         var body = new StringBuilder();
-        new Method(actor, body, actor.State).Initial();
+        if (forHost) body.Append(HostProgram(actor));
+        new Method(actor, body, actor.State, forHost).Initial();
         Define("decide", "Decide", "Cell* state, Cell* command, Cell* to, long* count", actor.Command, actor.Event, actor.Decide);
         Define("apply_event", "ApplyEvent", "Cell* state, Cell* change, Cell* to", actor.Event, actor.State, actor.ApplyEvent);
         if (actor.Effect is { } effect)
@@ -92,7 +101,24 @@ public static class EventSourcedActorEmitter
             """.Replace("\r\n", "\n", StringComparison.Ordinal);
 
         void Define(string symbol, string name, string parameters, int second, int result, IReadOnlyList<Stmt> stmts) =>
-            new Method(actor, body, result).Define(symbol, name, parameters, second, stmts);
+            new Method(actor, body, result, forHost).Define(symbol, name, parameters, second, stmts);
+    }
+
+    private static string HostProgram(EventSourcedActor actor)
+    {
+        string Text(int type) => Literal(actor.Types[type].Text);
+        var rules = string.Join(", ", ReplayRules(actor).Select(octet => octet.ToString(CultureInfo.InvariantCulture)));
+        var (effect, effects) = actor.Effect is { } type
+            ? (Text(type), "(nint)(delegate* unmanaged<Cell*, Cell*, Cell*, long*, int>)&Effects") : ("null", "0");
+        return $$"""
+
+                public static Ores.Net.Runtime.EventSourcing.EventSourcedProgramV1 Program { get; } = new(
+                    ({{Literal(actor.Namespace)}}, {{Literal(actor.StoredType)}}, {{Text(actor.State)}}, {{Text(actor.Command)}}, {{Text(actor.Event)}}, {{effect}}),
+                    [{{rules}}],
+                    ((nint)(delegate* unmanaged<Cell*, int>)&Initial, (nint)(delegate* unmanaged<Cell*, Cell*, Cell*, long*, int>)&Decide,
+                        (nint)(delegate* unmanaged<Cell*, Cell*, Cell*, int>)&ApplyEvent, {{effects}}));
+
+            """.Replace("\r\n", "\n", StringComparison.Ordinal);
     }
 
     /// <summary>The constant in C that tells the runtime about the actor and its functions.</summary>
@@ -140,6 +166,17 @@ public static class EventSourcedActorEmitter
         return SHA256.HashData(Encoding.UTF8.GetBytes($"{ReplayVersion}\n{actor.ReplayText()}"));
     }
 
+    private static string Literal(string value)
+    {
+        var literal = new StringBuilder("\"");
+        foreach (var unit in value)
+        {
+            if (unit is >= ' ' and <= '~' and not ('"' or '\\')) literal.Append(unit);
+            else literal.Append(CultureInfo.InvariantCulture, $"\\u{(int)unit:x4}");
+        }
+        return literal.Append('"').ToString();
+    }
+
     /// <summary>What an expression is in the C# code. The strings are C# expressions without effects.</summary>
     private abstract record Value
     {
@@ -151,7 +188,7 @@ public static class EventSourcedActorEmitter
         public sealed record At(int Type, string Cells) : Value;
     }
 
-    private sealed class Method(EventSourcedActor actor, StringBuilder text, int result)
+    private sealed class Method(EventSourcedActor actor, StringBuilder text, int result, bool forHost)
     {
         private readonly Dictionary<int, Value> _locals = [];
         private int _names;
@@ -162,7 +199,8 @@ public static class EventSourcedActorEmitter
 
         private void Open(string symbol, string name, string parameters)
         {
-            text.Append($"\n    [UnmanagedCallersOnly(EntryPoint = \"atto_event_sourced_{symbol}\")]\n")
+            // A .NET program can have several actors, so their functions have no global names there.
+            text.Append(forHost ? "\n    [UnmanagedCallersOnly]\n" : $"\n    [UnmanagedCallersOnly(EntryPoint = \"atto_event_sourced_{symbol}\")]\n")
                 .Append($"    public static int {name}({parameters})\n    {{\n");
             // A failed calculation goes on with a wrong number, and then the result is not used.
             Line("int failed = 0;");
@@ -363,17 +401,6 @@ public static class EventSourcedActorEmitter
                     return Bool($"({a} {sign} {b})");
                 default: throw new InvalidOperationException("unknown expression");
             }
-        }
-
-        private static string Literal(string value)
-        {
-            var literal = new StringBuilder("\"");
-            foreach (var unit in value)
-            {
-                if (unit is >= ' ' and <= '~' and not ('"' or '\\')) literal.Append(unit);
-                else literal.Append(CultureInfo.InvariantCulture, $"\\u{(int)unit:x4}");
-            }
-            return literal.Append('"').ToString();
         }
     }
 }

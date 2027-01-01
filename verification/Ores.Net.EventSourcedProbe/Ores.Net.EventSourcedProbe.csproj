@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- ci/test-event-sourced-actors.sh gives the C# of one actor, and the name of its class. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <PublishAot Condition="'$(PublishAot)' == ''">true</PublishAot>
+    <RuntimeFrameworkVersion Condition="'$(PublishAot)' == 'true'">10.0.15</RuntimeFrameworkVersion>
+    <IlcPackageVersion>10.0.15</IlcPackageVersion>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Programs with different actors can be built at the same time. -->
+    <IntermediateOutputPath Condition="'$(ActorObjects)' != ''">$(ActorObjects)</IntermediateOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../runtime/Ores.Net.Runtime/Ores.Net.Runtime.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ActorSource)' != ''">
+    <Compile Include="$(ActorSource)" Link="Actor.g.cs" />
+    <Using Include="Atto.Generated.$(ActorName)" Alias="Actor" />
+  </ItemGroup>
+  <!-- Without an actor, this only builds what all of them share. -->
+  <ItemGroup Condition="'$(ActorSource)' == ''">
+    <Compile Remove="Program.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ActorSource)' != ''">
+    <Compile Remove="NoActor.cs" />
+  </ItemGroup>
+</Project>

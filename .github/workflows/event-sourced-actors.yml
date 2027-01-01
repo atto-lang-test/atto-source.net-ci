@@ -5,9 +5,11 @@ on:
       - 'compiler/Ores.Net.Compiler.Core/EventSourcedActor*.cs'
       - 'compiler/Ores.Net.Compiler/Program.cs'
       - 'native/actor-image/**'
-      - 'scripts/build-event-sourced-actor.sh'
+      - 'runtime/Ores.Net.Runtime/EventSourcing/**'
+      - 'scripts/build-event-sourced-*.sh'
       - 'scripts/native-image-tools.sh'
       - 'ci/test-event-sourced-actors.sh'
+      - 'verification/Ores.Net.EventSourcedProbe/**'
       - 'verification/fixtures/event-sourced-actor-v1/**'
       - '.github/workflows/event-sourced-actors.yml'
   workflow_dispatch:
@@ -32,6 +34,9 @@ jobs:
           - {part: syntax, sanitize: "", os: ubuntu-24.04}
           - {part: service, sanitize: "address,undefined", os: ubuntu-24.04}
           - {part: service, sanitize: thread, os: ubuntu-24.04}
+          - {part: host, sanitize: "", os: ubuntu-24.04}
+          - {part: native, sanitize: "", os: ubuntu-24.04}
+          - {part: native, sanitize: "", os: ubuntu-24.04-arm}
           - {part: compare, sanitize: "", os: ubuntu-24.04}
           - {part: power, sanitize: "", os: ubuntu-24.04}
     steps:
@@ -58,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y clang libsqlite3-dev
+          sudo apt-get install -y clang libsqlite3-dev zlib1g-dev
           dotnet restore verification/Ores.Net.ActorImageProbe -r "linux-$([[ $(uname -m) == aarch64 ]] && echo arm64 || echo x64)"
           dotnet build compiler/Ores.Net.Compiler -c Release -o "$RUNNER_TEMP/compiler" --nologo -v q
           echo "ORESNET=$RUNNER_TEMP/compiler/oresnet.dll" >> "$GITHUB_ENV"
@@ -75,5 +80,5 @@ jobs:
           set -euo pipefail
           run=(bash)
           # Only root can cut the power of a disk.
-          [[ "${{ matrix.part }}" != power ]] || run=(sudo --preserve-env=ORESNET,PATH,HOME,DOTNET_ROOT,ES_SANITIZE bash)
+          [[ "${{ matrix.part }}" != power ]] || run=(sudo "--preserve-env=ORESNET,PATH,HOME,DOTNET_ROOT,ES_SANITIZE" bash)
           "${run[@]}" ci/test-event-sourced-actors.sh llvm ${{ matrix.part }}

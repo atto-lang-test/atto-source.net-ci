@@ -63,9 +63,20 @@ internal static class EventSourcedActorTests
             if (to.EndsWith("Other", StringComparison.Ordinal)) changed = changed.Replace("amount;", "amount; default -> 0;", StringComparison.Ordinal);
             if (Rules(changed) == Rules(counter)) throw new Exception($"event-sourced actors: the rules ignore '{to}'");
         }
+        // Stored order is by the text `name:type`, where `line1:` comes before `line:`.
+        var address = counter.Replace("define enum", "define record Address as string line; string line1; end\ndefine enum", StringComparison.Ordinal);
+        Equal(EventSourcedActor.Parse(address).Types.Single(type => type.Name == "Address").Text, "record\nline1:string,line:string\n");
+        // The two halves of an operator must touch.
+        string Decides(string condition) => counter.Replace("{ return Ok(", "{ if (" + condition + ") { return Ok([]); } return Ok(", StringComparison.Ordinal);
+        foreach (var mark in new[] { "|", "&" })
+        {
+            if (Refusal(Decides($"total == 1 {mark}{mark} change == 2")) is { } refusal) throw new Exception("event-sourced actors: " + refusal);
+            foreach (var gap in new[] { " ", "\n", "/**/" })
+                if (Refusal(Decides($"total == 1 {mark}{gap}{mark} change == 2")) is null) throw new Exception($"event-sourced actors: '{mark}{gap}{mark}' is accepted");
+        }
         // Names that mean something in C#, and text that C# writes differently.
         foreach (var name in new[] { "int32_", "class", "Cell", "Add", "failed", "namespace" })
-            if (!EventSourcedActorEmitter.EmitCSharp(EventSourcedActor.Parse(counter.Replace("Counter", name, StringComparison.Ordinal))).Contains($"class EventSourced_{name}\n", StringComparison.Ordinal))
+            if (!EventSourcedActorEmitter.EmitHostCSharp(EventSourcedActor.Parse(counter.Replace("Counter", name, StringComparison.Ordinal))).Contains($"class EventSourced_{name}\n", StringComparison.Ordinal))
                 throw new Exception($"event-sourced actors: the class of {name} has another name");
         Console.WriteLine($"PASS EventSourcedActorTests accepted={accepted} refused={refused}");
     }
