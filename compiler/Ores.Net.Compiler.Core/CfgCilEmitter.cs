@@ -227,6 +227,7 @@ internal static class CfgCilEmitter
                             il.LoadArgument(checked((int)op.I64Constant!.Value));
                             break;
                         case CfgOpcode.Call:
+                        case CfgOpcode.CallVoid:
                         case CfgOpcode.TrapCall:
                             if (handles is null || op.Target is null ||
                                 !handles.TryGetValue(op.Target, out var callee) ||
@@ -241,6 +242,7 @@ internal static class CfgCilEmitter
                             foreach (int argument in op.Arguments)
                                 il.LoadLocal(argument);
                             il.Call(callee);
+                            if (op.Opcode == CfgOpcode.CallVoid) continue; // nothing to store
                             break;
                         case CfgOpcode.ConstantI64:
                             il.LoadConstantI8(op.I64Constant!.Value);
@@ -536,7 +538,7 @@ internal static class CfgCilEmitter
             // stores its result immediately. Only multi-operand calls exceed
             // two stack slots; control-flow edges never merge stacks.
             int maxStack = Math.Max(2, blocks.SelectMany(b => b.Instructions)
-                .Where(op => op.Opcode is CfgOpcode.Call or CfgOpcode.TrapCall or CfgOpcode.GuestTextReplaceLiteral)
+                .Where(op => op.Opcode is CfgOpcode.Call or CfgOpcode.CallVoid or CfgOpcode.TrapCall or CfgOpcode.GuestTextReplaceLiteral)
                 .Select(op => op.Arguments!.Count).DefaultIfEmpty(0).Max());
             int offset = bodies.AddMethodBody(il, maxStack: maxStack,
                 localVariablesSignature: signature,
