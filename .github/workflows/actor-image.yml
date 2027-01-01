@@ -8,6 +8,9 @@ on:
       - 'native/actor-image/**'
       - 'scripts/build-actor-image.sh'
       - 'ci/test-actor-image.sh'
+      - 'ci/test-durable-deploy.sh'
+      - 'verification/AttoDurableKeyedActorsChecks.cs'
+      - 'verification/Ores.Net.DurableKeyedActors/**'
       - 'verification/ActorGeneration*'
       - 'verification/Ores.Net.ActorImageProbe/**'
       - 'verification/fixtures/actor-upgrade-v1/**'
@@ -44,3 +47,4 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
       - run: bash ci/test-actor-image.sh
       - run: bash ci/test-general-actor-upgrade.sh
+      - run: bash ci/test-durable-deploy.sh
