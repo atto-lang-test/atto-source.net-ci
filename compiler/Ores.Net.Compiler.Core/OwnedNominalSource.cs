@@ -2348,7 +2348,7 @@ public static partial class OresStructuredParser
                 }
                 else if (Take("set"))
                 {
-                    Line(indentation, Assignment() + ";");
+                    Line(indentation, Assignment(set: true) + ";");
                     Expect(";");
                 }
                 else if (Take("for"))
@@ -2557,7 +2557,7 @@ public static partial class OresStructuredParser
                 }
                 else if (AtPlainAssignment())
                 {
-                    Line(indentation, Assignment() + ";");
+                    Line(indentation, Assignment(set: false) + ";");
                     Expect(";");
                 }
                 else
@@ -2717,7 +2717,8 @@ public static partial class OresStructuredParser
             return $"{TypeCode(type)} {binding.Code} = {value.Code}";
         }
 
-        private string Assignment()
+        /// <summary>`set a &lt;- b`, and the older `a = b` without `set`. An arrow always needs `set`.</summary>
+        private string Assignment(bool set)
         {
             borrowObserver?.Unavailable("assignment ownership graph requires explicit reinitialization");
             int placeStart = index;
@@ -2733,6 +2734,7 @@ public static partial class OresStructuredParser
                     : Prefix();
             }
             finally { parsingAssignmentTarget = false; }
+            if (!set && Current.Text == "<-") throw ArrowNeedsSet(place.Element is not null);
             if (place.Type.Row)
             {
                 if (!Take("<-")) Expect("=");
@@ -2804,6 +2806,10 @@ public static partial class OresStructuredParser
                 ? $"GuestBytes.Replace(ref {place.Code}, {value.Code})" : $"{place.Code} = {value.Code}";
         }
 
+        private FormatException ArrowNeedsSet(bool element) => Error("ARROW_NEEDS_SET", element
+            ? "an element is replaced with `=`, as in `items[0] = value`"
+            : "write `set` before the name, as in `set a <- value`, or `let` to declare a new name");
+
         // `list[at] = value`, which is `list.set(at, value)`.
         private string SetElement(Value list, string at)
         {
@@ -2872,8 +2878,7 @@ public static partial class OresStructuredParser
                 Value condition = Expression();
                 RequireType(condition, Bool);
                 Expect(";");
-                Take("set");
-                string update = Assignment();
+                string update = Assignment(set: Take("set"));
                 Expect(")");
                 close = LoopBody();
                 Line(indentation, $"for ({initializer}; {condition.Code}; {update})");
