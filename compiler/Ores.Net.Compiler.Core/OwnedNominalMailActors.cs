@@ -103,7 +103,7 @@ public static partial class OresStructuredParser
             {
                 if (!binding.Owns && binding.Writable || binding.MovedProjections.Count != 0) return null;
                 for (int at = statementStart; at < index; at++) if (tokens[at].Text == binding.Name) return null;
-                if (type.Argument is null && classes.ContainsKey(type.Name)) return "Cells";
+                if (type.Argument is null && classes.TryGetValue(type.Name, out Class? owner) && !owner.Interface) return "Cells";
             }
             string code = TypeCode(type);
             if (!savedValues.TryGetValue(code, out var saved))

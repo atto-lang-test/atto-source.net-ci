@@ -317,9 +317,11 @@ public static partial class OresStructuredParser
             }
             if (type.Argument is { } argument)
                 return type.Name + (type.Tuple ? type.Arity.ToString(CultureInfo.InvariantCulture) : "") + "<" + Inner(argument) + (type.Error is { } error ? "," + Inner(error) : "") + ">";
-            return classes.TryGetValue(type.Name, out Class? owner)
-                ? $"class {QualifiedName(owner.Name, owner.Unit)}{{" + string.Concat(owner.Fields.Select(field => field.Name + ":" + Inner(field.Type) + ";")) + "}"
-                : type.Name;
+            if (!classes.TryGetValue(type.Name, out Class? owner)) return type.Name;
+            // A stored value says which class it is by its place in this list.
+            return owner.Interface && Storable(owner)
+                ? $"interface {QualifiedName(owner.Name, owner.Unit)}{{" + string.Concat(Implementers(owner).Select(known => Inner(new NominalType(known.Name)) + ";")) + "}"
+                : $"class {QualifiedName(owner.Name, owner.Unit)}{{" + string.Concat(owner.Fields.Select(field => field.Name + ":" + Inner(field.Type) + ";")) + "}";
         }
 
         private static string VersionIdentifier(string key) => "Version_" + key;

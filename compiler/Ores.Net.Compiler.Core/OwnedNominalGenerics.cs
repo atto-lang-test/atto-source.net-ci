@@ -16,6 +16,8 @@ public static partial class OresStructuredParser
         }
 
         private const int MaxInstances = 1024;
+        // By the name of a generic class or interface with its type arguments: the name without them.
+        private readonly Dictionary<string, string> instanceOf = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Template> templates = new(StringComparer.Ordinal);
         // What the type parameters of the declaration being read or compiled stand for.
         private IReadOnlyDictionary<string, NominalType>? typeArguments;
@@ -159,6 +161,7 @@ public static partial class OresStructuredParser
             if (classes.ContainsKey(key)) return new NominalType(key);
             var owner = new Class(key, template.Scope.Unit.Identity, template.Public, interfaceType: template.Kind == TemplateKind.Interface) { TypeArguments = arguments };
             classes.Add(key, owner);
+            instanceOf.Add(key, name);
             InTemplate(template.Scope, template.Body, arguments, () =>
             {
                 if (owner.Interface) ReadInterfaceBody(owner);
