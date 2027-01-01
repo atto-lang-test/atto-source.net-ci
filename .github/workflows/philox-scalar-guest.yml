@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git rev-parse 'HEAD^{tree}'
-          test "$(git hash-object tests/fixtures/philox-word-at-v1.atto)" = 87e0e295357af9839ed45a8fa628abdfa2930495
+          test "$(git hash-object tests/fixtures/philox-word-at-v1.atto)" = 500cbc027458e0b548e4b2118e6050b7ba016f54
           work="$(mktemp -d)"
           trap 'rm -rf -- "$work"' EXIT
           for mode in production structured; do

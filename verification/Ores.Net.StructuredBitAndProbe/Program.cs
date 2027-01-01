@@ -17,7 +17,7 @@ try
         ("additive","return 1 + 3 & 6;",4),
         ("const","const int x = 12 & 10; return x;",8),
         ("local","val int x = 12; val int y = 10; return x & y;",8),
-        ("lazy-bool","if false && (1 / 0 == 1) then return 0; fi return 42;",42),
+        ("lazy-bool","if false && (Integer.div_trunc(1, 0) == 1) then return 0; fi return 42;",42),
         ("grouped","if (12 & 10) == 8 then return 42; fi return 0;",42),
         ("helper","return mask(12,10);",8)
     })

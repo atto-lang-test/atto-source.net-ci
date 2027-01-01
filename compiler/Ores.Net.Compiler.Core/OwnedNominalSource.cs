@@ -2524,6 +2524,18 @@ public static partial class OresStructuredParser
         {
             if (Current.Text == "mut")
                 throw Error("BORROW", "E_CALLSITE_MUT_REQUIRES_BORROW: mut is a declaration qualifier; use borrow! at the callsite");
+            if (Current.Text == "Integer" && index + 2 < tokens.Count &&
+                tokens[index + 1].Text == "." && tokens[index + 2].Text == "div_trunc")
+            {
+                index += 3;
+                Expect("(");
+                Value dividend = Expression();
+                Expect(",");
+                Value divisor = Expression();
+                Expect(")");
+                RequireType(dividend, Int); RequireType(divisor, Int);
+                return new Value(Int, Access.Value, $"checked({dividend.Code} / {divisor.Code})");
+            }
             if (Take("trap!"))
             {
                 borrowObserver?.Unavailable("trapped result requires checked success and exception edges");
@@ -3635,6 +3647,8 @@ public static partial class OresStructuredParser
                 return new Value(Int, Access.Value,
                     $"({left.Code} {shift} GuestShift.Count({right.Code}))");
             }
+            // int / int is a double, and this lane has no floating-point type.
+            if (op == "/") throw Error("INT_DIVISION", IntDivision.Message);
             if (op == "^^") op = "^";
             return new Value(Int, Access.Value, $"checked({left.Code} {op} {right.Code})");
         }

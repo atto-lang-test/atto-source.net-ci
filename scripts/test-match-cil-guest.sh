@@ -87,7 +87,7 @@ test "$less_status" -eq 2 && grep -Fq E_PARSE: /tmp/atto-less.err && test ! -e "
 rm -f "$less_input"
 echo "PASS unsupported standalone less-than no-artifact"
 
-# Signed i64 division in a match is covered by checked-i64-division.atto
+# Signed i64 division in a match is covered by integer-div-trunc.atto
 # in test-cil-guest.sh. The old widening probes remain historical fixtures.
 for entry in \
     guard-not-bool:E_TYPE \

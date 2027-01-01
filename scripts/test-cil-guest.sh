@@ -53,10 +53,11 @@ for case in \
   duplicate-parameter:E_DUP_PARAM \
   bool-unsupported:E_RETURN_TYPE \
   no-main:E_ENTRY \
-  checked-i64-division-zero:E_I64_DIVISION_BY_ZERO \
-  checked-i64-division-overflow:E_I64_DIVISION_OVERFLOW \
-  checked-i64-division-unproven:E_I64_DIVISION_UNVERIFIED \
-  checked-i64-division-min-unproven:E_I64_DIVISION_UNVERIFIED \
+  checked-i64-division:E_INT_DIVISION \
+  checked-i64-division-zero:E_INT_DIVISION \
+  checked-i64-division-overflow:E_INT_DIVISION \
+  checked-i64-division-unproven:E_INT_DIVISION \
+  checked-i64-division-min-unproven:E_INT_DIVISION \
   integer-div-trunc-zero:E_I64_DIVISION_BY_ZERO \
   integer-div-trunc-overflow:E_I64_DIVISION_OVERFLOW \
   integer-div-trunc-unproven:E_I64_DIVISION_UNVERIFIED \
@@ -120,13 +121,13 @@ test -x /tmp/atto-cil-nativeaot/Atto.Cil.Guest.Host
 expect_42 NATIVEAOT_GUEST /tmp/atto-cil-nativeaot/Atto.Cil.Guest.Host
 
 # Additional genuine CIL guest executions; neither calculation is in C#.
-for fixture in fixtures/cil/precedence.atto fixtures/cil/forward-call.atto fixtures/cil/signed-min-boundary.atto fixtures/cil/checked-i64-division.atto fixtures/cil/integer-div-trunc.atto; do
+for fixture in fixtures/cil/precedence.atto fixtures/cil/forward-call.atto fixtures/cil/signed-min-boundary.atto fixtures/cil/integer-div-trunc.atto; do
   rm -f "$guest"
   dotnet run --no-build -c Release --project "$compiler" -- "$fixture" "$guest"
   dotnet build "$host" -c Release
   expect_42 EXTRA_CORECLR_GUEST dotnet run --no-build -c Release --project "$host"
   case "$fixture" in
-    fixtures/cil/signed-min-boundary.atto|fixtures/cil/checked-i64-division.atto|fixtures/cil/integer-div-trunc.atto)
+    fixtures/cil/signed-min-boundary.atto|fixtures/cil/integer-div-trunc.atto)
       name="$(basename "$fixture" .atto)"
       artifact_dir="/tmp/atto-cil-$name-nativeaot"
       dotnet publish "$host" -c Release -r linux-x64 -p:PublishAot=true \
