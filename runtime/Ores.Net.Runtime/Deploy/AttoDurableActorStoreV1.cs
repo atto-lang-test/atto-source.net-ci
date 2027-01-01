@@ -50,7 +50,7 @@ public interface IAttoDurableActorStoreV1
 /// acknowledged. The id and digest stay: they are what recognizes a repeat.</para>
 ///
 /// <para>Trusted host code only; the host chooses the file. It needs the
-/// system's SQLite library.</para>
+/// system's SQLite library, see <see cref="SqliteLibraryV1"/>.</para>
 /// </summary>
 public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorStoreV1, IDisposable
 {
@@ -64,6 +64,7 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
 
     public AttoSqliteActorStoreV1(string file)
     {
+        SqliteLibraryV1.Use();
         var status = Native.Open(Path.GetFullPath(file), out _db, ReadWriteCreate | FullMutex, IntPtr.Zero);
         try {
             if (status != 0) throw Failure("open");

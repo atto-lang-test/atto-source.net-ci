@@ -38,7 +38,8 @@ the other. If both run, the store still stops the earlier one from saving.
 - State saved under another state schema stops the key. It is not migrated.
 - The sink runs under the shard's lock, so it must be short.
 - A key's actor stays in memory once started.
-- Needs the system's `sqlite3` library.
+- Needs the system's `sqlite3` library. On Windows that is `winsqlite3.dll`, unless
+  the application ships its own `sqlite3.dll` beside it. PATH is not searched.
 
 ## Evidence
 
