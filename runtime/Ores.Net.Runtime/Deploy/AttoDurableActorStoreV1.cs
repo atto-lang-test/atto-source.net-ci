@@ -19,6 +19,15 @@ public sealed record AttoDurableRecordV1(string Id, byte[] Payload);
 public sealed record AttoDurableActivationV1(long Epoch, AttoDurableSnapshotV1 Snapshot,
     IReadOnlyList<AttoDurableRecordV1> Inbox, IReadOnlyList<AttoDurableRecordV1> Outbox);
 
+/// <summary>How many actors were saved with one state schema, and the state of one of them.</summary>
+public sealed record AttoDurableSavedStatesV1(string Schema, long Actors, byte[] Sample);
+
+/// <summary>
+/// How many messages that wait to run start with the same payload byte, and the
+/// greatest of their payloads, compared as unsigned bytes.
+/// </summary>
+public sealed record AttoDurableWaitingMessagesV1(long Messages, byte[] Greatest);
+
 /// <summary>
 /// Storage for <see cref="AttoDurableKeyedActorsV1"/>. Every call is one
 /// transaction and blocks until it is on disk. Calls fail with
@@ -38,6 +47,10 @@ public interface IAttoDurableActorStoreV1
     void Commit(AttoDurableAddressV1 address, long epoch, string consumed, AttoDurableSnapshotV1 next,
         IReadOnlyList<AttoDurableRecordV1> outputs, string? convertedFrom = null);
     void Acknowledge(AttoDurableAddressV1 address, long epoch, string outputId);
+    /// <summary>The stored actors of one type, by state schema. Only reads.</summary>
+    IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string tenant, string domain, string actorType);
+    /// <summary>The unconsumed messages of one actor type, by first payload byte. Only reads.</summary>
+    IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string tenant, string domain, string actorType);
 }
 
 /// <summary>
@@ -176,6 +189,25 @@ public sealed unsafe partial class AttoSqliteActorStoreV1 : IAttoDurableActorSto
             + "AND receipt_id IS NULL", At(a, outputId)) == 1 ? true
             : throw new InvalidOperationException("no output waits for a receipt: " + outputId);
     });
+
+    public IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string tenant, string domain, string actorType)
+    {
+        lock (_gate)
+            return Query("SELECT a.code_generation, g.actors, a.state FROM durable_actors a JOIN ("
+                + "SELECT max(rowid) AS id, count(*) AS actors FROM durable_actors "
+                + "WHERE tenant=?1 AND workflow=?2 AND run=?3 GROUP BY code_generation) g ON a.rowid=g.id "
+                + "ORDER BY a.code_generation",
+                [tenant, domain, actorType], row => new AttoDurableSavedStatesV1(row.Text(0), row.Int(1), row.Blob(2)));
+    }
+
+    public IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string tenant, string domain, string actorType)
+    {
+        lock (_gate)
+            return Query("SELECT count(*), max(payload) FROM durable_inbox "
+                + "WHERE tenant=?1 AND workflow=?2 AND run=?3 AND consumed=0 "
+                + "GROUP BY substr(payload,1,1) ORDER BY substr(payload,1,1)",
+                [tenant, domain, actorType], row => new AttoDurableWaitingMessagesV1(row.Int(0), row.Blob(1)));
+    }
 
     private void RequireOwner(AttoDurableAddressV1 a, long epoch)
     {

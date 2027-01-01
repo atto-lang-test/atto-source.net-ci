@@ -60,6 +60,8 @@ internal static class AttoDurableKeyedActorsChecks
             Commits++;
             Fail(ref AfterCommit, "connection lost");
         }
+        public IReadOnlyList<AttoDurableSavedStatesV1> SavedStates(string t, string d, string a) => real.SavedStates(t, d, a);
+        public IReadOnlyList<AttoDurableWaitingMessagesV1> WaitingMessages(string t, string d, string a) => real.WaitingMessages(t, d, a);
         public void Acknowledge(AttoDurableAddressV1 a, long epoch, string outputId)
         {
             Fail(ref Acknowledging, "connection lost");
@@ -396,6 +398,65 @@ internal static class AttoDurableKeyedActorsChecks
         }
     }
 
+    private static void AVersionIsCheckedAgainstStorageBeforeItRuns()
+    {
+        var file = NewFile();
+        var (v1, v2) = (Counter, Counter_M2.Generation);
+        AttoDurableUpgradeCheckV1 Check(ActorCodeGenerationV1 version, ActorCodeGenerationV1? newer = null)
+        {
+            using var store = new AttoSqliteActorStoreV1(file);
+            return AttoDurableKeyedActorsV1.Check(store, "tenant", "test", "Counter", version, newer);
+        }
+        Require(Check(v1) is { Ok: true, States: [], Messages: [] }, "nothing stored");
+        var noBlocks = v2 with { UpgradesFrom = null };
+        var noMail = v1 with { ProtocolCanonical = v1.ProtocolCanonical.Replace("|on_message(int)", "|on_message()") };
+        using (var h = new Host(file)) {
+            foreach (var key in new[] { "a", "b", "c" }) h.Table.Tell(key, "m1", 1);
+            h.RunAll();
+            h.Table.Tell("c", "m2", 0);
+            h.Table.Tell("c", "m3", -3);
+
+            // The old version is still running while the new ones are checked.
+            var good = Check(v2);
+            Require(good is { Ok: true, States: [{ Actors: 3 }], Messages: [{ Type: "int", Messages: 2 }] }, good.ToString());
+            Require(good.States[0].Descriptor.Contains("|1:count:int:"), good.States[0].Descriptor);
+            var noWay = Check(noBlocks);
+            Require(!noWay.Ok && noWay.States[0].Problem!.Contains("removed field total, removed field scratch"), noWay.States[0].Problem ?? "no problem");
+            var silent = Check(noMail);
+            Require(!silent.Ok && silent.States[0].Problem is null && silent.Messages[0].Problem!.Contains("carries a value"), silent.ToString());
+
+            h.Table.Tell("a", "m2", 2);
+            h.RunAll();
+            Require(h.Of("a").SequenceEqual(Replies(("m1", 1), ("m2", 2))), "the check took nothing over");
+        }
+        Run(file, v2, "b", 2, "m2/0=3021", 2); // sum 3, count 2, average 1 / 1
+        var back = Check(v1);
+        Equal(2, back.States.Count, "two versions");
+        Equal(1L, back.States.Single(s => s.Problem is not null).Actors, "one cannot go back");
+        Require(Check(v1, v2).Ok, "unless the later version's block is given");
+
+        using (var store = new AttoSqliteActorStoreV1(file)) {
+            AttoDurableAddressV1 a = new("tenant", "test", "Counter", "a");
+            store.Enqueue(a, new("m3", "Shello"u8.ToArray()));
+            store.Bootstrap(a with { Key = "damaged" }, "state:unknown", [1, 2, 3]);
+        }
+        var odd = Check(v1, v2);
+        Equal("String", odd.Messages.Single(m => m.Problem is not null).Type, "a Java message");
+        Equal("", odd.States.Single(s => s.Problem is not null).Descriptor, "damaged state");
+    }
+
+    private static void AMessageWithAValueIsNotRunWithoutIt()
+    {
+        var file = NewFile();
+        using (var h = new Host(file)) { h.Table.Tell("k", "m1", 5); }
+        var noMail = Counter with { ProtocolCanonical = Counter.ProtocolCanonical.Replace("|on_message(int)", "|on_message()") };
+        using (var h = new Host(file, noMail)) {
+            h.Table.Resume("k", Resume.Retry);
+            Require(h.RunAll().Failure?.Message.Contains("carries a value") == true, "stopped");
+        }
+        Run(file, Counter, "k", 2, "m1/0=5017");
+    }
+
     /// <summary>
     /// What Java's AttoDurableKeyedActorsV1 stored for v1.atto after the messages
     /// 6 and -7 (atto-source.java 64cc6994). The same messages must store the same
@@ -532,6 +593,8 @@ internal static class AttoDurableKeyedActorsChecks
             AnUpgradeBlockConvertsSavedStateAndADowngradeBlockGoesBack();
             AFailedConversionStopsTheKeyAndChangesNothing();
             AFailureDuringTheConversionIsNotHalfDone();
+            AVersionIsCheckedAgainstStorageBeforeItRuns();
+            AMessageWithAValueIsNotRunWithoutIt();
             SavedStateIsTheSameAsJavas();
             NothingIsLostRepeatedOrReorderedWhileShardsMove();
             if (kills > 0) KilledAtRandomMomentsNoMessageIsLostOrAppliedTwice(kills, seed);

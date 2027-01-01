@@ -41,6 +41,21 @@ public sealed record AttoDurableTurnV1(AttoDurableStatusV1 Status, string? Key =
 
 public sealed record AttoDurableMoveV1(AttoDurableStatusV1 Status, long Epoch);
 
+/// <summary>Actors saved with one state schema.</summary>
+/// <param name="Descriptor">The schema's fields, or empty if they cannot be read.</param>
+/// <param name="Problem">Why the checked version would stop these actors, or null.</param>
+public sealed record AttoDurableSavedVersionV1(string Descriptor, long Actors, string? Problem);
+
+/// <param name="Problem">Why the checked version would stop on these messages, or null.</param>
+public sealed record AttoDurableWaitingTypeV1(string Type, long Messages, string? Problem);
+
+public sealed record AttoDurableUpgradeCheckV1(
+    IReadOnlyList<AttoDurableSavedVersionV1> States, IReadOnlyList<AttoDurableWaitingTypeV1> Messages)
+{
+    /// <summary>No actor would stop because of its version.</summary>
+    public bool Ok => States.All(s => s.Problem is null) && Messages.All(m => m.Problem is null);
+}
+
 /// <summary>
 /// One durable actor per key, placed by shard: the .NET counterpart of Java's
 /// AttoDurableKeyedActorsV1, and of <see cref="AttoKeyedActorShardsV1"/> for
@@ -166,7 +181,7 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         _drainDeadline = drainDeadline ?? DefaultDrainDeadline;
         var first = nodes[0].Code;
         _fieldNames = FieldNames(first, actorType);
-        _takesMail = first.ProtocolCanonical.Contains("|on_message(int)", StringComparison.Ordinal);
+        _takesMail = TakesMail(first);
         _schema = SchemaOf(first);
         _newer = newer;
         foreach (var node in nodes) {
@@ -180,6 +195,80 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         _shards = new Shard[shardCount];
         for (var i = 0; i < shardCount; i++)
             _shards[i] = new Shard(new Tenure(_nodes[nodes[i % nodes.Count].Name], 1));
+    }
+
+    /// <summary>
+    /// What a version would do with the actors in storage, before it runs there.
+    /// It only reads, and the current version may keep running meanwhile.
+    ///
+    /// <para>It compares schemas and message types, not each actor's values: a
+    /// migration block can still fail on some of them, for instance by overflow,
+    /// and damaged data is found only when it is used.</para>
+    /// </summary>
+    /// <param name="newer">As in the constructor.</param>
+    public static AttoDurableUpgradeCheckV1 Check(IAttoDurableActorStoreV1 store, string tenant, string domain,
+        string actorType, ActorCodeGenerationV1 version, ActorCodeGenerationV1? newer = null)
+    {
+        _ = FieldNames(version, actorType); // refuses code for another type
+        var states = store.SavedStates(tenant, domain, actorType).Select(saved => {
+            var descriptor = "";
+            string? problem;
+            try {
+                descriptor = Describe(actorType, saved.Sample).Descriptor;
+                problem = Incompatibility(saved.Schema, descriptor, version, newer);
+            }
+            catch (InvalidOperationException unreadable) { problem = unreadable.Message; }
+            return new AttoDurableSavedVersionV1(descriptor, saved.Actors, problem);
+        }).ToArray();
+        var messages = store.WaitingMessages(tenant, domain, actorType).Select(waiting => {
+            var type = waiting.Greatest is [var letter, ..]
+                ? letter switch { (byte)'I' => "int", (byte)'S' => "String", (byte)'D' => "double", (byte)'B' => "bool", _ => "unknown" }
+                : "unknown";
+            string? problem = null;
+            try { MailOf(waiting.Greatest, TakesMail(version)); }
+            catch (InvalidOperationException refused) { problem = refused.Message; }
+            return new AttoDurableWaitingTypeV1(type, waiting.Messages, problem);
+        }).ToArray();
+        return new(states, messages);
+    }
+
+    /// <summary>Why the version cannot continue state of this schema, or null.</summary>
+    private static string? Incompatibility(string savedSchema, string descriptor, ActorCodeGenerationV1 version,
+        ActorCodeGenerationV1? newer)
+    {
+        if (savedSchema == SchemaOf(version))
+            return FieldsOf(descriptor).SequenceEqual(FieldsOf(version.StateDescriptor)) ? null
+                : "the saved state does not have this actor's fields";
+        if (ActorCodeRouteV1.BlockBetween(descriptor, DowngradesOf(savedSchema, newer), version) is not null) return null;
+        var refused = OresVmHost.ActorStateMigrationRefusalsV1(descriptor, version.StateDescriptor, version.ConstantInitialized);
+        return refused is null ? "saved by another actor type" : refused.Count == 0 ? null
+            : "saved by a version with another state schema: "
+                + string.Join(", ", refused.Select(r => $"{r.Kind.ToString().ToLowerInvariant()} field {r.Field}"));
+
+        // Saved bytes do not say whether a field is let or mut.
+        static IEnumerable<string> FieldsOf(string descriptor) =>
+            descriptor.Split('|')[2..^1].Select(field => string.Join(':', field.Split(':')[..3]));
+    }
+
+    private static IReadOnlyList<ActorStateBlockV1>? DowngradesOf(string savedSchema, ActorCodeGenerationV1? newer) =>
+        newer is not null && savedSchema == SchemaOf(newer) ? newer.DowngradesTo : null;
+
+    private static (string Descriptor, OresVmHost.ActorStateField[] Fields) Describe(string actorType, byte[] state)
+    {
+        var (names, fields) = DecodeState(state);
+        return ($"atto.actor.state.v1|{actorType}|" + string.Concat(names.Select((name, i) =>
+            $"{i}:{name}:{(fields[i].Kind == Kind.Boolean ? "bool" : "int")}:mut|")), fields);
+    }
+
+    private static bool TakesMail(ActorCodeGenerationV1 code) =>
+        code.ProtocolCanonical.Contains("|on_message(int)", StringComparison.Ordinal);
+
+    /// <summary>The value to run a stored message with. Another version, or Java, may have accepted it.</summary>
+    private static long MailOf(byte[] payload, bool takesMail)
+    {
+        var mail = DecodeInt(payload);
+        return mail == 0 || takesMail ? mail
+            : throw new InvalidOperationException("the stored message carries a value, and this version's messages carry none");
     }
 
     private static string SchemaOf(ActorCodeGenerationV1 code) =>
@@ -271,7 +360,8 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
         long reply = 0;
         Exception? crash = null;
         try {
-            if (_takesMail) node.Scheduler.Enqueue(node.Isolate, actor, DecodeInt(a.Pending.Peek().Payload));
+            var mail = MailOf(a.Pending.Peek().Payload, _takesMail);
+            if (_takesMail) node.Scheduler.Enqueue(node.Isolate, actor, mail);
             else node.Scheduler.Enqueue(node.Isolate, actor);
             reply = node.Scheduler.DispatchNext(node.Isolate, actor, node.Code.LayoutIdentity, node.Code.Dispatch);
         }
@@ -319,23 +409,18 @@ public sealed class AttoDurableKeyedActorsV1 : IDisposable
     private void Start(Node owner, Active active, AttoDurableSnapshotV1 saved)
     {
         var (host, isolate, code) = (owner.At.Host, owner.At.Isolate, owner.At.Code);
-        var (names, fields) = DecodeState(saved.State);
-        var descriptor = $"atto.actor.state.v1|{_actorType}|" + string.Concat(names.Select((name, i) =>
-            $"{i}:{name}:{(fields[i].Kind == Kind.Boolean ? "bool" : "int")}:mut|"));
+        var (descriptor, fields) = Describe(_actorType, saved.State);
+        if (Incompatibility(saved.Schema, descriptor, code, _newer) is { } problem)
+            throw new InvalidOperationException(problem);
         var layout = ActorCodeRouteV1.LayoutIdentityOf(descriptor, fields)!;
-        if (saved.Schema == _schema && (layout != code.LayoutIdentity || !names.SequenceEqual(_fieldNames)))
-            throw new InvalidOperationException("the saved state does not have this actor's fields");
         active.Actor = host.RegisterActor(isolate, owner.NextActorId());
         host.ConfigureNamedActorState(isolate, active.Actor, _actorType, layout, fields);
         if (saved.Schema == _schema) return;
-        var downgrades = _newer is not null && saved.Schema == SchemaOf(_newer) ? _newer.DowngradesTo : null;
-        var status = ActorCodeRouteV1.ConvertState(host, isolate, active.Actor, descriptor, downgrades, code);
-        if (status == OresVmHost.AttoActorStateUpgradeStatus.Ok) return;
-        var refused = OresVmHost.ActorStateMigrationRefusalsV1(descriptor, code.StateDescriptor, code.ConstantInitialized);
-        throw new InvalidOperationException("saved by a version with another state schema: "
-            + (status == OresVmHost.AttoActorStateUpgradeStatus.Declined ? "the migration block failed"
-                : string.Join(", ", refused?.Select(r => $"{r.Kind.ToString().ToLowerInvariant()} field {r.Field}") ?? [])
-                    + $" ({status})"));
+        var status = ActorCodeRouteV1.ConvertState(
+            host, isolate, active.Actor, descriptor, DowngradesOf(saved.Schema, _newer), code);
+        if (status != OresVmHost.AttoActorStateUpgradeStatus.Ok)
+            throw new InvalidOperationException("saved by a version with another state schema: "
+                + (status == OresVmHost.AttoActorStateUpgradeStatus.Declined ? "the migration block failed" : "refused: " + status));
     }
 
     /// <summary>The turn is over. Save it, then let its reply out.</summary>
