@@ -34,6 +34,8 @@ internal abstract class AttoDurableCodeV1
     /// <summary>Identity of the state schema, the same for every backend: a hash of the field names, types and whether they are <c>let</c> or <c>val</c>.</summary>
     internal abstract string Schema { get; }
     internal abstract bool SameAs(AttoDurableCodeV1 other);
+    /// <summary>Why another version cannot receive this one's messages, or null.</summary>
+    internal abstract string? MessageProblem(AttoDurableCodeV1 to);
     /// <summary>Why a shard cannot go from this version to another, or null.</summary>
     internal abstract string? SwitchProblem(AttoDurableCodeV1 to);
     /// <summary>Why this version cannot receive a message, or null.</summary>
@@ -216,10 +218,16 @@ internal sealed class AttoDurableIntCodeV1 : AttoDurableCodeV1
         && Code.ImageId == b.ImageId && Code.StateDescriptor == b.StateDescriptor && Code.LayoutIdentity == b.LayoutIdentity
         && Code.Fields.SequenceEqual(b.Fields);
 
-    internal override string? SwitchProblem(AttoDurableCodeV1 to) => to is not AttoDurableIntCodeV1 next ? "it is another kind of actor"
-        : Code.ProtocolCanonical != next.Code.ProtocolCanonical ? "it receives other messages"
-        : Code.ControlCanonical != next.Code.ControlCanonical ? "it has another contract with its supervisor"
-        : next.Problem(Schema, Code.StateDescriptor, [this]);
+    internal override string? MessageProblem(AttoDurableCodeV1 to) => to is not AttoDurableIntCodeV1 next ? "it is another kind of actor"
+        : Code.ProtocolCanonical != next.Code.ProtocolCanonical ? "it receives other messages" : null;
+
+    internal override string? SwitchProblem(AttoDurableCodeV1 to)
+    {
+        if (MessageProblem(to) is { } problem) return problem;
+        var next = (AttoDurableIntCodeV1)to;
+        return Code.ControlCanonical != next.Code.ControlCanonical ? "it has another contract with its supervisor"
+            : next.Problem(Schema, Code.StateDescriptor, [this]);
+    }
 
     internal override string? MailProblem(object mail) => mail is not long value ? "the message is not an int"
         : value == 0 || _takesMail ? null : "the message carries a value, and this version's messages carry none";
